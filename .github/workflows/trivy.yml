@@ -46,6 +46,9 @@ jobs:
           # Without it the triage record in .trivyignore.yaml is silently not applied here,
           # even though a local `trivy fs` picks it up from the working directory.
           trivyignores: .trivyignore.yaml
+          # A finding fails the job. Reporting alone let alerts collect unseen; the SARIF upload
+          # below still runs, so the alert is recorded as well.
+          exit-code: "1"
       - name: Upload SARIF to code scanning
         uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
         if: always()
@@ -94,6 +97,9 @@ jobs:
           output: trivy-image.sarif
           severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           trivyignores: .trivyignore.yaml
+          # A finding fails the job. Reporting alone let alerts collect unseen; the SARIF upload
+          # below still runs, so the alert is recorded as well.
+          exit-code: "1"
       - name: Upload SARIF to code scanning
         uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
         if: always()

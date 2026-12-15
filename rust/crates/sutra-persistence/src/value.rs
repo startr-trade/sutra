@@ -215,9 +215,7 @@ impl SnapshotValue {
             SnapshotValue::Boolean(b) => Json::Bool(*b),
             // `arbitrary_precision` is on workspace-wide, so the exact decimal text (and with it
             // the FEEL-visible scale of `100.00`) survives the JSON hop unrounded.
-            SnapshotValue::Number(n) => {
-                serde_json::Number::from_string_unchecked(canonical_decimal_string(n)).into()
-            }
+            SnapshotValue::Number(n) => decimal_json(canonical_decimal_string(n)),
             SnapshotValue::String(s) => Json::String(s.clone()),
             SnapshotValue::Date(s) => temporal_json(JSON_DATE, s),
             SnapshotValue::Time(s) => temporal_json(JSON_TIME, s),
@@ -297,6 +295,16 @@ fn unescape_context_key(key: &str) -> String {
     match key.strip_prefix("@@") {
         Some(rest) => format!("@{rest}"),
         None => key.to_owned(),
+    }
+}
+
+/// Decimal text as a JSON number, digits kept exactly (`arbitrary_precision`). The text is parsed
+/// as a JSON number, which every `BigDecimal` rendering is; text that is not one would become a
+/// JSON string, so a value is never dropped or rounded on the way.
+fn decimal_json(text: String) -> Json {
+    match text.parse::<serde_json::Number>() {
+        Ok(number) => Json::Number(number),
+        Err(_) => Json::String(text),
     }
 }
 

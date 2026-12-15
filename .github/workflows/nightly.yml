@@ -36,6 +36,10 @@ env:
   # Tier-2 is worse than tier-1 here — it also pulls container images onto the same disk.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # The steady-rate timer test offers this many new instances a second. A hosted runner delivers
+  # 120 to 135 a second, so the test's default of 200 failed about every second night on capacity
+  # alone. Its work-count assertions (each timer fires once, claims are batched) hold at any rate.
+  TIMER_LAG_RATE: "100"
 
 jobs:
   tier2:

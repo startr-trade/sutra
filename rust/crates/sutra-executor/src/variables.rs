@@ -164,9 +164,7 @@ pub fn feel_to_json(v: &FeelValue) -> Json {
     match v {
         FeelValue::Null => Json::Null,
         FeelValue::Boolean(b) => Json::Bool(*b),
-        FeelValue::Number(n) => {
-            serde_json::Number::from_string_unchecked(canonical_decimal_string(n)).into()
-        }
+        FeelValue::Number(n) => decimal_json(canonical_decimal_string(n)),
         FeelValue::String(s) => Json::String(s.clone()),
         FeelValue::Instant(..)
         | FeelValue::Date(_)
@@ -199,6 +197,16 @@ pub fn feel_to_json_without_nulls(v: &FeelValue) -> Json {
                 .collect(),
         ),
         other => feel_to_json(other),
+    }
+}
+
+/// Decimal text as a JSON number, digits kept exactly (`arbitrary_precision`). The text is parsed
+/// as a JSON number, which every `BigDecimal` rendering is; text that is not one would become a
+/// JSON string, so a value is never dropped or rounded on the way.
+fn decimal_json(text: String) -> Json {
+    match text.parse::<serde_json::Number>() {
+        Ok(number) => Json::Number(number),
+        Err(_) => Json::String(text),
     }
 }
 

@@ -11,6 +11,11 @@
 ignore = [
     "RUSTSEC-2026-0387",  # crypto-bigint 0.5.5 timing (via jsonwebtoken EC verify only; no fix upstream)
     "RUSTSEC-2023-0071",  # rsa 0.9.10 Marvin timing (SHIPPED via sqlx-mysql; no fix; trusted DB link)
+    # curve25519-dalek 4.1.3, scalar multiplication bug in the AVX-512 (IFMA) backend (via
+    # ed25519-dalek 2 under jsonwebtoken; the fix, 5.1.0, is outside ed25519-dalek 2's range).
+    # Not compiled: that backend sits behind `cfg(nightly)`, which the crate's build script sets
+    # only on a nightly rustc, and every build here uses the pinned stable toolchain.
+    "RUSTSEC-2026-0620",
     # libsqlite3-sys 0.30.1, SQLite WAL page-size memory exposure (published 2026-10-30; fixed in
     # 0.39). LOCK-ONLY: sqlx declares its optional sqlite driver through a weak feature, so the crate
     # is in Cargo.lock, but no workspace crate enables sqlite and it is compiled into nothing

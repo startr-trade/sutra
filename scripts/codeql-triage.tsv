@@ -1,0 +1,21 @@
+# CodeQL triage record: findings that were read and judged not to be defects.
+#
+# One line per rule and file: rule id, file, how many findings of that rule the file may hold.
+# Fields are separated by one tab. scripts/codeql-gate.sh applies it to a SARIF file, for
+# `make codeql` and for the CodeQL workflow alike. The gate fails on a finding that is not listed
+# here, on more findings in a file than its line allows, and on a line that matches nothing (an
+# exception that excepts nothing hides the next real finding in that file).
+#
+# The reason goes in the comment above the line. If you cannot write one, fix the code.
+#
+# An inbound request body is parsed into a generic JSON value (serde_json::Value), never into a
+# type whose construction runs code, and the parser bounds its own recursion depth. The body's
+# size is bounded by the HTTP body limit before it is parsed. Each caller then reads named fields
+# and refuses a body that lacks them, which is the validation.
+rust/unsafe-deserialization	rust/crates/sutra-channels/src/cloudevents.rs	1
+rust/unsafe-deserialization	rust/crates/sutra-llm-openai/src/lib.rs	1
+rust/unsafe-deserialization	rust/crates/sutra-transport-dapr/src/dapr/router.rs	1
+# The OAuth2 JWT-bearer grant: the resolver posts a signed assertion to the service account's token
+# endpoint. Sending it is the protocol. The endpoint must be an https:// URL (the key file is
+# refused otherwise), so the assertion travels inside TLS; the query does not see that check.
+rust/cleartext-transmission	rust/crates/sutra-envref-gcp/src/lib.rs	1

@@ -33,11 +33,24 @@ jobs:
           build-mode: ${{ matrix.build-mode }}
           # Shared with `make codeql`, so the local gate and this run analyze the same code.
           config-file: ./scripts/codeql-config.yml
+          # The same bundle `make codeql` runs (CODEQL_BUNDLE in scripts/security-scan.sh). The
+          # action's own default moves with GitHub's releases, so a newer query pack raised
+          # alerts here that the local gate, on an older bundle, never saw. Raise both together.
+          tools: https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.7/codeql-bundle-linux64.tar.gz
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        id: analyze
         with:
           category: "/language:${{ matrix.language }}"
+
+      # The same verdict `make codeql` gives: every finding is a defect or a line in
+      # scripts/codeql-triage.tsv. The results are uploaded first, so an alert is on the Security
+      # tab either way.
+      - name: Fail on an untriaged finding
+        env:
+          SARIF_DIR: ${{ steps.analyze.outputs.sarif-output }}
+        run: scripts/codeql-gate.sh "$SARIF_DIR"/*.sarif
 
 # NOTES
 # - CodeQL code scanning is FREE on public repositories (GitHub Advanced Security

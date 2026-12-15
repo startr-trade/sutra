@@ -11,6 +11,42 @@ This is the changelog for the **Rust-native** engine (`rust/` workspace). It beg
 
 ## [Unreleased]
 
+## [0.9.1] — 2026-12-15
+
+**2026-12-15.** A patch release: dependency advisories, and the security scans made to fail where
+they used to report. No `q:` namespace, migration, archive or snapshot format change. A 0.9.0
+deployment upgrades by changing the image.
+
+### Security
+
+- **`serde_json` 1.0.157** (RUSTSEC-2026-0649, -0650, -0659: a stack overflow parsing a value from
+  untrusted input, and two validation gaps). Every inbound JSON body goes through this parser.
+- **`kube` 4.2.1** (RUSTSEC-2026-0600). The advisory is about the crate's OpenSSL TLS backend;
+  `sutra deploy` builds the rustls one, so this is the fixed version taken, not an exposure closed.
+- **The GCP secret resolver refuses a token endpoint that is not `https://`.** A service-account
+  key file whose `token_uri` is plain http was accepted, and the signed assertion would have been
+  posted in the clear. The key file is now refused when it is read.
+- `serde` and `pin-project-lite` move off yanked versions. `minimatch` 11.0.13 in the VS Code
+  extension's lockfile.
+- Triaged, with the reason recorded beside each: RUSTSEC-2026-0620 (`curve25519-dalek`'s AVX-512
+  backend, compiled only by a nightly compiler), CVE-2023-49092 (`rsa`, no private-key decryption
+  path), and the base image's `libc6` findings in `.trivyignore.yaml`.
+
+### Changed
+
+- **The local scans and the hosted ones are the same scans.** `make scan-deps` now includes the
+  Dockerfile and OpenTofu checks the hosted run always had, and `make codeql` runs the CodeQL
+  bundle the workflow is pinned to (2.27.7). Before, the hosted runs raised findings no local gate
+  could show.
+- **A finding fails the run.** The weekly Trivy and CodeQL workflows failed only on an error; they
+  now fail on a finding, as the local gates do.
+- **CodeQL has a triage record,** `scripts/codeql-triage.tsv`, applied by `scripts/codeql-gate.sh`
+  locally and in the workflow: a finding is a defect or a line there with its reason, and a line
+  that matches nothing fails too.
+- **Nightly:** the steady-rate timer test offers 100 new instances a second on the hosted runner
+  (`TIMER_LAG_RATE`), which delivers 120 to 135 and so failed the default 200 about every second
+  night. Its work-count assertions are unchanged.
+
 ## [0.9.0] — 2026-11-24
 
 **2026-11-24.** A minor release. **Audit is declared in the BPMN and kept apart from the engine's

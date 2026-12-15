@@ -7,6 +7,7 @@ migration family of its own for audit. What changes on upgrade is listed in
 
 | Feature | What it gives you | Try it |
 |---|---|---|
+| **Dependency advisories taken; scans fail on a finding** (0.9.1) | `serde_json` 1.0.157 and `kube` 4.2.1; the `gcp-secret:` resolver refuses a key file whose `token_uri` is not `https://`. `make scan-deps` and `make codeql` run the same scans as the hosted workflows, and a finding fails either. No behaviour change otherwise: a 0.9.0 deployment upgrades by changing the image. | [Installation](getting-started/installation.md) |
 | **No tag, no audit** | A process is audited only when its BPMN carries `<q:audit>`. A bare tag is `events="points" capture="metadata"`; `events="all"` keeps the 0.8 trail. | [Declaring audit](building/q-namespace.md#declaring-audit-qaudit) |
 | **Audit points** | `events="points"` records the nodes where something observable happens (events, waits, message exchanges, calls) and skips routing gateways and local computation. | [Recording audit points](building/recording-audit-points.md) |
 | **Audit in a store of its own** | A database of its own (`sutra.audit.sql.url`) or JSONL files (`sutra.audit.jsonl.dir`); never the engine's database. `sutra migrate --audit-url` prepares it. | [Audit sinks](operating/configuration.md#audit-sinks) |

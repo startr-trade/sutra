@@ -10,3 +10,6 @@ paths-ignore:
   - "**/tests/**"
   - rust/crates/sutra-conformance/**
   - rust/crates/sutra-testkit/**
+  # The load-test tools are test code too: the sink is a stand-in destination a load run posts
+  # to, built and run only by the load harness, and in no engine image or release archive.
+  - tools/sutra-load-test/**

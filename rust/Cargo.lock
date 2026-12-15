@@ -2091,7 +2091,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2285,6 +2285,12 @@ name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
+
+[[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
@@ -2631,7 +2637,7 @@ checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash",
+ "foldhash 0.1.5",
 ]
 
 [[package]]
@@ -3118,7 +3124,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi 0.5.2",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3308,9 +3314,9 @@ dependencies = [
 
 [[package]]
 name = "kube"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "208d7fe1380066abb194812a8a8e303cb896a33bb3d7b3177b71bd03ff39bf18"
+checksum = "e0a034a7cb6141527e9225e660e48565305b8557f9fb71946d5436aee929d82f"
 dependencies = [
  "k8s-openapi",
  "kube-client",
@@ -3319,9 +3325,9 @@ dependencies = [
 
 [[package]]
 name = "kube-client"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31e940a73033a7c5c7918b5ece7851d84571b58be25e937198da37fa13f116d3"
+checksum = "0dd59e09518478bda46674fb056103318e443a000089b342d32e440a52afe552"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3355,9 +3361,9 @@ dependencies = [
 
 [[package]]
 name = "kube-core"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9d2353c118cf3462c352ee0b5bd5b0cf17990af456dfd8662d136ff9812eeb4"
+checksum = "10b14df286fa701cd30920fa5251f26d8fcbd0fc54b50e02281cafe0a4505743"
 dependencies = [
  "derive_more",
  "form_urlencoded",
@@ -4140,9 +4146,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -4476,7 +4482,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.5",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4888,7 +4894,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4982,7 +4988,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5150,9 +5156,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -5239,18 +5245,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5259,10 +5265,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.0",
  "itoa",
  "memchr",
@@ -5783,18 +5790,18 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sutra-archtest"
-version = "0.9.0"
+version = "0.9.1"
 
 [[package]]
 name = "sutra-bench-packager"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "sutra-loader",
 ]
 
 [[package]]
 name = "sutra-bpmn"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "quick-xml",
  "regex",
@@ -5805,7 +5812,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-catalog-gen"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "dunce",
@@ -5818,7 +5825,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-channels"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -5860,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -5909,7 +5916,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-codec-schema"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "inventory",
  "quick-xml",
@@ -5922,7 +5929,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-codec-spi"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "inventory",
  "serde_json",
@@ -5931,7 +5938,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-conformance"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "fe2o3-amqp",
@@ -5953,7 +5960,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-crypto"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aes-gcm",
  "hkdf",
@@ -5964,7 +5971,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-datastore"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "serde_json",
  "serde_yaml",
@@ -5981,7 +5988,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-dist"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aws-sdk-sqs",
  "reqwest",
@@ -6021,7 +6028,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-dmn"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bigdecimal",
  "quick-xml",
@@ -6031,7 +6038,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-docgen"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "bpmn-svg",
@@ -6046,7 +6053,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-engine"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -6115,7 +6122,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-envref-aws"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aws-config",
  "aws-sdk-secretsmanager",
@@ -6128,7 +6135,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-envref-azure"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "inventory",
  "reqwest",
@@ -6139,7 +6146,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-envref-gcp"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "inventory",
@@ -6152,14 +6159,14 @@ dependencies = [
 
 [[package]]
 name = "sutra-envref-spi"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "inventory",
 ]
 
 [[package]]
 name = "sutra-envref-vault"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "inventory",
  "serde_json",
@@ -6172,7 +6179,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-executor"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -6196,7 +6203,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-feel"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "argon2",
  "bigdecimal",
@@ -6212,7 +6219,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-formats"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "inventory",
  "quick-xml",
@@ -6223,7 +6230,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-lint-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "getrandom 0.2.17",
  "serde",
@@ -6235,7 +6242,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-llm-anthropic"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "inventory",
  "serde_json",
@@ -6245,7 +6252,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-llm-bedrock"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "inventory",
  "serde_json",
@@ -6255,7 +6262,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-llm-gemini"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6270,7 +6277,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-llm-openai"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6287,7 +6294,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-llm-spi"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -6302,7 +6309,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-loader"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bigdecimal",
  "dunce",
@@ -6329,7 +6336,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-objectstore"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -6348,7 +6355,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-openapi"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "serde_json",
  "serde_yaml_ng",
@@ -6359,7 +6366,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-persistence"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
@@ -6380,7 +6387,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-redactor-spi"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "inventory",
  "sutra-executor",
@@ -6389,7 +6396,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-redactor-template"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "sutra-executor",
  "sutra-feel",
@@ -6399,21 +6406,21 @@ dependencies = [
 
 [[package]]
 name = "sutra-schema-gen"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "quick-xml",
 ]
 
 [[package]]
 name = "sutra-srl"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "sutra-feel",
 ]
 
 [[package]]
 name = "sutra-templates"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "handlebars",
  "quick-xml",
@@ -6423,7 +6430,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-testkit"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "k8s-openapi",
  "kube",
@@ -6440,7 +6447,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-amqp"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "fe2o3-amqp",
@@ -6462,7 +6469,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-dapr"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -6478,7 +6485,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-file"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "inventory",
@@ -6495,7 +6502,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-gcp-pubsub"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "google-cloud-gax",
@@ -6515,7 +6522,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-http"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -6534,7 +6541,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-kafka"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "inventory",
@@ -6553,7 +6560,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-knative"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -6572,7 +6579,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-llm"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -6599,7 +6606,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-rabbitmq"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -6619,7 +6626,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-spi"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -6635,7 +6642,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-sqs"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -6656,7 +6663,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-xsd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bigdecimal",
  "quick-xml",
@@ -6747,10 +6754,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.5.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7793,7 +7800,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

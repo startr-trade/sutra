@@ -31,7 +31,7 @@ set -euo pipefail
 # Keep these in step with the workflows: trivy.yml pins aquasecurity/trivy-action, whose default
 # Trivy is 0.70.0; codeql.yml runs codeql-action@v4, which uses the current bundle.
 TRIVY_VERSION=${TRIVY_VERSION:-0.70.0}
-CODEQL_BUNDLE=${CODEQL_BUNDLE:-codeql-bundle-v2.27.0}
+CODEQL_BUNDLE=${CODEQL_BUNDLE:-codeql-bundle-v2.27.7}
 SEVERITY=UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
 
 root=$(git rev-parse --show-toplevel)
@@ -100,7 +100,8 @@ scan_deps() {
     new_scratch; tree=$scratch_dir
     checkout_copy "$tree"
     trivy -v "$tree:/src:ro" -w /src "aquasec/trivy:$TRIVY_VERSION" fs \
-        --severity "$SEVERITY" --ignorefile .trivyignore.yaml --exit-code 1 .
+        --scanners vuln,secret,misconfig --severity "$SEVERITY" \
+        --ignorefile .trivyignore.yaml --exit-code 1 .
 }
 
 scan_image() {
@@ -142,9 +143,9 @@ scan_codeql() {
     if [ "$count" -gt 0 ]; then
         jq -r '.runs[].results[] | "\(.ruleId)  \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine)  \(.message.text | split("\n")[0])"' "$sarif" >&2
         echo "security-scan: CodeQL reported $count finding(s); full SARIF at $sarif" >&2
-        exit 1
     fi
-    echo "security-scan: CodeQL clean (SARIF at $sarif)"
+    # The verdict: every finding is either a defect or a line in scripts/codeql-triage.tsv.
+    "$root/scripts/codeql-gate.sh" "$sarif"
 }
 
 case "${1:-}" in

@@ -151,10 +151,17 @@ mod gcp_secret {
                     ))
                 })
         };
+        // The signed assertion is a credential: it is only ever sent over TLS.
+        let token_uri = field("token_uri")?;
+        if !token_uri.starts_with("https://") {
+            return Err(EnvRefError(format!(
+                "service-account key file '{path}': 'token_uri' must be an https:// URL"
+            )));
+        }
         Ok(ServiceAccount {
             client_email: field("client_email")?,
             private_key: field("private_key")?,
-            token_uri: field("token_uri")?,
+            token_uri,
         })
     }
 
@@ -322,6 +329,25 @@ mod gcp_secret {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn refuses_a_token_endpoint_that_is_not_https() {
+            let path = std::env::temp_dir().join(format!(
+                "sutra-gcp-key-plain-http-{}.json",
+                std::process::id()
+            ));
+            std::fs::write(
+                &path,
+                r#"{"client_email":"a@b","private_key":"k","token_uri":"http://token.example/token"}"#,
+            )
+            .unwrap();
+            let result = load_service_account(path.to_str().unwrap(), "p/s");
+            let _ = std::fs::remove_file(&path);
+            let err = result
+                .err()
+                .expect("a plain-http token endpoint is refused");
+            assert!(err.0.contains("must be an https:// URL"), "{}", err.0);
+        }
 
         #[test]
         fn parses_a_reference_defaulting_the_version_to_latest() {
