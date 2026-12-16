@@ -194,7 +194,7 @@ completes, then park the instance and self-resume the remaining nodes asynchrono
 gets its answer without waiting on the tail of the flow.
 
 A flow with no `<q:reply>` answers a synchronous HTTP call with `200` and an empty body; see
-[Upgrading to 0.6.18](../operating/upgrading-0-6-18.md).
+[Upgrading to 0.6.18](../operating/upgrading-0-6.md#0618).
 
 ### Status and response headers (0.8.0)
 

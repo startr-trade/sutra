@@ -159,7 +159,7 @@ fill them:
 The `sink` service is the stub server from `examples/ai-summarize`, used only for its `/sink`
 route, which records every body it is sent.
 
-**Prerequisites:** [Before you try a walkthrough](../whats-new-0-6.md#before-you-try-a-walkthrough).
+**Prerequisites:** [Before you try a walkthrough](../getting-started/walkthroughs.md).
 
 **1. Start the stack and deploy the package:**
 

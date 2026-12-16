@@ -169,7 +169,7 @@ server. It sets on the engine:
 | `SUTRA_INSTANCE_RETENTION=PT2M`, `SUTRA_INSTANCE_RETENTION_SWEEP_INTERVAL=PT15S` | a finished instance is purged about two minutes after it ends, instead of the default seven days |
 | `SUTRA_ADMIN_OIDC_DEV_DISABLED=true` | `/admin/*` without authentication. **Dev only.** |
 
-**Prerequisites:** [Before you try a walkthrough](../whats-new-0-6.md#before-you-try-a-walkthrough).
+**Prerequisites:** [Before you try a walkthrough](../getting-started/walkthroughs.md).
 No key is needed.
 
 **1. Start the stack and deploy the package:**

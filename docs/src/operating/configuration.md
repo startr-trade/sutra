@@ -289,7 +289,7 @@ Gating is disabled only via the explicit `sutra.admin.oidc.dev-disabled=true` es
 From 0.6.18 the gate also covers `GET /sutra/instances`, its `?alias=` search and `GET /sutra/instances/{id}`
 when admin auth is configured. An engine with no admin configuration at all still answers them without a key,
 so keep such an engine where only operators can reach it. See [Upgrading to
-0.6.18](upgrading-0-6-18.md#reading-instances-takes-the-admin-key).
+0.6.18](upgrading-0-6.md#reading-instances-takes-the-admin-key).
 
 ## Audit sinks
 

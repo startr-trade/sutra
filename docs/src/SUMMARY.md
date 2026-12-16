@@ -1,10 +1,7 @@
 # Summary
 
 [Introduction](introduction.md)
-[What's new in 0.9](whats-new-0-9.md)
-[What's new in 0.8](whats-new-0-8.md)
-[What's new in 0.7](whats-new-0-7.md)
-[What's new in 0.6](whats-new-0-6.md)
+[What's new in 0.9](whats-new.md)
 
 # Getting Started
 
@@ -12,6 +9,7 @@
 - [Quickstart](getting-started/quickstart.md)
 - [Anatomy of an app](getting-started/first-app.md)
 - [Your first deployment](getting-started/first-deploy.md)
+- [Before you try a walkthrough](getting-started/walkthroughs.md)
 
 # Building BPMN Solutions
 
@@ -74,15 +72,11 @@
 - [Instance migration](operating/instance-migration.md)
 - [Logging and audit](operating/logging.md)
 - [Troubleshooting BPMN solutions](operating/troubleshooting.md)
-- [Upgrading to 0.9](operating/upgrading-0-9.md)
-- [Upgrading to 0.6.18](operating/upgrading-0-6-18.md)
-- [Upgrading to 0.6.19](operating/upgrading-0-6-19.md)
-- [Upgrading to 0.6.20](operating/upgrading-0-6-20.md)
-- [Upgrading to 0.6.21](operating/upgrading-0-6-21.md)
-- [Upgrading to 0.6.22](operating/upgrading-0-6-22.md)
-- [Upgrading to 0.6.25](operating/upgrading-0-6-25.md)
-- [Upgrading to 0.8.0](operating/upgrading-0-8-0.md)
-- [Upgrading to 0.7.0](operating/upgrading-0-7-0.md)
+- [Upgrading](operating/upgrading.md)
+  - [Upgrading to 0.9](operating/upgrading-0-9.md)
+  - [Upgrading to 0.8.0](operating/upgrading-0-8-0.md)
+  - [Upgrading to 0.7.0](operating/upgrading-0-7-0.md)
+  - [Upgrading within 0.6](operating/upgrading-0-6.md)
 
 # Reference
 

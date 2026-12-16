@@ -271,7 +271,7 @@ The waits bind their messages under names of their own (`name="review"`, `name="
 local to it. The process declares `<q:audit capture="metadata"/>`, so each step is in the
 instance's audit history.
 
-**Prerequisites:** [Before you try a walkthrough](../whats-new-0-6.md#before-you-try-a-walkthrough).
+**Prerequisites:** [Before you try a walkthrough](../getting-started/walkthroughs.md).
 
 **1. Start the stack and deploy the package.** The `waits` helper lists the instance's wait rows
 from the engine database:

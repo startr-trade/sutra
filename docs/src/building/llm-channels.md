@@ -478,7 +478,7 @@ This runs three flows of the `examples/ai-advanced` package against the stub mod
 | `shared/bpmn/voice-pipeline.bpmn` | `POST /channels/voice-pipeline` | `voice-pipeline-model` | `voice: pipeline`: `openai` speech, `anthropic` text model |
 | `shared/bpmn/vision.bpmn` | `POST /channels/vision` | `vision-model` | `gemini`, `require: [video-understanding, json-output]` |
 
-**Prerequisites:** [Before you try a walkthrough](../whats-new-0-6.md#before-you-try-a-walkthrough).
+**Prerequisites:** [Before you try a walkthrough](../getting-started/walkthroughs.md).
 No key is needed. In `variants/live/channels.yaml` the same channels name real models, with
 their keys as `env:OPENAI_API_KEY`, `env:ANTHROPIC_API_KEY` and `env:GEMINI_API_KEY`, resolved
 from the engine's environment.
@@ -733,7 +733,7 @@ every call with HTTP 400:
 | `variants/stub/bpmn/refused-later-guarded.bpmn` | `POST /channels/refused-later-guarded` | On a stored instance, after a timer | A boundary with no code |
 | `variants/stub/bpmn/refused-later-unguarded.bpmn` | `POST /channels/refused-later-unguarded` | On a stored instance, after a timer | Nothing |
 
-**Prerequisites:** [Before you try a walkthrough](../whats-new-0-6.md#before-you-try-a-walkthrough). No key is needed.
+**Prerequisites:** [Before you try a walkthrough](../getting-started/walkthroughs.md). No key is needed.
 
 **1. Package the stub variant and start the stack:**
 

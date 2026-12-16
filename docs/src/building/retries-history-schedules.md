@@ -337,7 +337,7 @@ properties:
 
 The example's `compose.yaml` gives the engine `DEFAULT_WINDOW=PT8S`.
 
-**Prerequisites:** [Before you try a walkthrough](../whats-new-0-6.md#before-you-try-a-walkthrough),
+**Prerequisites:** [Before you try a walkthrough](../getting-started/walkthroughs.md),
 with an engine image and a `sutra` CLI of **0.6.4 or later**.
 
 **1. Start the stack and deploy the package.** The `timers` helper lists the timer rows, with

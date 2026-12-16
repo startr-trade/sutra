@@ -194,7 +194,7 @@ curl -s -H "X-API-Key: $SUTRA_ADMIN_API_KEY" "$B/sutra/instances?alias=orderId:O
 An alias nothing is bound to gives `{"instances":[]}`. The lookup finds live instances. A finished instance's
 aliases have retired, so add `includeTerminal=true` to find it. That form walks the deployment's alias rows, so
 don't poll it. The same gate covers the plain list and `GET /sutra/instances/{id}`; see
-[Upgrading to 0.6.18](../operating/upgrading-0-6-18.md#reading-instances-takes-the-admin-key) for the case where
+[Upgrading to 0.6.18](../operating/upgrading-0-6.md#reading-instances-takes-the-admin-key) for the case where
 admin auth is off.
 
 ## What to know

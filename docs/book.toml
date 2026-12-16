@@ -24,3 +24,16 @@ enable = true
 
 [preprocessor.mermaid]
 command = "mdbook-mermaid"
+
+# Pages that were merged or removed keep their address.
+[output.html.redirect]
+"/whats-new-0-9.html" = "whats-new.html"
+"/whats-new-0-8.html" = "operating/upgrading-0-8-0.html"
+"/whats-new-0-7.html" = "operating/upgrading-0-7-0.html"
+"/whats-new-0-6.html" = "whats-new.html"
+"/operating/upgrading-0-6-18.html" = "upgrading-0-6.html#0618"
+"/operating/upgrading-0-6-19.html" = "upgrading-0-6.html#0619"
+"/operating/upgrading-0-6-20.html" = "upgrading-0-6.html#0620"
+"/operating/upgrading-0-6-21.html" = "upgrading-0-6.html#0621"
+"/operating/upgrading-0-6-22.html" = "upgrading-0-6.html#0622"
+"/operating/upgrading-0-6-25.html" = "upgrading-0-6.html#0625"
