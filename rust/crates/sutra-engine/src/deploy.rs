@@ -1333,6 +1333,9 @@ fn prepare_archive(
     // A scan is a folder's deploy, so what a new deploy is refused for fails the archive here.
     refuse_send_faults(&archive.deployment).map_err(known)?;
     let plan = plan_deployment(&archive.deployment).map_err(|e| known(format!("{e}")))?;
+    for diagnostic in &plan.codec_diagnostics {
+        diagnostic.log(&path.display().to_string());
+    }
     if let Some(reason) = holder_record_refusal(&plan.facts) {
         return Err(ArchiveRejection {
             reason,
@@ -1395,7 +1398,7 @@ impl DeployDiagnostic {
         }
     }
 
-    fn warn(code: &str, message: String) -> DeployDiagnostic {
+    pub(crate) fn warn(code: &str, message: String) -> DeployDiagnostic {
         DeployDiagnostic {
             severity: DeploySeverity::Warn,
             code: code.to_string(),
@@ -1598,6 +1601,29 @@ pub(crate) fn prepare_archive_bytes(
     report_unrecognised_dedup_keys(&archive.deployment);
     report_send_faults(&archive.deployment);
     plan_deployment(&archive.deployment).map_err(|e| format!("{e}"))
+}
+
+/// The off-line half of a deploy: the candidate verified and planned before the store is asked,
+/// with the findings the deploy answers with.
+fn judge_candidate(
+    bytes: &[u8],
+    stores: &AuditStores,
+) -> Result<
+    (
+        sutra_loader::LoadedArchive,
+        DeploymentPlan,
+        Vec<DeployDiagnostic>,
+    ),
+    String,
+> {
+    let mut archive = sutra_loader::read_archive(bytes).map_err(|e| format!("{e}"))?;
+    refuse_unrecognised_dedup_keys(&archive.deployment)?;
+    refuse_send_faults(&archive.deployment)?;
+    let mut diagnostics = apply_audit_destinations(&mut archive, stores);
+    // A bad candidate is refused here rather than stored and then dropped from every flip.
+    let plan = prepare_archive_bytes(bytes, stores)?;
+    diagnostics.extend(plan.codec_diagnostics.iter().cloned());
+    Ok((archive, plan, diagnostics))
 }
 
 /// A package that declares a `dedupKey` nothing reads keeps running, and each load says so.
@@ -2695,13 +2721,8 @@ impl DeployController {
         ),
         String,
     > {
-        let mut archive = sutra_loader::read_archive(&bytes).map_err(|e| format!("{e}"))?;
-        refuse_unrecognised_dedup_keys(&archive.deployment)?;
-        refuse_send_faults(&archive.deployment)?;
         let stores = self.audit_stores();
-        let diagnostics = apply_audit_destinations(&mut archive, &stores);
-        // A bad candidate is refused here rather than stored and then dropped from every flip.
-        let plan = prepare_archive_bytes(&bytes, &stores)?;
+        let (archive, plan, diagnostics) = judge_candidate(&bytes, &stores)?;
         let dep = &archive.deployment;
         let deployment_id = dep.id.value().to_string();
         let (tenant, module, version) =
@@ -4146,6 +4167,72 @@ mod audit_destination_tests {
                 && not_declared[0].message.contains("sutra lint --fix audit"),
             "{}",
             not_declared[0].message
+        );
+    }
+}
+
+#[cfg(test)]
+mod codec_diagnostic_tests {
+    //! What a deploy answers with when a package still uses a bundle's alias. The bundle kind is
+    //! the one `assembly`'s codec identity tests register.
+    use super::*;
+
+    const PROCESS: &str = r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0" targetNamespace="urn:sutra:module:demo:1.0.0">
+  <bpmn:process id="orders">
+    <bpmn:startEvent id="S"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:serviceTask id="Parse">
+      <bpmn:extensionElements><q:decode name="doc" expression="&quot;a;b&quot;" codec="urn:sutra:codec:old-orders"/></bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="E"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Parse"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="Parse" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>
+"#;
+
+    #[test]
+    fn a_deploy_answers_with_the_deprecated_reference() {
+        let root = std::env::temp_dir().join(format!("sutra-codec-alias-{}", std::process::id()));
+        let package = root.join("package");
+        let out = root.join("out");
+        for (file, content) in [
+            (
+                "package.yaml",
+                "labels:\n  \"tenant\": \"t1\"\n  \"module\": \"demo\"\n  \
+                 \"version\": \"1.0.0\"\nengine:\n  minContract: 1\n",
+            ),
+            (
+                "schemas/orders/codec-manifest.yaml",
+                "schemaKind: identity-probe\nurn: \"urn:acme:codec:orders\"\n\
+                 aliases: [\"urn:sutra:codec:old-orders\"]\n",
+            ),
+            ("bpmn/orders.bpmn", PROCESS),
+        ] {
+            let path = package.join(file);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("directory");
+            std::fs::write(path, content).expect("write");
+        }
+        std::fs::create_dir_all(&out).expect("directory");
+        let sealed = sutra_loader::assemble_dir(&package, &out, &Default::default())
+            .map_err(|e| format!("{e:?}"))
+            .expect("seals");
+        let bytes = std::fs::read(&sealed.archives[0].file_path).expect("read");
+        std::fs::remove_dir_all(&root).expect("clean up");
+
+        let (_, _, diagnostics) =
+            judge_candidate(&bytes, &AuditStores::default()).expect("accepted");
+        let found: Vec<&DeployDiagnostic> = diagnostics
+            .iter()
+            .filter(|d| d.code == "SUTRA.CONFIG.CODEC.DEPRECATED_REFERENCE")
+            .collect();
+        assert_eq!(found.len(), 1, "{diagnostics:?}");
+        assert!(
+            found[0].message.contains("bpmn/orders.bpmn"),
+            "{}",
+            found[0].message
         );
     }
 }

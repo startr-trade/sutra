@@ -119,6 +119,9 @@ pub struct LoadedDeployment {
     /// The binding's version directory (`tenants/<t>/modules/<m>/<v>/`) — the base against
     /// which relative declarations (e.g. a store's `sql.migrations` folder) resolve.
     pub binding_dir: PathBuf,
+    /// The package's own bundle codecs, built once by the first check that asks and shared by
+    /// clones.
+    pub bundle_codecs: std::sync::OnceLock<Arc<crate::lint::BundleCodecs>>,
 }
 
 /// Codec-schema discovery under a module version's `schemas/` folder: each SUBFOLDER is

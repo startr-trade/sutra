@@ -550,6 +550,12 @@ fn parse_manifest_text(text: &str, codec_name: &str) -> Result<CodecManifest, Co
         ));
     };
     let kind = parse_kind(map.get("schemaKind"), codec_name)?;
+    match kind {
+        ManifestKind::Schema(_) => crate::bundle::refuse_identity_on_generic(&value, codec_name)?,
+        ManifestKind::Bundle(_) => {
+            crate::bundle::read_identity(&value, codec_name)?;
+        }
+    }
     let formats = parse_formats(map.get("formats"), kind, codec_name)?;
     let layout = parse_layout(map, codec_name)?;
     Ok(CodecManifest {

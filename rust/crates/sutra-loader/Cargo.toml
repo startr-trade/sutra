@@ -38,6 +38,8 @@ zip = { workspace = true }
 # populated and the example-package lint resolves what the public examples bind (the CLI/engine
 # binaries force-link the same way; a test binary links only the lib, so it must do so itself).
 sutra-formats = { path = "../sutra-formats" }
+# The test binary registers bundle kinds of its own.
+inventory = "0.3.24"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros"] }
 

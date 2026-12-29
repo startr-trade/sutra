@@ -230,6 +230,15 @@ pub mod codes {
     /// engine builds its codecs through the same entry point, so a manifest that fails here
     /// fails at deployment, and every row of every upload would fail after that.
     pub const CONFIG_CODEC_MANIFEST_REJECTED: &str = "SUTRA.CONFIG.CODEC_MANIFEST.REJECTED";
+    /// Two codecs of one package answer to one reference, or an alias names a built-in format.
+    pub const CONFIG_CODEC_REFERENCE_CONFLICT: &str =
+        sutra_codec_spi::codes::CONFIG_CODEC_REFERENCE_CONFLICT;
+    /// A package file uses a bundle codec by one of its aliases (a warning).
+    pub const CONFIG_CODEC_DEPRECATED_REFERENCE: &str =
+        sutra_codec_spi::codes::CONFIG_CODEC_DEPRECATED_REFERENCE;
+    /// A bundle's alias takes over a schema folder that still has files of its own.
+    pub const CONFIG_CODEC_RETIRED_FOLDER: &str =
+        sutra_codec_spi::codes::CONFIG_CODEC_RETIRED_FOLDER;
     pub const CONFIG_VALIDATION_POSTURE_UNDECLARED: &str =
         "SUTRA.CONFIG.VALIDATION.POSTURE_UNDECLARED";
     pub const CHANNEL_AMBIGUOUS_HANDLER: &str = "SUTRA.CHANNEL.AMBIGUOUS_HANDLER";

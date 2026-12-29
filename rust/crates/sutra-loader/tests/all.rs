@@ -11,6 +11,8 @@ use sutra_formats as _;
 
 #[path = "all/archive_negative.rs"]
 mod archive_negative;
+#[path = "all/codec_identity_test.rs"]
+mod codec_identity_test;
 #[path = "all/lint_broadcast_dedup_test.rs"]
 mod lint_broadcast_dedup_test;
 #[path = "all/lint_channel_call_alias_test.rs"]

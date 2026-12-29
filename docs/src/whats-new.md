@@ -13,8 +13,9 @@ migration family of its own for audit. What changes on upgrade is listed in
 | **A durable spool** | Every event is fsynced to a local spool before its step commits, and shipped to the stores after. If the spool cannot be written, readiness goes DOWN rather than lose audit. | [Upgrading to 0.9](operating/upgrading-0-9.md#5-the-spool-mount-it-on-persistent-storage) |
 | **Only committed steps are audited** | A step that did not commit never reaches a store; its re-run is recorded instead. Each event carries the pass that wrote it. | [Recording audit points](building/recording-audit-points.md#4-read-the-audit-files) |
 | **Linter and codemod** | `sutra lint --audit` shows what is audited and why; `sutra lint --fix audit` adds the tag and moves `sink` / `target` into the manifest. | [`sutra lint`](reference/cli.md#sutra-lint) |
+| **A schema bundle names its codec** (0.9.2) | A bundle's `codec-manifest.yaml` may declare a `urn` and `aliases`, so channels refer to a name that stays when the folder moves. The package check judges a bundle by what it declares. | [Naming a package codec](building/naming-a-package-codec.md) |
 | **Fired boundary events are recorded** | An error, escalation, cancel or timer boundary that fires now records `NODE_LEFT`. | [Upgrading to 0.9](operating/upgrading-0-9.md#6-a-fired-boundary-event-now-records-node_left) |
 
-This page covers the current release line only. Patch releases, and every earlier release, are
-described in the [release notes](https://github.com/startr-trade/sutra/releases). To move an
+This page covers the current release line only. Each patch release, and every earlier release, is
+described in full in the [release notes](https://github.com/startr-trade/sutra/releases). To move an
 engine from an earlier version, see [Upgrading](operating/upgrading.md).

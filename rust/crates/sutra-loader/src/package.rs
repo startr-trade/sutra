@@ -499,6 +499,7 @@ fn scan_package_dir(package_dir: &Path) -> Result<ScannedPackage, LoaderError> {
         datastores_yaml: scanner::read_optional(&package_dir.join("datastores.yaml"))?,
         properties: config.properties.clone(),
         binding_dir: package_dir.to_path_buf(),
+        bundle_codecs: Default::default(),
     };
 
     // Parse `coverage/**` into the deployment table and desugar-inject each route's

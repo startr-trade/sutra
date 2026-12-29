@@ -81,7 +81,9 @@ doesn't compile), `SUTRA.CONFIG.CODEC_MANIFEST.MISSING` / `.INVALID`, and
 `SUTRA.CONFIG.CODEC_LAYOUT.INVALID` (a loose file, mixed kinds, or an empty codec folder under
 `schemas/`) all reject the archive rather than deploy a codec that would validate less than it
 claims. `sutra lint` reports every one of them before you deploy anything — which is why it's the
-first command on this page.
+first command on this page. The codes about a bundle codec's declared name
+(`SUTRA.CONFIG.CODEC.REFERENCE_CONFLICT`, `.RETIRED_FOLDER`, `.DEPRECATED_REFERENCE`) are listed in
+[Naming a package codec](../building/naming-a-package-codec.md#diagnostics).
 
 ### A code from a codec you added
 

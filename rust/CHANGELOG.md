@@ -11,6 +11,43 @@ This is the changelog for the **Rust-native** engine (`rust/` workspace). It beg
 
 ## [Unreleased]
 
+## [0.9.2] — 2026-12-28
+
+**2026-12-28.** A patch release: a schema bundle can name its own codec, and the package check
+judges a bundle by what it declares. No `q:` namespace, migration or snapshot format change.
+
+### Before you upgrade
+
+- **The package check now judges a schema bundle by its own declarations** (message types,
+  attributes and shapes), no longer by the built-in codec of the same name. A package that passed
+  before can now be told about a message type or attribute its bundle does not have. Such a message
+  would have failed at run time.
+- **`urn:<bundle folder>` in a channel is now reported "not found"** for a schema bundle. The check
+  used to accept it for a folder holding XSD files, and every message then failed at run time.
+  Write `urn:sutra:codec:<folder>`, or the bundle's own `urn`. A data store's `structure.schema`
+  still accepts `urn:<folder>`.
+- **While a bundle manifest is at fault, a channel's codec is not reported "not found".** The check
+  reports the manifest's fault instead. Fix it and run the check again.
+- **A codec extension must answer its declarations without secrets.** `declared_message_types`,
+  `declared_attributes` and `shape_of` are now asked on a codec that was never given
+  `bind_refs`.
+
+### Added
+
+- **A schema bundle's `codec-manifest.yaml` may declare `urn` and `aliases`.** The codec answers to
+  each inside its own deployment, ahead of a built-in of the same name. An alias still resolves and
+  is reported `SUTRA.CONFIG.CODEC.DEPRECATED_REFERENCE`, by `sutra lint` and at deploy. See
+  [Naming a package codec](https://sutra.startr.trade/building/naming-a-package-codec.html).
+- **A data store's `structure.schema` may name a bundle** by its `urn` or an alias; the columns come
+  from the XSD files in the bundle's folder.
+- Diagnostics `SUTRA.CONFIG.CODEC.REFERENCE_CONFLICT`, `.DEPRECATED_REFERENCE` and
+  `.RETIRED_FOLDER`.
+
+### Changed
+
+- Moving a channel from an alias to the bundle's `urn` in a new version is not reported as a
+  changed codec. Changed schema files still are.
+
 ## [0.9.1] — 2026-12-15
 
 **2026-12-15.** A patch release: dependency advisories, and the security scans made to fail where

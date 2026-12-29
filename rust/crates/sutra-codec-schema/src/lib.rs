@@ -19,7 +19,10 @@ pub mod json_schema;
 pub mod schema_codec_loader;
 pub mod structural;
 
-pub use bundle::{plan as plan_schema_bundles, BundleCodecKind, BundleSource, PlannedBundle};
+pub use bundle::{
+    declared_bundles, plan as plan_schema_bundles, plan_served as plan_served_schema_bundles,
+    BundleCodecKind, BundleSource, PlannedBundle, UnservedBundle,
+};
 pub use json_schema::{
     json_schema_bound_codec, json_schema_fields, json_schema_shape, JsonNodeFormat, JsonSchema,
     JsonSchemaCodec,

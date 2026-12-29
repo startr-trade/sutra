@@ -42,10 +42,10 @@ use sutra_datastore::{
     StoreDefinition,
 };
 use sutra_executor::{
-    archive_key, logical_urn, ArtifactType, CoverageMetricStore, DataStore, DecisionEngineRegistry,
-    DecisionRegistry, DeploymentId, DmnEngine, HbsTemplateEngine, OutboundChannelRegistry,
-    ResolvedOutboundChannel, ScriptRegistry, SrlEngine, TaskRegistry, TemplateEngineRegistry,
-    TemplateRegistry, TokenExecutor,
+    archive_key, logical_of, logical_urn, ArtifactType, CoverageMetricStore, DataStore,
+    DecisionEngineRegistry, DecisionRegistry, DeploymentId, DmnEngine, HbsTemplateEngine,
+    OutboundChannelRegistry, ResolvedOutboundChannel, ScriptRegistry, SrlEngine, TaskRegistry,
+    TemplateEngineRegistry, TemplateRegistry, TokenExecutor,
 };
 use sutra_loader::LoadedDeployment;
 use sutra_redactor_template::HbsContentRedactor;
@@ -53,6 +53,7 @@ use tokio::runtime::Handle;
 use tracing::{error, info, warn};
 
 use crate::bridge::PersistenceBridge;
+use crate::deploy::DeployDiagnostic;
 use crate::outbox::PgOutboxRows;
 use crate::stores::{DeclaredCoverageStores, MssqlStore, MysqlStore, PgStore};
 
@@ -106,6 +107,8 @@ pub(crate) struct DeploymentPlan {
     /// send-able; the actor mints the `Rc` codec from it under
     /// `urn:sutra:codec:<local_id>:<deploymentId>`.
     codec_bundles: Vec<(String, sutra_codec_schema::bundle::BundleFactory)>,
+    /// What the deploy reports about the package's codec references.
+    pub(crate) codec_diagnostics: Vec<DeployDiagnostic>,
     pub(crate) definitions: Vec<ChannelDefinition>,
     /// `direction: outbound` channels resolved fail-closed at plan time (`${ENV}` in the
     /// bind substituted; scheme validated) — `<q:send channel="…">` targets.
@@ -344,7 +347,11 @@ fn resolve_projected_store(
     structure: &sutra_datastore::StructureRef,
 ) -> Result<ProjectedStore, String> {
     let reference = structure.schema.trim();
-    let local = reference.strip_prefix("urn:").unwrap_or(reference);
+    // A bundle named by its manifest is projected from its folder's XSDs, under any reference.
+    let bundle = sutra_loader::structure_schema_bundle(d, reference);
+    let local = bundle
+        .as_deref()
+        .unwrap_or_else(|| reference.strip_prefix("urn:").unwrap_or(reference));
     let sources: Vec<&[u8]> = match d.codecs.get(local) {
         Some(xsds) if !xsds.is_empty() => xsds.iter().map(|a| a.content.as_bytes()).collect(),
         _ => {
@@ -1304,6 +1311,42 @@ fn precompile_templates(
     }
 }
 
+/// One warning per bundle alias the package still uses, naming the preferred reference and each
+/// file that writes the alias.
+fn deprecated_codec_references(
+    d: &LoadedDeployment,
+    bundles: &[sutra_codec_schema::PlannedBundle],
+) -> Vec<DeployDiagnostic> {
+    if bundles.iter().all(|bundle| bundle.aliases.is_empty()) {
+        return Vec::new();
+    }
+    let used = sutra_loader::codec_references(d);
+    let mut diagnostics = Vec::new();
+    for bundle in bundles {
+        for (alias, _) in bundle.references().into_iter().filter(|(_, old)| *old) {
+            let files: std::collections::BTreeSet<&str> = used
+                .iter()
+                .filter(|(reference, _)| {
+                    logical_of("codec", reference) == logical_of("codec", &alias)
+                })
+                .map(|(_, file)| file.as_str())
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            diagnostics.push(DeployDiagnostic::warn(
+                sutra_codec_spi::codes::CONFIG_CODEC_DEPRECATED_REFERENCE,
+                format!(
+                    "codec reference '{alias}' is deprecated: write '{}' (used in {})",
+                    bundle.preferred(),
+                    files.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        }
+    }
+    diagnostics
+}
+
 pub(crate) fn plan_deployment(
     d: &LoadedDeployment,
 ) -> Result<DeploymentPlan, Box<dyn std::error::Error>> {
@@ -1457,31 +1500,36 @@ pub(crate) fn plan_deployment(
         .iter()
         .map(|bundle| bundle.local_id.clone())
         .collect();
+    // A bundle may be named by its manifest (`urn`, `aliases`): the codec is registered under
+    // every reference that reaches it, all scoped to this deployment. A package that still uses
+    // an alias is told so once per alias.
+    let codec_diagnostics = deprecated_codec_references(d, &planned_bundles);
     // Each bundle codec is minted ONCE here, on the runtime host, and handed the engine's envref
     // resolver: a codec whose bundle files name references (`secret:…`) resolves them now, at
     // the moment and through the resolver a channel binding's credentials use. A reference it
     // cannot resolve refuses the deploy (`SUTRA.CODEC.BIND_REFS_FAILED`) instead of starting a
     // codec that would fail every message. Every activation then shares the bound instance
     // (codecs are immutable `Send + Sync`), so the references are resolved once per deploy.
-    let codec_bundles: Vec<(String, sutra_codec_schema::bundle::BundleFactory)> = planned_bundles
-        .into_iter()
-        .map(|bundle| {
-            let logical = logical_urn("codec", &bundle.local_id);
-            let codec = (bundle.make)();
-            codec.bind_refs(envref_resolver).map_err(|e| {
-                format!(
-                    "[{}] codec '{}' of deployment {dep} could not resolve the references its \
-                     configuration names: {}",
-                    sutra_channels::codes::CODEC_BIND_REFS_FAILED,
-                    bundle.local_id,
-                    sutra_codec_spi::codec::sanitize(&e)
-                )
-            })?;
-            let make: sutra_codec_schema::bundle::BundleFactory =
-                std::sync::Arc::new(move || codec.clone());
-            Ok((archive_key(&logical, &dep), make))
-        })
-        .collect::<Result<_, String>>()?;
+    let mut codec_bundles: Vec<(String, sutra_codec_schema::bundle::BundleFactory)> = Vec::new();
+    for bundle in planned_bundles {
+        let codec = (bundle.make)();
+        codec.bind_refs(envref_resolver).map_err(|e| {
+            format!(
+                "[{}] codec '{}' of deployment {dep} could not resolve the references its \
+                 configuration names: {}",
+                sutra_channels::codes::CODEC_BIND_REFS_FAILED,
+                bundle.local_id,
+                sutra_codec_spi::codec::sanitize(&e)
+            )
+        })?;
+        let references = bundle.references();
+        let make: sutra_codec_schema::bundle::BundleFactory =
+            std::sync::Arc::new(move || codec.clone());
+        for (reference, _) in references {
+            let key = archive_key(&logical_of("codec", &reference), &dep);
+            codec_bundles.push((key, make.clone()));
+        }
+    }
 
     // User codec schemas → the canonical `urn:<path-derived name>` reference (the codec map
     // is keyed by the path-derived name; the engine registers each under that URN and
@@ -1772,6 +1820,7 @@ pub(crate) fn plan_deployment(
         redactors,
         codecs,
         codec_bundles,
+        codec_diagnostics,
         definitions,
         outbound,
         stores,
@@ -3181,6 +3230,7 @@ mod archive_artifact_tests {
             datastores_yaml: None,
             properties: Default::default(),
             binding_dir: std::path::PathBuf::new(),
+            bundle_codecs: Default::default(),
         }
     }
 
@@ -3442,6 +3492,7 @@ mod projected_store_wiring_tests {
             datastores_yaml: None,
             properties: Default::default(),
             binding_dir: std::path::PathBuf::new(),
+            bundle_codecs: Default::default(),
         }
     }
 
@@ -3486,6 +3537,31 @@ mod projected_store_wiring_tests {
             projected.projection().field("openedAt").unwrap().nullable,
             "minOccurs=0 is a nullable column"
         );
+    }
+
+    #[test]
+    fn a_bundle_named_by_its_manifest_is_projected_under_any_reference() {
+        let mut d = deployment_with_codec("accounts", ACCOUNTS_XSD);
+        d.schema_files.insert(
+            "accounts/codec-manifest.yaml".to_string(),
+            LoadedArtifact {
+                path: std::path::PathBuf::from("schemas/accounts/codec-manifest.yaml"),
+                content: "schemaKind: some-kind\nurn: \"urn:acme:codec:ledger\"\n\
+                          aliases: [\"urn:sutra:codec:old-ledger\"]\n"
+                    .to_string(),
+            },
+        );
+        for reference in [
+            "urn:acme:codec:ledger",
+            "urn:sutra:codec:old-ledger",
+            "urn:sutra:codec:accounts",
+            "urn:accounts",
+        ] {
+            let mut structure = structure("AccountRecord");
+            structure.schema = reference.to_string();
+            resolve_projected_store(&d, &store_def("accounts", None), &structure)
+                .unwrap_or_else(|e| panic!("{reference}: {e}"));
+        }
     }
 
     #[test]
@@ -3674,6 +3750,7 @@ mod bind_refs_tests {
             datastores_yaml: None,
             properties: Default::default(),
             binding_dir: std::path::PathBuf::new(),
+            bundle_codecs: Default::default(),
         }
     }
 
@@ -3698,5 +3775,140 @@ mod bind_refs_tests {
         // Every activation shares the one bound instance.
         let (_, make) = &plan.codec_bundles[0];
         assert!(Arc::ptr_eq(&make(), &make()));
+    }
+}
+
+#[cfg(test)]
+mod codec_identity_tests {
+    //! A bundle named by its manifest is reachable by every reference it declares, inside its
+    //! own deployment only.
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use sutra_codec_schema::bundle::{BundleCodecKind, BundleError, BundleFactory, BundleSource};
+    use sutra_codec_spi::PayloadCodec;
+    use sutra_executor::builtin_key;
+    use sutra_loader::LoadedArtifact;
+
+    const DEP: &str = "dep-0000000000000000000000e1";
+
+    fn build(_: &BundleSource<'_>) -> Result<BundleFactory, BundleError> {
+        Ok(Arc::new(|| {
+            Arc::new(sutra_formats::CsvCodec::new(';', true)) as Arc<dyn PayloadCodec>
+        }))
+    }
+
+    inventory::submit! {
+        BundleCodecKind { kind: "identity-probe", build }
+    }
+
+    fn deployment(channels: Option<&str>) -> LoadedDeployment {
+        let manifest = "schemaKind: identity-probe\nurn: \"urn:acme:codec:orders\"\n\
+                        aliases: [\"urn:sutra:codec:old-orders\"]\n";
+        let mut schema_files = BTreeMap::new();
+        schema_files.insert(
+            "orders/codec-manifest.yaml".to_string(),
+            LoadedArtifact {
+                path: std::path::PathBuf::from("schemas/orders/codec-manifest.yaml"),
+                content: manifest.to_string(),
+            },
+        );
+        LoadedDeployment {
+            id: DeploymentId::of(DEP).expect("valid deployment id"),
+            tenant: "t".to_string(),
+            module: "m".to_string(),
+            version: "1.0.0".to_string(),
+            namespace: "urn:sutra:module:m:1.0.0".to_string(),
+            processes: BTreeMap::new(),
+            process_files: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            templates: BTreeMap::new(),
+            scripts: BTreeMap::new(),
+            redactors: BTreeMap::new(),
+            codecs: BTreeMap::new(),
+            schema_files,
+            migrations: BTreeMap::new(),
+            coverage_files: BTreeMap::new(),
+            coverages: Vec::new(),
+            channels_yaml: channels.map(str::to_string),
+            datastores_yaml: None,
+            properties: Default::default(),
+            binding_dir: std::path::PathBuf::new(),
+            bundle_codecs: Default::default(),
+        }
+    }
+
+    fn registry(d: &LoadedDeployment) -> CodecRegistry {
+        let plan = plan_deployment(d).expect("plans");
+        let mut registry = CodecRegistry::with_builtins();
+        for (key, make) in &plan.codec_bundles {
+            registry.register_under(key, make());
+        }
+        registry
+    }
+
+    #[test]
+    fn a_foreign_urn_resolves_to_the_bundle() {
+        let d = deployment(None);
+        let registry = registry(&d);
+        let preferred = registry
+            .resolve("urn:acme:codec:orders", &d.id)
+            .expect("the manifest's urn");
+        for other in [
+            "urn:sutra:codec:orders",
+            "orders",
+            "urn:sutra:codec:old-orders",
+        ] {
+            let found = registry.resolve(other, &d.id).expect(other);
+            assert!(Arc::ptr_eq(&preferred, &found), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_alias_resolves_before_a_builtin_for_its_deployment_only() {
+        let d = deployment(None);
+        let mut registry = registry(&d);
+        let builtin: Arc<dyn PayloadCodec> = Arc::new(sutra_formats::CsvCodec::new(',', true));
+        registry.register_under(
+            &builtin_key("urn:sutra:codec:old-orders"),
+            Arc::clone(&builtin),
+        );
+        let here = registry
+            .resolve("urn:sutra:codec:old-orders", &d.id)
+            .expect("alias");
+        assert!(!Arc::ptr_eq(&here, &builtin));
+        let other = DeploymentId::of("dep-0000000000000000000000e2").expect("valid");
+        let there = registry
+            .resolve("urn:sutra:codec:old-orders", &other)
+            .expect("builtin");
+        assert!(Arc::ptr_eq(&there, &builtin));
+        assert!(registry.resolve("urn:acme:codec:orders", &other).is_none());
+    }
+
+    #[test]
+    fn a_deprecated_reference_is_reported_once_per_deploy() {
+        let channels = "channels:\n  \
+             - name: a\n    transport: http\n    bind: \"POST /a\"\n    \
+             codec: urn:sutra:codec:old-orders\n  \
+             - name: b\n    transport: http\n    bind: \"POST /b\"\n    codec: old-orders\n";
+        let d = deployment(Some(channels));
+        let bundles = sutra_codec_schema::plan_schema_bundles(
+            &d.schema_files
+                .iter()
+                .map(|(path, a)| (path.clone(), a.content.clone().into_bytes()))
+                .collect(),
+        )
+        .expect("plans");
+        let found = deprecated_codec_references(&d, &bundles);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, "SUTRA.CONFIG.CODEC.DEPRECATED_REFERENCE");
+        for part in [
+            "urn:sutra:codec:old-orders",
+            "urn:acme:codec:orders",
+            "channels.yaml",
+        ] {
+            assert!(found[0].message.contains(part), "{}", found[0].message);
+        }
+        assert!(deprecated_codec_references(&deployment(None), &bundles).is_empty());
     }
 }

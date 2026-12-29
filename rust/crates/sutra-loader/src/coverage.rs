@@ -513,6 +513,7 @@ mod tests {
             datastores_yaml: None,
             properties: Default::default(),
             binding_dir: PathBuf::new(),
+            bundle_codecs: Default::default(),
         }
     }
 

@@ -185,6 +185,12 @@ it. A package's `schemas/<name>/codec-manifest.yaml` declaring `schemaKind: <kin
 a registered bundle over the generic ones; an unserved kind is a fail-closed deploy error naming
 the kinds the running build actually serves.
 
+The package check asks a bundle's codec for its `declared_message_types`, `declared_attributes` and
+`shape_of` without calling `bind_refs` first, because it has no secrets. These three must answer on
+a codec whose references were never bound.
+[Naming a package codec](../building/naming-a-package-codec.md) registers a small kind from end to
+end.
+
 A market-infrastructure rail codec — an extension crate outside this repository — is the first
 user of this extension point (see [Channels and transports](../building/channels.md) and
 [Deployment packages](../building/deployment-packages.md#schema-bundles-when-a-codec-is-a-whole-profile)

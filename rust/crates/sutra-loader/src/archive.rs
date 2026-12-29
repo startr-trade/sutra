@@ -921,6 +921,7 @@ fn parse_deployment(
         properties: manifest.properties.clone(),
         // No directory backs a sealed archive; migrations travel in-memory above.
         binding_dir: PathBuf::new(),
+        bundle_codecs: Default::default(),
     };
     // Parse `coverage/**` into the deployment table and desugar-inject each route's
     // per-process sub-paths onto the referenced `ProcessDefinition`s (so the runtime cursor

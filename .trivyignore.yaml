@@ -18,6 +18,8 @@
 #   finding were removed (CVE-2026-121482, CVE-2026-107494); six were added, one of which
 #   (CVE-2026-136270) has a Debian fix the base does not carry yet. The binary's link list and its
 #   imports were read again; the fopen entry was corrected, because the binary does import it.
+#   Added 2026-12-29 for 0.9.2: CVE-2026-120664, checked on the 0.9.2 binary. The other entries
+#   were not re-triaged; their dates stand.
 #   These expire together, on purpose: one dated re-triage of the whole file beats fifteen
 #   staggered reminders. On expiry, for each entry: check whether a fixed version is now
 #   reachable (`cargo update`, or a fresh base-image digest), take it if so, and only renew
@@ -293,4 +295,16 @@ vulnerabilities:
     expired_at: 2027-01-26
   - id: CVE-2026-120666
     statement: "libssl3 leaves additional authenticated data out of the AES-SIV tag when it is supplied after the plaintext (LOW), in the distroless base. The engine never loads libssl3: readelf -d on the 0.9.1 binary names libgcc_s, libm, libc and the loader only, and the binary holds no libssl or libcrypto name for dlopen. The Kafka client's compiled-in OpenSSL is a TLS client: AES-SIV is no TLS cipher suite, and nothing in that client calls it. Debian ships no fixed package (status: affected)."
+    expired_at: 2027-01-26
+
+  # ---- Published 2026-12-22; triaged 2026-12-29 for 0.9.2 -------------------------------------
+  # Found by the 0.9.2 image scan (DB UpdatedAt 2026-12-28T13:15:19Z). Checked on the 0.9.2 binary:
+  # `readelf -d` lists libgcc_s, libm, libc and the loader only; `readelf --dyn-syms` imports no SSL_,
+  # X509_ or EVP_ function; the binary holds no libssl or libcrypto name to load at run time. The
+  # Kafka client's compiled-in OpenSSL does verify certificate chains, so its use was read in the
+  # librdkafka 2.12.1 source as well. Expires with the batch.
+  # RENEWAL CHECK: re-pull the base and re-scan; check that the Kafka transport still registers no
+  # certificate verify callback (ssl.certificate.verify_cb).
+  - id: CVE-2026-120664
+    statement: "libssl3 spends a disproportionate amount of CPU time verifying a certificate chain whose leaf carries an invalid RFC 3779 IPAddrBlocks extension (MEDIUM), in the distroless base; it needs an application verify callback that accepts verification errors. The engine never loads libssl3: readelf -d on the 0.9.2 binary names libgcc_s, libm, libc and the loader only, and the binary holds no libssl or libcrypto name for dlopen. The Kafka client's compiled-in OpenSSL 3.6.3 verifies broker certificates, but with no verify callback: librdkafka passes NULL to SSL_CTX_set_verify unless the application registers one, and the engine registers none, with certificate verification on or off. OpenSSL's default then stops at the first error, so the path is not reached. Debian ships no fixed package (status: affected)."
     expired_at: 2027-01-26

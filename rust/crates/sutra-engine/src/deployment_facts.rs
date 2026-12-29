@@ -92,6 +92,8 @@ pub struct InboundChannelFact {
     /// The sorted endpoint identities, else the bind spec.
     pub address: String,
     pub codec: String,
+    /// For a schema bundle, every reference that reaches it, in the form it is registered under.
+    pub codec_references: BTreeSet<String>,
     /// A digest of the package's schema files under the codec's folder; `None` for a bare format.
     pub schema_digest: Option<String>,
     /// The auth scheme and its properties as authored. Compared only: a message names "inbound
@@ -123,6 +125,7 @@ fn inbound_facts(
     definitions: &[ChannelDefinition],
     endpoints: &[DeclaredEndpoint],
 ) -> Vec<InboundChannelFact> {
+    let bundles = declared_bundles_of(d);
     definitions
         .iter()
         .filter(|def| !def.is_outbound())
@@ -151,16 +154,52 @@ fn inbound_facts(
                 )
                 .collect::<Vec<_>>()
                 .join("\n");
+            // A bundle answers to several references: compare the preferred one, and digest the
+            // folder that serves it, so renaming the reference alone is no change of codec.
+            let logical = sutra_executor::logical_of("codec", &codec);
+            let bundle = bundles.iter().find(|bundle| {
+                !codec.is_empty()
+                    && bundle
+                        .references()
+                        .iter()
+                        .any(|(r, _)| sutra_executor::logical_of("codec", r) == logical)
+            });
+            let (codec, folder, codec_references) = match bundle {
+                Some(bundle) => (
+                    bundle.preferred(),
+                    sutra_executor::logical_urn("codec", &bundle.local_id),
+                    bundle
+                        .references()
+                        .iter()
+                        .map(|(r, _)| sutra_executor::logical_of("codec", r))
+                        .collect(),
+                ),
+                None => (codec.clone(), codec, BTreeSet::new()),
+            };
             InboundChannelFact {
-                schema_digest: schema_digest(d, &codec),
+                schema_digest: schema_digest(d, &folder),
                 name,
                 transport: def.transport.clone(),
                 address,
                 codec,
+                codec_references,
                 auth_view,
             }
         })
         .collect()
+}
+
+/// What the package's bundle manifests call their codecs.
+fn declared_bundles_of(
+    d: &sutra_loader::LoadedDeployment,
+) -> Vec<sutra_codec_schema::UnservedBundle> {
+    let manifests = d
+        .schema_files
+        .iter()
+        .filter(|(path, _)| path.ends_with("codec-manifest.yaml"))
+        .map(|(path, artifact)| (path.clone(), artifact.content.clone().into_bytes()))
+        .collect();
+    sutra_codec_schema::declared_bundles(&manifests)
 }
 
 /// A digest over the package's schema files under the folder `codec` names, or `None` when no file
@@ -329,7 +368,13 @@ pub fn compare_with_older(
                 if new.auth_view != old.auth_view {
                     changes.push("inbound auth");
                 }
-                if new.codec != old.codec {
+                // The same codec if the candidate still answers to what the older version wrote, which
+                // may predate the manifest's `urn`.
+                if new.codec != old.codec
+                    && !new
+                        .codec_references
+                        .contains(&sutra_executor::logical_of("codec", &old.codec))
+                {
                     changes.push("codec");
                 }
                 if new.schema_digest != old.schema_digest {
@@ -1756,6 +1801,7 @@ mod tests {
             transport: Some("http".to_string()),
             address: address.to_string(),
             codec: codec.to_string(),
+            codec_references: Default::default(),
             schema_digest: None,
             auth_view: auth.to_string(),
         }
@@ -1775,6 +1821,141 @@ mod tests {
             channel: channel.to_string(),
             message_type: message_type.map(str::to_string),
             message_type_pattern: pattern.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn moving_off_an_alias_is_not_a_changed_codec() {
+        let facts_of = |codec: &str, schema: &str| {
+            let manifest = "schemaKind: k\nurn: \"urn:acme:codec:orders\"\n\
+                            aliases: [\"urn:sutra:codec:old-orders\"]\n";
+            let mut d = loaded_without_content();
+            for (path, content) in [
+                ("orders/codec-manifest.yaml", manifest),
+                ("orders/schema.xsd", schema),
+            ] {
+                d.schema_files.insert(
+                    path.to_string(),
+                    sutra_loader::LoadedArtifact {
+                        path: path.into(),
+                        content: content.to_string(),
+                    },
+                );
+            }
+            let definitions = sutra_channels::load_channel_definitions(
+                format!(
+                    "channels:\n  - name: in\n    transport: http\n    \
+                     bind: \"POST /in\"\n    codec: {codec}\n"
+                )
+                .as_bytes(),
+                "t",
+                "m",
+                "1.0.0",
+                "channels.yaml",
+            )
+            .expect("channels");
+            inbound_facts(&d, &definitions, &[]).remove(0)
+        };
+        let old = facts_of("urn:sutra:codec:old-orders", "<a/>");
+        let new = facts_of("urn:acme:codec:orders", "<a/>");
+        assert_eq!(old, new);
+        assert_eq!(new.codec, "urn:acme:codec:orders");
+        assert!(new.schema_digest.is_some());
+        let edited = facts_of("urn:acme:codec:orders", "<b/>");
+        assert_eq!(edited.codec, old.codec);
+        assert_ne!(edited.schema_digest, old.schema_digest);
+    }
+
+    #[test]
+    fn the_upgrade_onto_a_urn_is_not_a_changed_codec() {
+        let sealed = |id: &str, folder: &str, keys: &str, codec: &str| {
+            let mut d = loaded_without_content();
+            let manifest = format!("{folder}/codec-manifest.yaml");
+            d.schema_files.insert(
+                manifest.clone(),
+                sutra_loader::LoadedArtifact {
+                    path: manifest.into(),
+                    content: format!("schemaKind: k\n{keys}"),
+                },
+            );
+            let definitions = sutra_channels::load_channel_definitions(
+                format!(
+                    "channels:\n  - name: in\n    transport: http\n    \
+                     bind: \"POST /in\"\n    codec: {codec}\n"
+                )
+                .as_bytes(),
+                "t",
+                "m",
+                "1.0.0",
+                "channels.yaml",
+            )
+            .expect("channels");
+            let mut facts = version(id, &["POST /in"]);
+            facts.inbound = inbound_facts(&d, &definitions, &[]);
+            facts.subscriptions =
+                vec![subscription(SubscriptionKind::Wait, "W1", "in", None, None)];
+            facts
+        };
+        let changes = |new: &DeploymentFacts, old: &DeploymentFacts| -> Vec<String> {
+            compare_with_older(new, old)
+                .0
+                .iter()
+                .map(|changed| format!("{changed:?}"))
+                .collect()
+        };
+        // Sealed before the keys existed.
+        let v1 = sealed("v1", "old-orders", "", "urn:sutra:codec:old-orders");
+        let v2 = sealed(
+            "v2",
+            "orders",
+            "urn: \"urn:acme:codec:orders\"\naliases: [\"urn:sutra:codec:old-orders\"]\n",
+            "urn:acme:codec:orders",
+        );
+        let renamed = changes(&v2, &v1);
+        assert_eq!(renamed.len(), 1, "the folder moved: {renamed:?}");
+        assert!(renamed[0].contains("\"schema\""), "{renamed:?}");
+        assert!(!renamed[0].contains("\"codec\""), "{renamed:?}");
+
+        // Only `urn` added, the channel untouched.
+        let named = sealed(
+            "v2",
+            "old-orders",
+            "urn: \"urn:acme:codec:orders\"\n",
+            "urn:sutra:codec:old-orders",
+        );
+        let found = changes(&named, &v1);
+        assert!(!found.iter().any(|c| c.contains("\"codec\"")), "{found:?}");
+
+        // A reference the candidate no longer answers to is a changed codec.
+        let other = sealed("v2", "orders", "", "orders");
+        let found = changes(&other, &v1);
+        assert!(found.iter().any(|c| c.contains("\"codec\"")), "{found:?}");
+    }
+
+    fn loaded_without_content() -> sutra_loader::LoadedDeployment {
+        sutra_loader::LoadedDeployment {
+            id: sutra_executor::DeploymentId::of("dep-0000000000000000000000e3")
+                .expect("valid deployment id"),
+            tenant: "t".to_string(),
+            module: "m".to_string(),
+            version: "1.0.0".to_string(),
+            namespace: "urn:sutra:module:m:1.0.0".to_string(),
+            processes: Default::default(),
+            process_files: Default::default(),
+            rules: Default::default(),
+            templates: Default::default(),
+            scripts: Default::default(),
+            redactors: Default::default(),
+            codecs: Default::default(),
+            schema_files: Default::default(),
+            migrations: Default::default(),
+            coverage_files: Default::default(),
+            coverages: Vec::new(),
+            channels_yaml: None,
+            datastores_yaml: None,
+            properties: Default::default(),
+            binding_dir: Default::default(),
+            bundle_codecs: Default::default(),
         }
     }
 

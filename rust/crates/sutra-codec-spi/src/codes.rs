@@ -26,3 +26,9 @@ pub const CONFIG_CODEC_MANIFEST_MISSING: &str = "SUTRA.CONFIG.CODEC_MANIFEST.MIS
 pub const CONFIG_CODEC_MANIFEST_INVALID: &str = "SUTRA.CONFIG.CODEC_MANIFEST.INVALID";
 /// The `schemas/` folder layout is invalid (loose file, mixed kinds, empty codec folder).
 pub const CONFIG_CODEC_LAYOUT_INVALID: &str = "SUTRA.CONFIG.CODEC_LAYOUT.INVALID";
+/// Two codecs of one package answer to one reference, or an alias names a built-in format.
+pub const CONFIG_CODEC_REFERENCE_CONFLICT: &str = "SUTRA.CONFIG.CODEC.REFERENCE_CONFLICT";
+/// A package file uses a codec by one of its aliases (a warning).
+pub const CONFIG_CODEC_DEPRECATED_REFERENCE: &str = "SUTRA.CONFIG.CODEC.DEPRECATED_REFERENCE";
+/// A bundle's alias takes over a schema folder that still has files of its own.
+pub const CONFIG_CODEC_RETIRED_FOLDER: &str = "SUTRA.CONFIG.CODEC.RETIRED_FOLDER";

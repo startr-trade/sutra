@@ -27,6 +27,7 @@ use sutra_bpmn::model::{
 };
 use sutra_bpmn::qbindings::SourceBinding;
 use sutra_channels::{load_channel_definitions, ChannelDefinition, CODEC_BUILTIN_URN_PREFIX};
+use sutra_codec_schema::{schema_codec_loader::CodecLoadError, UnservedBundle};
 use sutra_codec_spi::shape::{PathResolution, SchemaShape};
 use sutra_codec_spi::{AttributeSpec, PayloadCodec};
 use sutra_datastore::projection::Projection;
@@ -558,6 +559,7 @@ pub fn validate_deployment_with_manifests(
     }
     check_validation_posture(deployment, &definitions, &dep_label, out);
     check_codec_manifests(deployment, &dep_label, out);
+    check_codec_identity(deployment, &dep_label, out);
     check_navigation_paths(deployment, &definitions, &dep_label, out);
     check_output_conformance(deployment, &definitions, manifests, &dep_label, out);
     check_rules_applicability(deployment, &definitions, manifests, &dep_label, out);
@@ -859,6 +861,205 @@ fn user_codec_name(codec_ref: &str) -> &str {
     r.strip_prefix("urn:").unwrap_or(r)
 }
 
+/// The archive's own bundle codecs, by every reference that reaches them.
+pub struct BundleCodecs {
+    by_reference: BTreeMap<String, BundleRef>,
+    /// Bundle folders whose kind this build does not serve.
+    unserved: Vec<UnservedBundle>,
+    /// Why nothing was built.
+    fault: Option<CodecLoadError>,
+    /// Every bundle folder's manifest as declared, built or not.
+    declared: Vec<UnservedBundle>,
+}
+
+pub(crate) struct BundleRef {
+    /// Made without `bind_refs`: a package check has no secrets.
+    pub codec: Arc<dyn PayloadCodec>,
+    pub preferred: String,
+    pub deprecated: bool,
+}
+
+impl std::fmt::Debug for BundleCodecs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundleCodecs")
+            .field("references", &self.by_reference.keys())
+            .field("unserved", &self.unserved)
+            .field("fault", &self.fault)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BundleCodecs {
+    fn build(deployment: &LoadedDeployment) -> BundleCodecs {
+        let files: BTreeMap<String, Vec<u8>> = deployment
+            .schema_files
+            .iter()
+            .map(|(path, artifact)| (path.clone(), artifact.content.clone().into_bytes()))
+            .collect();
+        let mut codecs = BundleCodecs {
+            by_reference: BTreeMap::new(),
+            unserved: Vec::new(),
+            fault: None,
+            declared: sutra_codec_schema::declared_bundles(&files),
+        };
+        match sutra_codec_schema::plan_served_schema_bundles(&files) {
+            Ok((planned, unserved)) => {
+                codecs.unserved = unserved;
+                for bundle in planned {
+                    let codec = (bundle.make)();
+                    let preferred = bundle.preferred();
+                    for (reference, deprecated) in bundle.references() {
+                        // A format is chosen before any codec is looked up.
+                        let is_format = reference
+                            .strip_prefix(CODEC_BUILTIN_URN_PREFIX)
+                            .is_some_and(|short| builtin_format_names().contains(short));
+                        if !is_format {
+                            codecs.by_reference.insert(
+                                sutra_executor::logical_of("codec", &reference),
+                                BundleRef {
+                                    codec: Arc::clone(&codec),
+                                    preferred: preferred.clone(),
+                                    deprecated,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Err(fault) => codecs.fault = Some(fault),
+        }
+        codecs
+    }
+
+    /// The built bundle `reference` reaches; a bare name means `urn:sutra:codec:<name>`.
+    pub(crate) fn get(&self, reference: &str) -> Option<&BundleRef> {
+        self.by_reference
+            .get(&sutra_executor::logical_of("codec", reference.trim()))
+    }
+
+    /// `reference` names a bundle of a package whose bundles did not build.
+    fn silenced(&self, reference: &str) -> bool {
+        self.fault.is_some() && find_bundle(&self.declared, reference).is_some()
+    }
+
+    /// The bundle declared in folder `local` (`':'`-separated). Its XSDs are its own: the engine
+    /// registers no `urn:<folder>` codec for them.
+    fn bundle_folder(&self, local: &str) -> Option<&UnservedBundle> {
+        self.declared
+            .iter()
+            .find(|bundle| !bundle.kind.is_empty() && bundle.local_id == local)
+    }
+
+    /// What a package's bundles add to a "codec not found" message, as a suffix: the kind this
+    /// build does not serve, or the reference to write instead of a bundle's folder path.
+    fn not_found_reason(&self, reference: &str) -> Option<String> {
+        let folder = self.bundle_folder(user_codec_name(reference));
+        let unserved = find_bundle(&self.unserved, reference).or_else(|| {
+            let local = &folder?.local_id;
+            self.unserved.iter().find(|u| u.local_id == *local)
+        });
+        if let Some(bundle) = unserved {
+            // The kind is free text from the package: keep it to one short line.
+            let kind: String = bundle
+                .kind
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            return Some(format!(
+                " — schemas/{} declares kind '{kind}', which this build does not serve",
+                bundle.local_id.replace(':', "/")
+            ));
+        }
+        folder.map(|bundle| {
+            format!(
+                " — schemas/{} is a schema bundle: reference it as '{}'",
+                bundle.local_id.replace(':', "/"),
+                bundle.preferred()
+            )
+        })
+    }
+}
+
+fn find_bundle<'a>(bundles: &'a [UnservedBundle], reference: &str) -> Option<&'a UnservedBundle> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return None;
+    }
+    let logical = sutra_executor::logical_of("codec", reference);
+    bundles.iter().find(|bundle| {
+        bundle
+            .references()
+            .iter()
+            .any(|(r, _)| sutra_executor::logical_of("codec", r) == logical)
+    })
+}
+
+fn bundle_codecs(deployment: &LoadedDeployment) -> &BundleCodecs {
+    deployment
+        .bundle_codecs
+        .get_or_init(|| Arc::new(BundleCodecs::build(deployment)))
+}
+
+/// Reports what is wrong with how the package names its bundle codecs: a bundle that does not
+/// build, a reference two codecs claim, a folder an alias left behind, an alias still in use.
+fn check_codec_identity(
+    deployment: &LoadedDeployment,
+    dep_label: &str,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    let bundles = bundle_codecs(deployment);
+    if let Some(fault) = &bundles.fault {
+        let (code, detail) =
+            match fault.code() {
+                code @ (codes::CONFIG_CODEC_REFERENCE_CONFLICT
+                | codes::CONFIG_CODEC_RETIRED_FOLDER) => (code, fault.message().to_string()),
+                code => (
+                    codes::CONFIG_CODEC_MANIFEST_REJECTED,
+                    format!("{} [{code}]", fault.message()),
+                ),
+            };
+        // A generic codec folder's manifest is also judged by `check_codec_manifests`.
+        let reported = out.iter().any(|d| {
+            d.code == codes::CONFIG_CODEC_MANIFEST_REJECTED && d.message.contains(fault.message())
+        });
+        if !reported {
+            out.push(
+                LintDiagnostic::error(code, format!("deployment {dep_label}: {detail}"))
+                    .at_file("schemas"),
+            );
+        }
+        return;
+    }
+
+    let mut used: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for (reference, file) in crate::codec_refs::codec_references(deployment) {
+        let Some(bundle) = bundles.get(&reference).filter(|b| b.deprecated) else {
+            continue;
+        };
+        // Name the alias as the manifest spells it: a bare name stands for the engine's form.
+        let alias = if reference.starts_with("urn:") {
+            reference
+        } else {
+            sutra_executor::logical_of("codec", &reference)
+        };
+        used.entry(alias)
+            .or_insert_with(|| (bundle.preferred.clone(), BTreeSet::new()))
+            .1
+            .insert(file);
+    }
+    for (alias, (preferred, files)) in used {
+        out.push(LintDiagnostic::warning(
+            codes::CONFIG_CODEC_DEPRECATED_REFERENCE,
+            format!(
+                "deployment {dep_label}: codec reference '{alias}' is deprecated: write \
+                 '{preferred}' (used in {})",
+                files.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
+}
+
 /// What a channel's codec declares, for the uniqueness/conformance checks.
 enum DeclaredTypes {
     /// No codec bound — schema-less ingress.
@@ -885,6 +1086,19 @@ fn declared_types(deployment: &LoadedDeployment, codec_name: &str) -> DeclaredTy
     let name = codec_name.trim();
     if name.is_empty() {
         return DeclaredTypes::NoCodec;
+    }
+    // The package's own bundle first, as at run time: its types are the ones that will run.
+    let bundles = bundle_codecs(deployment);
+    if let Some(bundle) = bundles.get(name) {
+        let mut declared = bundle.codec.declared_message_types();
+        if declared.is_empty() {
+            return DeclaredTypes::Open;
+        }
+        declared.sort();
+        return DeclaredTypes::Closed(declared);
+    }
+    if bundles.silenced(name) {
+        return DeclaredTypes::Open;
     }
     // Engine-provided / global codecs — the reserved `urn:sutra:codec:<name>` reference or a
     // bare short name (`raw-text`, a message-standard codec's name), mirroring
@@ -913,15 +1127,21 @@ fn declared_types(deployment: &LoadedDeployment, codec_name: &str) -> DeclaredTy
     // check failing at its one job. So the bare form is now rejected, and the diagnostic names
     // the form to write.
     let local = user_codec_name(name);
-    if name == local && deployment.codecs.contains_key(local) {
-        return DeclaredTypes::Unknown; // bare name: resolvable here, unresolvable at runtime
+    if bundles.bundle_folder(local).is_none() {
+        if name == local && deployment.codecs.contains_key(local) {
+            return DeclaredTypes::Unknown; // bare name: resolvable here, unresolvable at runtime
+        }
+        if let Some(xsds) = deployment.codecs.get(local) {
+            let refs: Vec<&[u8]> = xsds.iter().map(|a| a.content.as_bytes()).collect();
+            let compiled = sutra_codec_schema::StructuralCodec::compile(name, &refs);
+            let mut roots: Vec<String> = compiled.roots().iter().cloned().collect();
+            roots.sort();
+            return DeclaredTypes::Closed(roots);
+        }
     }
-    if let Some(xsds) = deployment.codecs.get(local) {
-        let refs: Vec<&[u8]> = xsds.iter().map(|a| a.content.as_bytes()).collect();
-        let compiled = sutra_codec_schema::StructuralCodec::compile(name, &refs);
-        let mut roots: Vec<String> = compiled.roots().iter().cloned().collect();
-        roots.sort();
-        return DeclaredTypes::Closed(roots);
+    // While a manifest is at fault, what it would have named is unknown: that fault is the finding.
+    if bundles.fault.is_some() {
+        return DeclaredTypes::Open;
     }
     DeclaredTypes::Unknown
 }
@@ -950,6 +1170,13 @@ fn resolve_codec_for_shape(
     codec_name: &str,
 ) -> Option<Arc<dyn PayloadCodec>> {
     let name = codec_name.trim();
+    let bundles = bundle_codecs(deployment);
+    if let Some(bundle) = bundles.get(name) {
+        return Some(Arc::clone(&bundle.codec));
+    }
+    if bundles.silenced(name) {
+        return None;
+    }
     let short = name.strip_prefix(CODEC_BUILTIN_URN_PREFIX).unwrap_or(name);
     if let Some(codec) = sutra_codec_spi::builtin_codecs()
         .into_iter()
@@ -958,6 +1185,9 @@ fn resolve_codec_for_shape(
         return Some(codec);
     }
     let local = user_codec_name(name);
+    if bundles.bundle_folder(local).is_some() {
+        return None;
+    }
     let xsds = deployment.codecs.get(local)?;
     let refs: Vec<&[u8]> = xsds.iter().map(|a| a.content.as_bytes()).collect();
     // The validating build retains the compiled schema set that `shape_of` navigates; `formats`
@@ -1089,7 +1319,11 @@ fn check_channel_declarations(
                         deployment.namespace,
                         // The near-miss worth naming: a schemas/<folder> codec referenced without
                         // the `urn:` prefix the runtime registers it under.
-                        if deployment.codecs.contains_key(def.binding.codec.trim()) {
+                        if let Some(reason) =
+                            bundle_codecs(deployment).not_found_reason(&def.binding.codec)
+                        {
+                            reason
+                        } else if deployment.codecs.contains_key(def.binding.codec.trim()) {
                             format!(
                                 " — the schema codec exists; reference it as 'urn:{}'",
                                 def.binding.codec.trim()
@@ -2152,7 +2386,7 @@ fn check_replies(
                 let declared = declared_types(deployment, &def.binding.codec);
                 let declared_list = declared.as_list();
                 for message_type in &reply_types {
-                    if declared_list.is_empty() {
+                    if declared_list.is_empty() && bundle_codecs(deployment).fault.is_none() {
                         out.push(
                             LintDiagnostic::warning(
                                 codes::CHANNEL_REPLY_SCHEMALESS,
@@ -3320,17 +3554,28 @@ enum StructureFields {
 /// `sutra_xsd` subset is *unverifiable*, not wrong — the honest warning, never a false error.
 fn structure_fields(deployment: &LoadedDeployment, structure: &StructureRef) -> StructureFields {
     let reference = structure.schema.trim();
+    // A bundle named by its manifest is found as the engine finds it, ahead of a built-in.
+    let bundle = crate::codec_refs::structure_schema_bundle(deployment, reference);
     let builtin = reference
         .strip_prefix(CODEC_BUILTIN_URN_PREFIX)
         .unwrap_or(reference);
-    if builtin_codec_names().contains(builtin) {
+    if bundle.is_none() && builtin_codec_names().contains(builtin) {
         return StructureFields::Unverifiable(format!(
             "'structure.schema' names the engine-provided codec '{builtin}', whose type set is \
              open (no declared field list to project)"
         ));
     }
-    let local = user_codec_name(reference);
+    let local = bundle
+        .as_deref()
+        .unwrap_or_else(|| user_codec_name(reference));
     let Some(xsds) = deployment.codecs.get(local) else {
+        if bundle.is_some() {
+            return StructureFields::Unknown(format!(
+                "'structure.schema' names '{reference}', the schema bundle in schemas/{}, which \
+                 has no XSD files to project from",
+                local.replace(':', "/")
+            ));
+        }
         // A codec folder with no XSDs is a JSON-Schema or schema-bundle codec: it exists, but
         // this pass cannot enumerate its fields (its facets are not carried, see the design's
         // §4.5 note), so it is unprovable rather than unknown.
@@ -3354,9 +3599,11 @@ fn structure_fields(deployment: &LoadedDeployment, structure: &StructureRef) -> 
     let set = match sutra_xsd::SchemaSet::compile(&refs) {
         Ok(set) => set,
         Err(e) => {
-            return StructureFields::Unverifiable(format!(
-                "schema '{local}' is outside the supported XSD subset ({e})"
-            ))
+            let reason = format!("schema '{local}' is outside the supported XSD subset ({e})");
+            return match bundle {
+                Some(_) => StructureFields::Unknown(reason),
+                None => StructureFields::Unverifiable(reason),
+            };
         }
     };
     for schema in set.schemas() {
@@ -5248,8 +5495,12 @@ fn check_message_decodes(
                                 format!(
                                     "deployment {dep_label}: <q:decode name=\"{}\"> names codec \
                                      '{}', which is neither built in nor in this package. A \
-                                     package codec is written urn:<folder under schemas/>.",
-                                    decode.name, decode.codec
+                                     package codec is written urn:<folder under schemas/>.{}",
+                                    decode.name,
+                                    decode.codec,
+                                    bundle_codecs(deployment)
+                                        .not_found_reason(&decode.codec)
+                                        .unwrap_or_default()
                                 ),
                             )
                             .at_node(&process.id, node.id()),
@@ -7066,8 +7317,11 @@ fn check_output_conformance(
                                 format!(
                                     "deployment {dep_label}: process '{}' ({site}) states codec \
                                      '{stated}' for its output, but this deployment carries no \
-                                     such codec",
-                                    process.id
+                                     such codec{}",
+                                    process.id,
+                                    bundle_codecs(deployment)
+                                        .not_found_reason(stated)
+                                        .unwrap_or_default()
                                 ),
                             )
                             .at_node(&process.id, id),
@@ -7450,7 +7704,10 @@ fn resolve_source_message_type(
 /// Visit every node of a process recursively, descending into embedded sub-process /
 /// transaction / ad-hoc / event-sub-process definitions and loop wrappers; the callback
 /// receives the DEFINITION owning the node (whose `bindings_for` resolves it).
-fn visit_nodes(process: &ProcessDefinition, visit: &mut impl FnMut(&ProcessDefinition, &Node)) {
+pub(crate) fn visit_nodes(
+    process: &ProcessDefinition,
+    visit: &mut impl FnMut(&ProcessDefinition, &Node),
+) {
     fn visit_in(
         owner: &ProcessDefinition,
         node: &Node,
@@ -7798,6 +8055,7 @@ mod tests {
             datastores_yaml: None,
             properties: Default::default(),
             binding_dir: PathBuf::new(),
+            bundle_codecs: Default::default(),
         }
     }
 
@@ -8129,6 +8387,7 @@ mod tests {
             datastores_yaml: None,
             properties: Default::default(),
             binding_dir: PathBuf::new(),
+            bundle_codecs: Default::default(),
         }
     }
 

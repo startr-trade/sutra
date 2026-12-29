@@ -13,6 +13,10 @@ pub type CodecRefResolver = fn(&str) -> Result<String, String>;
 
 /// A payload codec: name + accepted content types + total decode + encode (the inverse).
 ///
+/// **Declarations need no secrets.** `declared_message_types`, `declared_attributes` and
+/// `shape_of` must answer on an instance whose [`PayloadCodec::bind_refs`] was never called:
+/// the package check asks them offline.
+///
 /// **`Send + Sync` is required** (execution scale-out §2 row 10): a compiled codec is
 /// immutable after deployment, and the engine builds the codec registry ONCE per activation
 /// and shares it across every actor lane rather than compiling one copy per lane. A codec is a

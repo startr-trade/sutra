@@ -384,6 +384,9 @@ A few things fall out of that shape:
   `<your-kind>` shadows the globally-registered `urn:sutra:codec:<your-kind>` **for that deployment
   only** — a second version of the same module with a different edition mapping registers under its
   own `deploymentId` and runs side by side, no collision.
+- **The manifest may give the codec a name of its own** (`urn`, `aliases`; 0.9.2), so channels and
+  flows refer to a name that stays when the folder moves. See
+  [Naming a package codec](naming-a-package-codec.md).
 - **Deploy-time errors are fail-closed**: an unknown wrapper name, a wrapper listed under the
   wrong direction, a missing or uncompilable schema file, or a schema whose namespace doesn't match
   the expected one all reject the archive rather than deploy something that silently validates less

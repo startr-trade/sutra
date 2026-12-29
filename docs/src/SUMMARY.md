@@ -16,6 +16,7 @@
 - [Concepts](building/concepts.md)
 - [Deployment packages](building/deployment-packages.md)
 - [Channels and transports](building/channels.md)
+- [Naming a package codec](building/naming-a-package-codec.md)
 - [Calling a language model](building/llm-channels.md)
 - [The q: namespace](building/q-namespace.md)
 - [Rules: DMN, FEEL, and .srl](building/rules.md)

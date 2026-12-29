@@ -132,6 +132,12 @@ the transports the CLI links (HTTP) and reports a channel on any other as
 `SUTRA.DEPLOY.DATASTORE.SHARED_CONNECTION`. See [One endpoint, one
 deployment](../building/endpoint-claims.md).
 
+A [schema bundle](../building/naming-a-package-codec.md) is checked with its own codec: its message
+types, attributes and shapes, under every reference its manifest declares. The CLI can do that only
+for the bundle kinds it serves. For any other kind it reports the channel
+`SUTRA.INBOUND.CODEC_NOT_FOUND` and says that this build does not serve the kind, so lint such a
+package with the CLI of the distribution that has the codec.
+
 **Audit, `--audit` and `--fix audit` (0.9).** `--audit` prints, per process, whether it declares
 `<q:audit>`, the effective `events` and `capture`, and for every element whether it is audited and
 which rule decided it. A process with no tag is reported `SUTRA.LINT.AUDIT.NOT_DECLARED`: no tag, no
@@ -387,7 +393,7 @@ deduplicated. See [Recording audit points](../building/recording-audit-points.md
 ### `sutra version`
 
 ```
-sutra version            # sutra 0.9.1 (1a2b3c4, built 2026-11-15)
+sutra version            # sutra 0.9.2 (1a2b3c4, built 2026-11-15)
 sutra --version          # identical text
 sutra version --format json
 ```
@@ -395,8 +401,8 @@ sutra version --format json
 Prints the tool version and the build it came from. The parenthesis names the commit the binary
 was built from (`-dirty` appended when tracked files had uncommitted changes) and that commit's
 date in UTC. It is never the wall clock, so two builds of one commit print the same line. An
-unknown part is left out rather than guessed: `sutra 0.9.1 (1a2b3c4)` without a date, plain
-`sutra 0.9.1` when git is unavailable and no build variable was set. A release build takes both
+unknown part is left out rather than guessed: `sutra 0.9.2 (1a2b3c4)` without a date, plain
+`sutra 0.9.2` when git is unavailable and no build variable was set. A release build takes both
 from `SUTRA_BUILD_COMMIT` and `SOURCE_DATE_EPOCH`; a local build reads them from git. The engine
 image's `sutra-engine --version` prints the same, and its `sutra-engine starting` log line carries
 `version`, `commit` and `built` fields.
@@ -408,7 +414,7 @@ binary name prints that name, and one that versions itself independently of the 
 
 ```
 <tool> 2.0.0
-sutra  0.9.1 (engine)
+sutra  0.9.2 (engine)
 ```
 
 The tool's own version is its first line read up to the first ` (`, so a distribution may print
@@ -421,7 +427,7 @@ reporting tool's own, `engine` the embedded engine's (equal for this binary). `c
 `built` are present when known:
 
 ```json
-{"name":"sutra","version":"0.9.1","engine":"0.9.1","commit":"1a2b3c4","built":"2026-11-15"}
+{"name":"sutra","version":"0.9.2","engine":"0.9.2","commit":"1a2b3c4","built":"2026-11-15"}
 ```
 
 ---
