@@ -10,13 +10,13 @@ const PACKAGE_YAML: &str = "labels:\n  \"tenant\": \"t1\"\n  \"module\": \"demo\
 const NO_IDEMPOTENCY_KEY: &str = "SUTRA.CHANNEL.NO_IDEMPOTENCY_KEY";
 
 fn lint(process_extensions: &str, source_attributes: &str, channel: &str) -> LintReport {
+    // A counter, not the clock: these tests run side by side in one process, and where the clock
+    // ticks in microseconds two of them drew the same folder and one read the other's channel.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let root = std::env::temp_dir().join(format!(
         "lint-queue-dedup-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let bpmn = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
