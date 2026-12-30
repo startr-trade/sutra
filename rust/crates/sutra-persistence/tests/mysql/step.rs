@@ -3,14 +3,18 @@
 
 use std::collections::BTreeMap;
 
-use sutra_persistence::mysql::step::{commit_step, write_step_in};
+use sutra_persistence::mysql::step::{
+    commit_instance_cancel, commit_step, write_instance_cancel_in, write_step_in,
+};
 use sutra_persistence::mysql::stores::{
-    MySqlAliasStore, MySqlInstanceStore, MySqlOutboxStore, MySqlWaitStateStore,
+    MySqlAliasStore, MySqlChannelConcurrencyStore, MySqlInstanceStore, MySqlOutboxStore,
+    MySqlWaitStateStore,
 };
 use sutra_persistence::snapshot::InstanceSnapshot;
-use sutra_persistence::step::{StepAlias, StepWait, StepWrite};
+use sutra_persistence::step::{InstanceCancelOutcome, StepAlias, StepWait, StepWrite};
 use sutra_persistence::stores::{
-    AliasStore, InstanceStore, OutboxEntry, OutboxStore, ReplyMode, WaitStateStore, WaitingFilter,
+    AliasStore, ChannelConcurrencyStore, InstanceStore, OutboxEntry, OutboxStore, ReplyMode,
+    WaitStateStore, WaitingFilter,
 };
 use sutra_persistence::PersistenceError;
 use uuid::Uuid;
@@ -292,4 +296,74 @@ async fn step_rejects_foreign_outbox_entries() {
     let err = commit_step(&pool, &bad).await.unwrap_err();
     assert!(matches!(err, PersistenceError::InvalidArgument(_)));
     assert_eq!(table_counts(&pool).await, (0, 0, 0, 0));
+}
+
+/// An instance parked with a wait row, a live alias and a channel admission row.
+async fn parked_and_admitted(pool: &sqlx::MySqlPool) -> Uuid {
+    let instance_id = Uuid::new_v4();
+    commit_step(pool, &step(instance_id)).await.unwrap();
+    MySqlChannelConcurrencyStore::new(pool.clone())
+        .record_started(&dep_a(), instance_id, "intake")
+        .await
+        .unwrap();
+    instance_id
+}
+
+/// What a cancel touches: waiting rows, live aliases, admission rows and instance rows.
+async fn cancel_footprint(pool: &sqlx::MySqlPool) -> (i64, i64, i64, i64) {
+    let count = |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(pool);
+    (
+        count("SELECT COUNT(*) FROM waiting_event WHERE status = 'WAITING'")
+            .await
+            .unwrap(),
+        count("SELECT COUNT(*) FROM alias_index WHERE live = TRUE")
+            .await
+            .unwrap(),
+        count("SELECT COUNT(*) FROM channel_instance")
+            .await
+            .unwrap(),
+        count("SELECT COUNT(*) FROM instance_state").await.unwrap(),
+    )
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_cancel_ends_waits_aliases_and_instance_together() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+
+    assert_eq!(
+        commit_instance_cancel(&pool, &dep_a(), instance_id)
+            .await
+            .unwrap(),
+        InstanceCancelOutcome::Cancelled { retained: false }
+    );
+    assert_eq!(cancel_footprint(&pool).await, (0, 0, 0, 0));
+
+    // A second cancel finds no instance.
+    assert_eq!(
+        commit_instance_cancel(&pool, &dep_a(), instance_id)
+            .await
+            .unwrap(),
+        InstanceCancelOutcome::NotFound
+    );
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_dropped_cancel_leaves_every_row() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+
+    {
+        let mut tx = sutra_persistence::mysql::scope::begin_tx(&pool)
+            .await
+            .unwrap();
+        write_instance_cancel_in(&mut tx, &dep_a(), instance_id)
+            .await
+            .unwrap();
+        // tx dropped here WITHOUT commit.
+    }
+
+    assert_eq!(cancel_footprint(&pool).await, (1, 1, 1, 1));
 }

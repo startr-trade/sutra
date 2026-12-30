@@ -88,7 +88,7 @@ pub struct LoadedDeployment {
     pub codecs: BTreeMap<String, Vec<LoadedArtifact>>,
     /// Every effective file under `schemas/`, keyed by its `'/'`-separated subpath relative
     /// to `schemas/`: the XSDs of [`Self::codecs`] PLUS non-XSD companions
-    /// (`codec-manifest.yaml`) — what `sutra package` writes to the archive's `schemas/**`.
+    /// (`codec-manifest.yaml`, a codec folder's `.srl` files) — what `sutra package` writes to the archive's `schemas/**`.
     /// Tenant-own shadows the library per codec folder (whole-folder replacement, mirroring
     /// [`Self::codecs`]).
     pub schema_files: BTreeMap<String, LoadedArtifact>,
@@ -127,7 +127,8 @@ pub struct LoadedDeployment {
 /// Codec-schema discovery under a module version's `schemas/` folder: each SUBFOLDER is
 /// one codec (all `*.xsd` beneath it compose it, keyed by the folder base name — the
 /// structural-codec convention); a flat `schemas/<name>.xsd` keys by file stem. Also
-/// returns the full FILE set by subpath (XSDs plus `codec-manifest.yaml` companions) —
+/// returns the full FILE set by subpath (XSDs plus `codec-manifest.yaml` and `.srl`
+/// companions) —
 /// what `sutra package` materialises into the archive's `schemas/**`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn read_codec_schemas(
@@ -151,8 +152,12 @@ pub(crate) fn read_codec_schemas(
             if !xsds.is_empty() {
                 out.insert(name.clone(), xsds.into_values().collect());
             }
-            // The whole folder travels (schema files + codec-manifest.yaml companions).
-            for (sub, artifact) in walk_artifact_files(&entry, &[".xsd", ".yaml", ".yml"])? {
+            // The whole folder travels (schema files + codec-manifest.yaml companions + the
+            // `.srl` rule-language files a manifest may name). A `.srl` file here is carried
+            // as it is, neither parsed nor linted by the loader: the codec that owns the
+            // bundle judges it.
+            for (sub, artifact) in walk_artifact_files(&entry, &[".xsd", ".yaml", ".yml", ".srl"])?
+            {
                 files.insert(format!("{name}/{sub}"), artifact);
             }
         } else if entry.is_file() {

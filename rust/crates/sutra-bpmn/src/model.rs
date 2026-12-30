@@ -628,6 +628,10 @@ impl Node {
             Node::SubProcess { inner, .. } | Node::TransactionSubProcess { inner, .. } => {
                 !inner.is_sync_eligible()
             }
+            // A loop waits when what it repeats does.
+            Node::MultiInstance { inner, .. } | Node::StandardLoop { inner, .. } => {
+                inner.is_wait_state()
+            }
             _ => false,
         }
     }
@@ -681,6 +685,9 @@ pub struct ProcessDefinition {
     /// won. Carried for `sutra lint` only — the runtime sees just the merged
     /// [`Self::declared_variables`].
     pub shadowed_bpmn_variables: Vec<ShadowedBpmnVariable>,
+    /// Elements whose loop marker the loader did not apply. For `sutra lint` and the deploy check
+    /// only: the runtime runs each such element once.
+    pub ignored_loop_markers: Vec<String>,
     /// Path-coverage metric — the tracked routes declared by `<q:coverage>` on this process.
     pub coverage_paths: Vec<CoveragePath>,
     /// Process-level `<q:audit>` declaration. `None` = the process declares no `<q:audit>` and is
@@ -802,6 +809,7 @@ impl ProcessDefinition {
             bindings,
             declared_variables,
             shadowed_bpmn_variables: Vec::new(),
+            ignored_loop_markers: Vec::new(),
             coverage_paths: Vec::new(),
             audit: None,
             audit_plan,
@@ -820,6 +828,14 @@ impl ProcessDefinition {
         shadowed: Vec<ShadowedBpmnVariable>,
     ) -> ProcessDefinition {
         self.shadowed_bpmn_variables = shadowed;
+        self
+    }
+
+    /// A copy of this process with the elements whose loop marker was not applied recorded (set by
+    /// the parser after assembly).
+    #[must_use]
+    pub fn with_ignored_loop_markers(mut self, node_ids: Vec<String>) -> ProcessDefinition {
+        self.ignored_loop_markers = node_ids;
         self
     }
 

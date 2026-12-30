@@ -16,6 +16,9 @@ message. The engine rehydrates and runs to completion.
 That split is deliberate: full human-task management and forms are a much larger scope than a
 workflow engine's core job, and Sutra doesn't try to own them.
 
+A wait belongs at the top level of a process that no call activity calls; inside a sub-process or a
+called process it is refused at deploy.
+
 ## The construct: an intermediate message catch event
 
 The honest BPMN construct is the **intermediate message catch event** — "pause until message *M*

@@ -59,6 +59,12 @@ pub const RUNTIME_RETRY_EXHAUSTED: &str = "SUTRA.RUNTIME.RETRY.EXHAUSTED";
 /// policy that never fires is exactly the kind of silent no-op this engine refuses to ship.
 pub const DISPATCH_RETRY_UNSUPPORTED_CONTEXT: &str = "SUTRA.DISPATCH.RETRY.UNSUPPORTED_CONTEXT";
 
+/// A scope that runs within one step (sub-process, transaction, event sub-process, ad-hoc
+/// sub-process, called process) ended with a wait nobody answered. Its runner cannot keep the
+/// wait, so the instance fails instead of going past it. The loader and lint refuse the
+/// placements they can see; this is the runtime floor for a package already deployed.
+pub const DISPATCH_WAIT_UNSUPPORTED_CONTEXT: &str = "SUTRA.DISPATCH.WAIT.UNSUPPORTED_CONTEXT";
+
 pub const OUTBOUND_REPLY_DEST_REQUIRED_NOT_SET: &str = "SUTRA.OUTBOUND.REPLY_DEST_REQUIRED_NOT_SET";
 pub const OUTBOUND_REPLY_AUTH_RESOLVER_NOT_FOUND: &str =
     "SUTRA.OUTBOUND.REPLY_AUTH_RESOLVER_NOT_FOUND";

@@ -15,6 +15,7 @@ migration family of its own for audit. What changes on upgrade is listed in
 | **Linter and codemod** | `sutra lint --audit` shows what is audited and why; `sutra lint --fix audit` adds the tag and moves `sink` / `target` into the manifest. | [`sutra lint`](reference/cli.md#sutra-lint) |
 | **A schema bundle names its codec** (0.9.2) | A bundle's `codec-manifest.yaml` may declare a `urn` and `aliases`, so channels refer to a name that stays when the folder moves. The package check judges a bundle by what it declares. | [Naming a package codec](building/naming-a-package-codec.md) |
 | **Fired boundary events are recorded** | An error, escalation, cancel or timer boundary that fires now records `NODE_LEFT`. | [Upgrading to 0.9](operating/upgrading-0-9.md#6-a-fired-boundary-event-now-records-node_left) |
+| **Sensitive values are always encrypted at rest** (0.9.3) | With at-rest encryption configured, every park encrypts and indexes sensitive values, including those received after the first park. Waits inside a sub-process or a called process, and loop markers the engine cannot run, are now refused at deploy. | [Upgrading to 0.9](operating/upgrading-0-9.md#8-moving-to-093) |
 
 This page covers the current release line only. Each patch release, and every earlier release, is
 described in full in the [release notes](https://github.com/startr-trade/sutra/releases). To move an

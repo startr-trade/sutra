@@ -193,6 +193,9 @@ headers/application-properties.
 completes, then park the instance and self-resume the remaining nodes asynchronously — the caller
 gets its answer without waiting on the tail of the flow.
 
+`<q:retry>` and `<q:reply continue="true">` work only at the top level of a process that is not
+called, and a wait inside a sub-process is refused.
+
 A flow with no `<q:reply>` answers a synchronous HTTP call with `200` and an empty body; see
 [Upgrading to 0.6.18](../operating/upgrading-0-6.md#0618).
 

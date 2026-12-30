@@ -37,6 +37,8 @@ mod lint_receipt_attribute_test;
 mod lint_relay_channel_test;
 #[path = "all/lint_reply_head_test.rs"]
 mod lint_reply_head_test;
+#[path = "all/lint_scope_and_loop_test.rs"]
+mod lint_scope_and_loop_test;
 #[path = "all/lint_selector_test.rs"]
 mod lint_selector_test;
 #[path = "all/lint_start_and_wait_test.rs"]
@@ -69,3 +71,5 @@ mod manifest_audit;
 mod package_examples;
 #[path = "all/package_overlay_test.rs"]
 mod package_overlay_test;
+#[path = "all/schema_folder_rule_files_test.rs"]
+mod schema_folder_rule_files_test;

@@ -225,6 +225,10 @@ pub const RUNTIME_RESUME_PIN_UNRESOLVABLE: &str = "SUTRA.RUNTIME.RESUME.PIN_UNRE
 /// `sutra.instance.claim-timeout` — a crashed owner's claim is cleared by the
 /// `StuckInstanceScanner`, never held forever.
 pub const RUNTIME_RESUME_CLAIM_HELD: &str = "SUTRA.RUNTIME.RESUME.CLAIM_HELD";
+/// A park has values to encrypt, or subject keys to index, and no key anchor: neither the
+/// snapshot nor the deployment carries a tenant label to derive the key from. Nothing is written,
+/// rather than the values stored in the clear.
+pub const RUNTIME_SNAPSHOT_KEY_ANCHOR_MISSING: &str = "SUTRA.RUNTIME.SNAPSHOT.KEY_ANCHOR_MISSING";
 pub const OUTBOUND_ENCODE_FAILED: &str = "SUTRA.OUTBOUND.ENCODE_FAILED";
 /// A message the flow produced failed the validation of the very codec that was about to put it
 /// on the wire, so it was not sent.

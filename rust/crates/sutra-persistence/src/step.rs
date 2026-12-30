@@ -20,9 +20,10 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::scope::{begin_deployment_tx, set_deployment_guc};
+use crate::snapshot::{InstanceSnapshot, STATUS_COMPLETED, STATUS_TERMINATED};
 use crate::stores::{
-    AuditEventRow, OutboxEntry, PgAliasStore, PgAuditEventStore, PgInstanceStore, PgOutboxStore,
-    PgSubjectIndexStore, PgWaitStateStore, STATUS_WAITING,
+    AuditEventRow, OutboxEntry, PgAliasStore, PgAuditEventStore, PgChannelConcurrencyStore,
+    PgInstanceStore, PgOutboxStore, PgSubjectIndexStore, PgWaitStateStore, STATUS_WAITING,
 };
 use crate::{DeploymentId, PersistenceError, Result};
 
@@ -897,4 +898,131 @@ pub async fn carry_instance_journal(
         .await
         .map_err(PersistenceError::db("journal carry commit"))?;
     Ok(moved)
+}
+
+/// What a cancel found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstanceCancelOutcome {
+    /// The instance is ended. `retained`: its row stays as `TERMINATED` history; else it is deleted.
+    Cancelled { retained: bool },
+    /// It had already reached this terminal status. Nothing was written.
+    AlreadyFinished { status: String },
+    /// This deployment has no such instance. Nothing was written.
+    NotFound,
+}
+
+/// How often a cancel is started again after giving way on a lock.
+const CANCEL_ATTEMPTS: u32 = 3;
+
+/// Whether the database refused a statement because another transaction holds a lock it needs:
+/// `55P03` (lock timeout) or `40P01` (deadlock).
+fn is_lock_contention(e: &PersistenceError) -> bool {
+    matches!(
+        e,
+        PersistenceError::Database {
+            source: sqlx::Error::Database(db),
+            ..
+        } if matches!(db.code().as_deref(), Some("55P03" | "40P01"))
+    )
+}
+
+/// End one instance in ONE deployment-scoped transaction, or change nothing.
+///
+/// The open waits are resolved, the live aliases retired, the channel admission row removed and the
+/// instance row either re-stamped `TERMINATED` (`retain`) or deleted. Any error rolls all of it
+/// back, so the call can be made again. After a success a second call reports
+/// [`InstanceCancelOutcome::AlreadyFinished`] (row retained) or
+/// [`InstanceCancelOutcome::NotFound`] (row deleted).
+///
+/// A step locks its wait rows before the instance row and a cancel takes them the other way round,
+/// so the two can block each other. The cancel is the one that gives way: its lock timeout is
+/// shorter than the server's default deadlock timeout, and it starts again a bounded number of
+/// times before it returns the error.
+pub async fn commit_instance_cancel(
+    pool: &sqlx::PgPool,
+    deployment: &DeploymentId,
+    instance_id: Uuid,
+    retain: bool,
+) -> Result<InstanceCancelOutcome> {
+    let mut attempt = 1;
+    loop {
+        match try_instance_cancel(pool, deployment, instance_id, retain).await {
+            Err(e) if attempt < CANCEL_ATTEMPTS && is_lock_contention(&e) => attempt += 1,
+            outcome => return outcome,
+        }
+    }
+}
+
+/// One attempt of [`commit_instance_cancel`].
+async fn try_instance_cancel(
+    pool: &sqlx::PgPool,
+    deployment: &DeploymentId,
+    instance_id: Uuid,
+    retain: bool,
+) -> Result<InstanceCancelOutcome> {
+    let mut tx = begin_deployment_tx(pool, deployment).await?;
+    sqlx::query("SET LOCAL lock_timeout = '500ms'")
+        .execute(&mut *tx)
+        .await
+        .map_err(PersistenceError::db("instance cancel lock timeout"))?;
+    let outcome = write_instance_cancel_in(&mut tx, deployment, instance_id, retain).await?;
+    if matches!(outcome, InstanceCancelOutcome::Cancelled { .. }) {
+        tx.commit()
+            .await
+            .map_err(PersistenceError::db("instance cancel commit"))?;
+    }
+    Ok(outcome)
+}
+
+/// The writes of [`commit_instance_cancel`] on an open deployment-scoped transaction, so a test can
+/// drop it before the commit. The caller commits only on `Cancelled`.
+pub async fn write_instance_cancel_in(
+    conn: &mut sqlx::PgConnection,
+    deployment: &DeploymentId,
+    instance_id: Uuid,
+    retain: bool,
+) -> Result<InstanceCancelOutcome> {
+    // Locked first, so the status checked here and the bytes re-stamped below are the current ones.
+    let Some(row) = PgInstanceStore::load_for_update(conn, deployment, instance_id).await? else {
+        return Ok(InstanceCancelOutcome::NotFound);
+    };
+    // `peek` reads the status without decrypting anything. A FAILED instance can be cancelled.
+    let status = InstanceSnapshot::peek(&row.serialised)
+        .map_err(PersistenceError::InvalidArgument)?
+        .status;
+    if status == STATUS_COMPLETED || status == STATUS_TERMINATED {
+        return Ok(InstanceCancelOutcome::AlreadyFinished { status });
+    }
+    sqlx::query(
+        "UPDATE waiting_event SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP \
+         WHERE deployment_id = $1 AND instance_id = $2 AND status = 'WAITING'",
+    )
+    .bind(deployment.as_str())
+    .bind(instance_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(PersistenceError::db("instance cancel resolve waits"))?;
+    sqlx::query(
+        "UPDATE alias_index SET live = FALSE \
+         WHERE deployment_id = $1 AND instance_id = $2 AND live = TRUE",
+    )
+    .bind(deployment.as_str())
+    .bind(instance_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(PersistenceError::db("instance cancel retire aliases"))?;
+    PgChannelConcurrencyStore::record_terminal_in(conn, deployment, instance_id).await?;
+    if retain {
+        let terminal = InstanceSnapshot::mark_terminal(&row.serialised, STATUS_TERMINATED)
+            .map_err(PersistenceError::InvalidArgument)?;
+        PgInstanceStore::mark_terminal_in(conn, deployment, instance_id, &terminal).await?;
+    } else {
+        sqlx::query("DELETE FROM instance_state WHERE deployment_id = $1 AND instance_id = $2")
+            .bind(deployment.as_str())
+            .bind(instance_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(PersistenceError::db("instance cancel delete"))?;
+    }
+    Ok(InstanceCancelOutcome::Cancelled { retained: retain })
 }

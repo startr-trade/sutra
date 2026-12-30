@@ -1946,7 +1946,7 @@ impl TokenExecutor {
                     codes::DISPATCH_RETRY_UNSUPPORTED_CONTEXT,
                     format!(
                         "<serviceTask> '{id}' declares <q:retry> but failed inside a \
-                         multi-instance / ad-hoc / compensation / embedded sub-process scope, \
+                         multi-instance / ad-hoc / compensation / embedded sub-process / called process scope, \
                          which cannot park the durable backoff timer a retry needs. Model the \
                          retried task at the top level of the process. Underlying failure: \
                          {failure_message}"
@@ -3787,6 +3787,7 @@ impl TokenExecutor {
             parent.instance_id.clone(),
             Rc::clone(&parent.ctx),
         );
+        sub_state.retry_parkable = false;
         sub_state
             .work
             .push_back(sub.start_event().map_err(fatal)?.id().to_string());
@@ -3799,6 +3800,7 @@ impl TokenExecutor {
                 Err(other) => return Err(other),
             }
         }
+        ensure_no_unanswered_wait("called process", &sub.id, &sub_state)?;
         Ok(())
     }
 
@@ -3846,6 +3848,7 @@ impl TokenExecutor {
                     Err(other) => return Err(other),
                 }
             }
+            ensure_no_unanswered_wait("sub-process", sp_id, &sub_state)?;
             Ok(())
         }
         .await;
@@ -3870,6 +3873,7 @@ impl TokenExecutor {
             Rc::clone(&parent.ctx),
         );
         sub_state.store_tx = Some(HashMap::new()); // active transaction scope
+        sub_state.retry_parkable = false;
         let result: Result<bool, Signal> = async {
             sub_state
                 .work
@@ -3904,11 +3908,15 @@ impl TokenExecutor {
                 // Compensate the completed inner activities BEFORE the rollback, so a
                 // compensation handler still sees the transaction's pre-rollback data.
                 self.fire_compensation(&mut sub_state, None).await?;
-            } else if let Some(err) = commit_store_tx(&mut sub_state).await {
-                return Err(fatal_diag(
-                    codes::RUNTIME_UNEXPECTED,
-                    format!("<bpmn:transaction> '{tsp_id}' data-store {err}"),
-                ));
+            } else {
+                // Before the commit, so a wait that would be passed also rolls the store back.
+                ensure_no_unanswered_wait("transaction", tsp_id, &sub_state)?;
+                if let Some(err) = commit_store_tx(&mut sub_state).await {
+                    return Err(fatal_diag(
+                        codes::RUNTIME_UNEXPECTED,
+                        format!("<bpmn:transaction> '{tsp_id}' data-store {err}"),
+                    ));
+                }
             }
             Ok(cancelled)
         }
@@ -3935,9 +3943,17 @@ impl TokenExecutor {
             Rc::clone(&parent.ctx),
         );
         sub_state.store_tx = parent.store_tx.take(); // join the enclosing tx scope, if any
+        sub_state.retry_parkable = false;
         let result: Result<(), Signal> = async {
             for activity in inner.nodes() {
                 if !is_ad_hoc_activity(activity) {
+                    if activity.is_wait_state() {
+                        return Err(unanswered_wait(
+                            "ad-hoc sub-process",
+                            None,
+                            &[activity.id().to_string()],
+                        ));
+                    }
                     continue;
                 }
                 self.run_ad_hoc_activity(activity, &mut sub_state).await?;
@@ -4076,6 +4092,7 @@ impl TokenExecutor {
                     Err(other) => return Err(other),
                 }
             }
+            ensure_no_unanswered_wait("event sub-process", esp_id, &sub_state)?;
             Ok(())
         }
         .await;
@@ -4112,10 +4129,9 @@ impl TokenExecutor {
             {
                 let mut ctx = state.ctx.borrow_mut();
                 if let Some(items) = &collection {
-                    let item = &items[i];
-                    if !item.is_null() {
-                        ctx.variables.insert(item_var, item.clone());
-                    }
+                    // A null element binds null; skipping it would leave the previous
+                    // iteration's value.
+                    ctx.variables.insert(item_var, items[i].clone());
                 }
                 ctx.variables
                     .insert(sutra_bpmn::LOOP_COUNTER_VARIABLE, FeelValue::from(i as i64));
@@ -4316,6 +4332,25 @@ impl TokenExecutor {
             } => self.run_call_activity(id, called_element, state).await,
             Node::SubProcess { id, inner, .. } => {
                 self.run_embedded_sub_process(id, inner, state).await
+            }
+            // The wrapper records the shared id as completed, once, so these do not.
+            Node::DataTask {
+                id, data_mapping, ..
+            } => {
+                self.run_data_task(id, data_mapping, state).await?;
+                self.emit_reply_if_bound(id, state)
+            }
+            Node::BusinessRuleTask {
+                id, decision_file, ..
+            } => self.run_business_rule_task(id, decision_file, state),
+            Node::SendTask { id, .. } => self.emit_send_if_bound(id, state, true),
+            Node::AdHocSubProcess {
+                inner,
+                completion_condition,
+                ..
+            } => {
+                self.run_ad_hoc_sub_process(inner, completion_condition.as_deref(), state)
+                    .await
             }
             other => Err(fatal_diag(
                 codes::RUNTIME_UNEXPECTED,
@@ -5777,6 +5812,36 @@ fn fatal(e: SutraError) -> Signal {
 
 fn fatal_diag(code: &str, message: impl Into<String>) -> Signal {
     Signal::Fatal(ExecError::diag(code, message))
+}
+
+/// Fail an inline scope that ends with a wait nobody answered: its runner drops the wait, so going
+/// on would pass it. `scope` is "sub-process", "transaction", "event sub-process" or "called
+/// process".
+fn ensure_no_unanswered_wait(
+    scope: &str,
+    scope_id: &str,
+    sub: &ExecutionState<'_>,
+) -> Result<(), Signal> {
+    if sub.waiting.is_empty() {
+        return Ok(());
+    }
+    Err(unanswered_wait(scope, Some(scope_id), &sub.waiting))
+}
+
+/// The diagnostic of [`ensure_no_unanswered_wait`]. Fatal, so no boundary event catches it.
+fn unanswered_wait(scope: &str, scope_id: Option<&str>, waiting: &[String]) -> Signal {
+    let scope = match scope_id {
+        Some(id) => format!("{scope} '{id}'"),
+        None => scope.to_string(),
+    };
+    fatal_diag(
+        codes::DISPATCH_WAIT_UNSUPPORTED_CONTEXT,
+        format!(
+            "The {scope} waits at '{}', but it runs within one step and cannot wait: the token \
+             would pass the wait. Model the wait at the top level of the process.",
+            waiting.join("', '")
+        ),
+    )
 }
 
 fn signal_to_error(signal: Signal, state: &ExecutionState<'_>) -> ExecError {

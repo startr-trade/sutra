@@ -23,9 +23,10 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, PgPool};
 use sutra_channels::{LeaderGate, LiveDeploymentSet};
 use sutra_persistence::snapshot::{InstanceSnapshot, STATUS_COMPLETED, STATUS_TERMINATED};
+use sutra_persistence::step::{commit_instance_cancel, InstanceCancelOutcome};
 use sutra_persistence::stores::{
     AliasStore, AuditEventRecord, InstanceFilter, InstanceStore, InstanceSummary, PgAliasStore,
-    PgAuditEventStore, PgDeadLetterStore, PgInstanceStore, PgWaitStateStore, WaitStateStore,
+    PgAuditEventStore, PgDeadLetterStore, PgInstanceStore, PgWaitStateStore,
     AUDIT_HISTORY_PAGE_DEFAULT, AUDIT_HISTORY_PAGE_MAX, DEAD_LETTER_PAGE_DEFAULT,
     DEAD_LETTER_PAGE_MAX,
 };
@@ -1957,11 +1958,12 @@ pub(crate) async fn instance_inspect_response(
     instance_not_found(id).into_response()
 }
 
-/// Terminate a parked instance. Finds the owning deployment, resolves its wait points
-/// (so no timer / relay tries to resume a cancelled instance), retires its live aliases (so
-/// the unique-live index is freed), then RETAINS the row re-stamped `TERMINATED` — reusing the
-/// existing store primitives (the same terminal cleanup a wait→end step performs, minus outbox
-/// emissions). 404 when no live deployment owns the id; 409 when it has already finished.
+/// Terminate a parked instance. Finds the owning deployment and ends the instance there in one
+/// transaction: its wait points are resolved (so no timer / relay tries to resume a cancelled
+/// instance), its live aliases retired (so the unique-live index is freed), its place under a
+/// channel's concurrency cap freed, and the row RETAINED re-stamped `TERMINATED` — the terminal
+/// cleanup a wait→end step performs, minus outbox emissions. 404 when no live deployment owns the
+/// id; 409 when it has already finished.
 async fn instance_cancel(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1970,21 +1972,18 @@ async fn instance_cancel(
 }
 
 /// Cancel/terminate one instance — shared by `/sutra/instances/{id}/cancel` and the OIDC-gated
-/// `/admin/instances/{id}/cancel`. Resolves wait points, retires live aliases, then re-stamps the
-/// snapshot `TERMINATED` and marks the row terminal (the wait→end terminal cleanup, minus outbox
-/// emissions). 404 when no live deployment owns it.
-///
-/// Two P1-2 refinements over the previous delete-the-row shape:
+/// `/admin/instances/{id}/cancel`. The writes are [`commit_instance_cancel`]'s: one transaction,
+/// all of it or nothing, so a failed call leaves the instance as it was and can be repeated, and a
+/// step that commits at the same moment is never overwritten. 404 when no live deployment owns it.
 ///
 /// * **The row is retained**, on the same `sutra.instance.retention` window a completed instance
 ///   gets — an operator who cancels an instance is exactly the operator who later needs to see
-///   that it was cancelled. `PT0S` restores the delete, so the two terminal paths (this and
+///   that it was cancelled. `PT0S` deletes it, so the two terminal paths (this and
 ///   `commit_complete`) never disagree about whether history exists.
-/// * **An already-finished instance is a `409`, not a re-cancel.** Before retention this could not
-///   arise: a completed instance had no row, so cancelling it was a 404. Now the row lingers, and
-///   blindly re-stamping it would overwrite a COMPLETED verdict with TERMINATED — rewriting
-///   history through an endpoint whose job is to end things, not to relabel them. A FAILED
-///   instance is deliberately still cancellable: cancel is its documented release valve.
+/// * **An already-finished instance is a `409`, not a re-cancel.** Re-stamping it would overwrite a
+///   COMPLETED verdict with TERMINATED — rewriting history through an endpoint whose job is to end
+///   things, not to relabel them. A FAILED instance is deliberately still cancellable: cancel is its
+///   documented release valve.
 pub(crate) async fn instance_cancel_response(
     state: &AppState,
     id: &str,
@@ -1995,123 +1994,71 @@ pub(crate) async fn instance_cancel_response(
     let Some(pool) = state.pool.clone() else {
         return instance_not_found(id).into_response();
     };
-    let store = PgInstanceStore::new(pool.clone());
-    // Locate the owning deployment (instances are keyed by (deployment_id, instance_id)) and keep
-    // the bytes: the terminal re-stamp is a key-patch of exactly these, never a re-encode.
-    let mut owner = None;
+    let retain = !state.instance_retention.is_zero();
+    // Instances are keyed by (deployment_id, instance_id): ask each live deployment in turn.
     for dep in state.deployments.snapshot() {
         let Ok(pdep) = PersistDeploymentId::new(dep.value()) else {
             continue;
         };
-        match store.load(&pdep, instance_id).await {
-            Ok(Some(row)) => {
-                owner = Some((pdep, row.serialised));
-                break;
-            }
-            Ok(None) => continue,
-            Err(e) => {
-                warn!(instance_id = %id, error = %e, "instance load failed during cancel");
+        match commit_instance_cancel(&pool, &pdep, instance_id, retain).await {
+            Ok(InstanceCancelOutcome::NotFound) => {}
+            Ok(InstanceCancelOutcome::AlreadyFinished { status }) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "instanceId": id, "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        }
-    }
-    let Some((dep, serialised)) = owner else {
-        return instance_not_found(id).into_response();
-    };
-
-    // Already finished? Report the verdict it already carries rather than overwriting it.
-    // `peek` reads the status without decrypting anything (an encrypted snapshot has no cipher
-    // available on this path, and does not need one to answer "is this over?").
-    match InstanceSnapshot::peek(&serialised) {
-        Ok(keys) if keys.status == STATUS_COMPLETED || keys.status == STATUS_TERMINATED => {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "instanceId": id,
-                    "deploymentId": dep.as_str(),
-                    "status": keys.status,
-                    "error": format!(
-                        "instance {id} already reached {}; it is retained as history until its \
-                         retention window expires, and there is nothing left to cancel",
-                        keys.status
-                    ),
-                })),
-            )
-                .into_response();
-        }
-        Ok(_) => {}
-        Err(e) => {
-            warn!(instance_id = %id, error = %e, "instance snapshot peek failed during cancel");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "instanceId": id, "error": "snapshot decode failed"
-                })),
-            )
-                .into_response();
-        }
-    }
-
-    let waits = PgWaitStateStore::new(pool.clone());
-    let aliases = PgAliasStore::new(pool);
-    if let Err(e) = waits.resolve_all(&dep, instance_id).await {
-        return cancel_error(id, "wait resolveAll", &e).into_response();
-    }
-    if let Err(e) = aliases.retire(&dep, instance_id).await {
-        return cancel_error(id, "alias retire", &e).into_response();
-    }
-    if state.instance_retention.is_zero() {
-        // `sutra.instance.retention=PT0S` — the operator asked for no history at all.
-        if let Err(e) = store.delete(&dep, instance_id).await {
-            return cancel_error(id, "instance delete", &e).into_response();
-        }
-    } else {
-        let terminal = match InstanceSnapshot::mark_terminal(&serialised, STATUS_TERMINATED) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                warn!(instance_id = %id, error = %e, "terminal re-stamp failed during cancel");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::CONFLICT,
                     Json(serde_json::json!({
-                        "instanceId": id, "error": "snapshot re-stamp failed"
+                        "instanceId": id,
+                        "deploymentId": pdep.as_str(),
+                        "status": status,
+                        "error": format!(
+                            "instance {id} already reached {status}; it is retained as history \
+                             until its retention window expires, and there is nothing left to cancel"
+                        ),
                     })),
                 )
                     .into_response();
             }
-        };
-        if let Err(e) = store.mark_terminal(&dep, instance_id, &terminal).await {
-            return cancel_error(id, "instance markTerminal", &e).into_response();
+            Ok(InstanceCancelOutcome::Cancelled { retained }) => {
+                info!(
+                    instance_id = %id,
+                    deployment = pdep.as_str(),
+                    retained,
+                    "instance cancelled (waits resolved, aliases retired, row retained as \
+                     TERMINATED or deleted)"
+                );
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "instanceId": id,
+                        "deploymentId": pdep.as_str(),
+                        // The reported outcome is unchanged (`CANCELLED` is what every caller keys
+                        // on); the PERSISTED status is `TERMINATED`, which is what a later inspect
+                        // reports, so both are named rather than leaving a caller to guess how the
+                        // two relate.
+                        "status": "CANCELLED",
+                        "persistedStatus": if retained {
+                            serde_json::Value::String(STATUS_TERMINATED.to_owned())
+                        } else {
+                            serde_json::Value::Null
+                        },
+                        "retained": retained,
+                    })),
+                )
+                    .into_response();
+            }
+            Err(sutra_persistence::PersistenceError::InvalidArgument(e)) => {
+                warn!(instance_id = %id, error = %e, "instance snapshot decode failed during cancel");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "instanceId": id, "error": "snapshot decode failed"
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => return cancel_error(id, "instance cancel", &e).into_response(),
         }
     }
-    info!(
-        instance_id = %id,
-        deployment = dep.as_str(),
-        retained = !state.instance_retention.is_zero(),
-        "instance cancelled (waits resolved, aliases retired, row retained as TERMINATED or \
-         deleted)"
-    );
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "instanceId": id,
-            "deploymentId": dep.as_str(),
-            // The reported outcome is unchanged (`CANCELLED` is what every caller keys on); the
-            // PERSISTED status is `TERMINATED`, which is what a later inspect reports, so both are
-            // named rather than leaving a caller to guess how the two relate.
-            "status": "CANCELLED",
-            "persistedStatus": if state.instance_retention.is_zero() {
-                serde_json::Value::Null
-            } else {
-                serde_json::Value::String(STATUS_TERMINATED.to_owned())
-            },
-            "retained": !state.instance_retention.is_zero(),
-        })),
-    )
-        .into_response()
+    instance_not_found(id).into_response()
 }
 
 /// Resolve one live instance by an alias/business key — the `/admin/instances/by-alias/{key}/{value}`
@@ -5276,6 +5223,58 @@ mod tests {
                     .status(),
                 StatusCode::NOT_FOUND,
                 "PT0S keeps no history, exactly as before P1-2"
+            );
+        }
+
+        /// A cancel that fails at its last write leaves the wait and the alias as they were: the
+        /// trigger makes every `UPDATE` of `instance_state` raise, which stands for a process or a
+        /// connection lost after the wait and alias writes and before the instance row is marked.
+        #[ignore = "docker"]
+        #[tokio::test]
+        async fn a_cancel_that_fails_part_way_changes_nothing() {
+            use sutra_persistence::stores::{
+                AliasStore, PgAliasStore, PgWaitStateStore, WaitStateStore, WaitingFilter,
+            };
+            let pool = fresh_pool().await;
+            let state = state_with(pool.clone(), std::time::Duration::from_secs(3600), false);
+            let id = park(&pool).await;
+            let waits = PgWaitStateStore::new(pool.clone());
+            waits
+                .record_waiting(&dep(), id, "pay", "W", None)
+                .await
+                .expect("wait row");
+            let aliases = PgAliasStore::new(pool.clone());
+            assert!(aliases
+                .record(&dep(), id, "orderId", "O-1", true)
+                .await
+                .expect("alias row"));
+            for statement in [
+                "CREATE FUNCTION refuse_instance_update() RETURNS trigger LANGUAGE plpgsql \
+                 AS $$ BEGIN RAISE EXCEPTION 'instance_state update refused'; END $$",
+                "CREATE TRIGGER refuse_instance_update BEFORE UPDATE ON instance_state \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_instance_update()",
+            ] {
+                sqlx::query(statement)
+                    .execute(&pool)
+                    .await
+                    .expect("trigger");
+            }
+
+            let response = instance_cancel_response(&state, &id.to_string()).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+            let waiting = waits
+                .list_waiting(&dep(), &WaitingFilter::default(), 10, 0)
+                .await
+                .expect("waits");
+            assert_eq!(waiting.len(), 1, "the wait is still WAITING");
+            assert_eq!(
+                aliases
+                    .find_live(&dep(), "orderId", "O-1")
+                    .await
+                    .expect("alias lookup"),
+                Some(id),
+                "the alias is still live"
             );
         }
 

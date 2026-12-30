@@ -12,8 +12,10 @@ use crate::mysql::scope::begin_tx;
 use crate::mysql::stores::{
     MySqlAliasStore, MySqlInstanceStore, MySqlOutboxStore, MySqlWaitStateStore,
 };
-use crate::step::{StepTimerWait, StepWrite};
-use crate::{PersistenceError, Result};
+use crate::snapshot::{InstanceSnapshot, STATUS_COMPLETED, STATUS_TERMINATED};
+use crate::step::{InstanceCancelOutcome, StepTimerWait, StepWrite};
+use crate::{DeploymentId, PersistenceError, Result};
+use uuid::Uuid;
 
 fn check_outbox_ownership(step: &StepWrite) -> Result<()> {
     for entry in &step.outbox {
@@ -172,4 +174,75 @@ pub async fn write_step_with_timers_in(
         .await?;
     }
     Ok(())
+}
+
+/// End one instance in ONE transaction, or change nothing: the open waits are resolved, the live
+/// aliases retired, the channel admission row and the instance row removed. The instance row is
+/// always deleted: retained terminal history exists on PostgreSQL only, and a kept row would count
+/// as active for ever. A lock conflict is returned to the caller with nothing changed.
+pub async fn commit_instance_cancel(
+    pool: &sqlx::MySqlPool,
+    deployment: &DeploymentId,
+    instance_id: Uuid,
+) -> Result<InstanceCancelOutcome> {
+    let mut tx = begin_tx(pool).await?;
+    let outcome = write_instance_cancel_in(&mut tx, deployment, instance_id).await?;
+    if matches!(outcome, InstanceCancelOutcome::Cancelled { .. }) {
+        tx.commit()
+            .await
+            .map_err(PersistenceError::db("instance cancel commit"))?;
+    }
+    Ok(outcome)
+}
+
+/// The writes of [`commit_instance_cancel`] on an open transaction, so a test can abandon it
+/// before the commit. The caller commits only on `Cancelled`.
+pub async fn write_instance_cancel_in(
+    conn: &mut sqlx::MySqlConnection,
+    deployment: &DeploymentId,
+    instance_id: Uuid,
+) -> Result<InstanceCancelOutcome> {
+    // Locked first, so the status checked here is the current one.
+    let Some(row) = MySqlInstanceStore::load_for_update(conn, deployment, instance_id).await?
+    else {
+        return Ok(InstanceCancelOutcome::NotFound);
+    };
+    // `peek` reads the status without decrypting anything. A FAILED instance can be cancelled.
+    let status = InstanceSnapshot::peek(&row.serialised)
+        .map_err(PersistenceError::InvalidArgument)?
+        .status;
+    if status == STATUS_COMPLETED || status == STATUS_TERMINATED {
+        return Ok(InstanceCancelOutcome::AlreadyFinished { status });
+    }
+    sqlx::query(
+        "UPDATE waiting_event SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP(6) \
+         WHERE deployment_id = ? AND instance_id = ? AND status = 'WAITING'",
+    )
+    .bind(deployment.as_str())
+    .bind(instance_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(PersistenceError::db("instance cancel resolve waits"))?;
+    sqlx::query(
+        "UPDATE alias_index SET live = FALSE \
+         WHERE deployment_id = ? AND instance_id = ? AND live = TRUE",
+    )
+    .bind(deployment.as_str())
+    .bind(instance_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(PersistenceError::db("instance cancel retire aliases"))?;
+    sqlx::query("DELETE FROM channel_instance WHERE deployment_id = ? AND instance_id = ?")
+        .bind(deployment.as_str())
+        .bind(instance_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(PersistenceError::db("instance cancel channel admission"))?;
+    sqlx::query("DELETE FROM instance_state WHERE deployment_id = ? AND instance_id = ?")
+        .bind(deployment.as_str())
+        .bind(instance_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(PersistenceError::db("instance cancel delete"))?;
+    Ok(InstanceCancelOutcome::Cancelled { retained: false })
 }

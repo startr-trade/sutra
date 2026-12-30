@@ -537,6 +537,8 @@ pub fn validate_deployment_with_manifests(
     check_node_references(deployment, &definitions, &dep_label, out);
     check_local_send_destinations(deployment, &dep_label, out);
     check_called_elements(deployment, &dep_label, out);
+    check_waits_in_inline_scopes(deployment, &dep_label, out);
+    check_loop_markers(deployment, &dep_label, out);
     check_start_and_wait(deployment, &definitions, &dep_label, out);
     check_feel_sites(deployment, &dep_label, out);
     check_receipt_attributes(deployment, &dep_label, out);
@@ -1562,13 +1564,15 @@ fn subscribers_of<'a>(deployment: &'a LoadedDeployment, channel: &str) -> Vec<Su
 fn waits_on(deployment: &LoadedDeployment, channel: &str) -> bool {
     deployment.processes.values().any(|module| {
         module.processes().iter().any(|process| {
-            process.nodes().iter().any(|node| {
-                !matches!(node, Node::StartEvent { .. })
-                    && process
+            let mut waits = false;
+            visit_nodes(process, &mut |owner, node| {
+                waits |= !matches!(node, Node::StartEvent { .. })
+                    && owner
                         .bindings_for(node.id())
                         .source()
-                        .is_some_and(|source| source.channel == channel)
-            })
+                        .is_some_and(|source| source.channel == channel);
+            });
+            waits
         })
     })
 }
@@ -4937,8 +4941,9 @@ fn callees_of(process: &ProcessDefinition, module_pids: &BTreeSet<String>) -> BT
 }
 
 /// The refusals a deploy adds for a package that reads, and that a stored package keeps running
-/// with: a literal `local://` send to another package, and a called element no process of the
-/// package answers to. The archive reader lets both through, so what an earlier engine accepted
+/// with: a literal `local://` send to another package, a called element no process of the package
+/// answers to, a wait inside a sub-process or a called process, and a loop marker the engine cannot
+/// run. The archive reader lets them through, so what an earlier engine accepted
 /// still loads; each deploy path asks this, and refuses a new deploy on an error.
 pub fn deployment_send_faults(deployment: &LoadedDeployment) -> Vec<LintDiagnostic> {
     let dep_label = format!(
@@ -4951,13 +4956,17 @@ pub fn deployment_send_faults(deployment: &LoadedDeployment) -> Vec<LintDiagnost
     let mut out = Vec::new();
     check_local_send_destinations(deployment, &dep_label, &mut out);
     check_called_elements(deployment, &dep_label, &mut out);
+    check_waits_in_inline_scopes(deployment, &dep_label, &mut out);
+    check_loop_markers(deployment, &dep_label, &mut out);
     out
 }
 
 /// The codes [`deployment_send_faults`] raises, which the archive reader does not refuse on.
-pub(crate) const DEPLOY_PATH_ONLY_CODES: [&str; 2] = [
+pub(crate) const DEPLOY_PATH_ONLY_CODES: [&str; 4] = [
     codes::CONFIG_SEND_LOCAL_DESTINATION_CROSSES_PACKAGE,
     codes::CONFIG_CALL_ACTIVITY_UNKNOWN_CALLED_ELEMENT,
+    sutra_bpmn::codes::CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE,
+    sutra_bpmn::codes::CONFIG_BPMN_LOOP_NOT_APPLICABLE,
 ];
 
 /// A literal `<q:send destination="local://…">` must address one of this package's own
@@ -5041,13 +5050,6 @@ fn check_called_elements(
     dep_label: &str,
     out: &mut Vec<LintDiagnostic>,
 ) {
-    let module_pids: BTreeSet<String> = deployment.processes.keys().cloned().collect();
-    let resolves = |called: &str| {
-        module_pids.contains(called)
-            || called
-                .rsplit_once(':')
-                .is_some_and(|(_, local)| module_pids.contains(local))
-    };
     let mut seen = BTreeSet::new();
     for module in deployment.processes.values() {
         for process in module.processes() {
@@ -5055,23 +5057,9 @@ fn check_called_elements(
                 continue;
             }
             visit_nodes(process, &mut |owner, node| {
-                let mut named: Vec<(&str, &str)> = Vec::new();
-                let dispatch = &owner.bindings_for(node.id()).dispatch;
-                // With a `<q:dispatch>` the static `calledElement` is never used.
-                if let (Node::CallActivity { called_element, .. }, None) = (node, dispatch) {
-                    named.push(("calledElement", called_element.as_str()));
-                }
-                if let Some(dispatch) = dispatch {
-                    if let Some(default) = &dispatch.default_called_element {
-                        named.push(("<q:dispatch> default", default.as_str()));
-                    }
-                    for case in &dispatch.cases {
-                        named.push(("<q:dispatch> case", case.called_element.as_str()));
-                    }
-                }
-                for (what, called) in named {
+                for (what, called) in called_elements_of(owner, node) {
                     let called = called.trim();
-                    if called.is_empty() || resolves(called) {
+                    if called.is_empty() || called_process(deployment, called).is_some() {
                         continue;
                     }
                     out.push(
@@ -5089,6 +5077,246 @@ fn check_called_elements(
                 }
             });
         }
+    }
+}
+
+/// Every called element `node` can select: (where it is written, the name).
+fn called_elements_of<'a>(
+    owner: &'a ProcessDefinition,
+    node: &'a Node,
+) -> Vec<(&'static str, &'a str)> {
+    let mut named = Vec::new();
+    let dispatch = &owner.bindings_for(node.id()).dispatch;
+    // With a `<q:dispatch>` the static `calledElement` is never used.
+    if let (Node::CallActivity { called_element, .. }, None) = (node, dispatch) {
+        named.push(("calledElement", called_element.as_str()));
+    }
+    if let Some(dispatch) = dispatch {
+        if let Some(default) = &dispatch.default_called_element {
+            named.push(("<q:dispatch> default", default.as_str()));
+        }
+        for case in &dispatch.cases {
+            named.push(("<q:dispatch> case", case.called_element.as_str()));
+        }
+    }
+    named
+}
+
+/// The process of this package `called` names: by id, or by the part after its last `:`.
+fn called_process<'a>(
+    deployment: &'a LoadedDeployment,
+    called: &str,
+) -> Option<&'a ProcessDefinition> {
+    let find = |id: &str| {
+        deployment
+            .processes
+            .get(id)
+            .and_then(|module| module.process(id).ok())
+    };
+    find(called).or_else(|| called.rsplit_once(':').and_then(|(_, local)| find(local)))
+}
+
+/// Visit every embedded definition of `process`: the scope's node and its inner definition.
+/// Descends to any depth and looks through loop wrappers.
+fn visit_scopes(process: &ProcessDefinition, visit: &mut impl FnMut(&Node, &ProcessDefinition)) {
+    for node in process.nodes() {
+        let scope = unwrap_loop(node);
+        if let Node::SubProcess { inner, .. }
+        | Node::TransactionSubProcess { inner, .. }
+        | Node::AdHocSubProcess { inner, .. }
+        | Node::EventSubProcess { inner, .. } = scope
+        {
+            visit(scope, inner);
+            visit_scopes(inner, visit);
+        }
+    }
+}
+
+/// The activity a loop wrapper repeats; any other node is itself.
+fn unwrap_loop(node: &Node) -> &Node {
+    match node {
+        Node::MultiInstance { inner, .. } | Node::StandardLoop { inner, .. } => unwrap_loop(inner),
+        other => other,
+    }
+}
+
+/// How `node` parks a durable wait when it runs, in the words of the diagnostic; `None` if it does
+/// not. Bindings are read from `owner`. A sub-process node answers `None`: its own nodes are judged.
+fn parking_construct(owner: &ProcessDefinition, node: &Node) -> Option<&'static str> {
+    match unwrap_loop(node) {
+        Node::UserTask { .. } => Some("a userTask"),
+        Node::ReceiveTask { .. } => Some("a receiveTask"),
+        Node::MessageCatchEvent { .. } => Some("a message catch event"),
+        Node::TimerCatchEvent { .. } => Some("a timer catch event"),
+        Node::ServiceTask {
+            id, implementation, ..
+        } => {
+            if implementation.starts_with(sutra_bpmn::model::CHANNEL_CALL_PREFIX) {
+                Some("a channel call")
+            } else if owner.has_retry_policy(id) {
+                Some("a serviceTask with <q:retry>")
+            } else if owner.has_continue_reply(id) {
+                Some("a serviceTask with <q:reply continue=\"true\">")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A sub-process and a called process run within one step, so neither can wait: a wait inside one,
+/// and a call to a process that waits, are refused.
+fn check_waits_in_inline_scopes(
+    deployment: &LoadedDeployment,
+    dep_label: &str,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    let mut seen = BTreeSet::new();
+    for module in deployment.processes.values() {
+        for process in module.processes() {
+            if !seen.insert(process.id.clone()) {
+                continue;
+            }
+            visit_scopes(process, &mut |scope, inner| {
+                for node in inner.nodes() {
+                    let Some(construct) = parking_construct(inner, node) else {
+                        continue;
+                    };
+                    out.push(
+                        LintDiagnostic::error(
+                            sutra_bpmn::codes::CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE,
+                            format!(
+                                "deployment {dep_label}: process '{}' sub-process '{}' contains \
+                                 '{}', {construct}. A sub-process runs in one step and cannot \
+                                 wait: the token would pass the wait. Move it to the top level of \
+                                 the process",
+                                process.id,
+                                scope.id(),
+                                node.id()
+                            ),
+                        )
+                        .at_node(&process.id, node.id()),
+                    );
+                }
+            });
+            visit_nodes(process, &mut |owner, node| {
+                if !matches!(node, Node::CallActivity { .. }) {
+                    return;
+                }
+                let mut judged = BTreeSet::new();
+                for (_, called) in called_elements_of(owner, node) {
+                    let Some(callee) = called_process(deployment, called.trim()) else {
+                        continue;
+                    };
+                    if !judged.insert(callee.id.as_str()) {
+                        continue;
+                    }
+                    let waits: Vec<String> = callee
+                        .nodes()
+                        .iter()
+                        .filter(|n| parking_construct(callee, n).is_some())
+                        .map(|n| format!("'{}'", n.id()))
+                        .collect();
+                    if waits.is_empty() {
+                        continue;
+                    }
+                    let called = called.trim();
+                    out.push(
+                        LintDiagnostic::error(
+                            sutra_bpmn::codes::CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE,
+                            format!(
+                                "deployment {dep_label}: process '{}' call activity '{}' calls \
+                                 '{called}', which waits at {}. A called process runs in one step \
+                                 and cannot wait. Move the wait to the calling process, or start \
+                                 '{called}' by a message",
+                                process.id,
+                                node.id(),
+                                waits.join(", ")
+                            ),
+                        )
+                        .at_node(&process.id, node.id()),
+                    );
+                }
+            });
+        }
+    }
+}
+
+/// A loop is one step: it repeats only an activity that finishes within it. A marker the loader
+/// dropped, one on a transaction or event sub-process, and one inside an ad-hoc sub-process are
+/// refused.
+fn check_loop_markers(
+    deployment: &LoadedDeployment,
+    dep_label: &str,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    let mut seen = BTreeSet::new();
+    for module in deployment.processes.values() {
+        for process in module.processes() {
+            if !seen.insert(process.id.clone()) {
+                continue;
+            }
+            let mut refuse = |node_id: &str, why: String| {
+                out.push(
+                    LintDiagnostic::error(
+                        sutra_bpmn::codes::CONFIG_BPMN_LOOP_NOT_APPLICABLE,
+                        format!(
+                            "deployment {dep_label}: process '{}' node '{node_id}' {why}",
+                            process.id
+                        ),
+                    )
+                    .at_node(&process.id, node_id),
+                );
+            };
+            dropped_and_unrunnable_loops(process, &mut refuse);
+            visit_scopes(process, &mut |scope, inner| {
+                dropped_and_unrunnable_loops(inner, &mut refuse);
+                if !matches!(scope, Node::AdHocSubProcess { .. }) {
+                    return;
+                }
+                for node in inner.nodes() {
+                    if matches!(node, Node::MultiInstance { .. } | Node::StandardLoop { .. }) {
+                        refuse(
+                            node.id(),
+                            "is looped inside an ad-hoc sub-process, which would skip it; put the \
+                             loop on the ad-hoc sub-process or wrap the activity outside it"
+                                .to_string(),
+                        );
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// The loop faults one definition shows by itself.
+fn dropped_and_unrunnable_loops(
+    definition: &ProcessDefinition,
+    refuse: &mut impl FnMut(&str, String),
+) {
+    for node_id in &definition.ignored_loop_markers {
+        let mut why = "has a loop marker, but only an activity that finishes within one step can \
+                       be looped; it would run once"
+            .to_string();
+        if definition.node(node_id).is_ok_and(Node::is_wait_state) {
+            why.push_str("; to wait several times, loop back to it with a gateway");
+        }
+        refuse(node_id, why);
+    }
+    for node in definition.nodes() {
+        if !matches!(node, Node::MultiInstance { .. } | Node::StandardLoop { .. }) {
+            continue;
+        }
+        let kind = match unwrap_loop(node) {
+            Node::TransactionSubProcess { .. } => "a transaction",
+            Node::EventSubProcess { .. } => "an event sub-process",
+            _ => continue,
+        };
+        refuse(
+            node.id(),
+            format!("is {kind} with a loop marker, which the engine does not run"),
+        );
     }
 }
 

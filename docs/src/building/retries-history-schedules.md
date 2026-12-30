@@ -67,6 +67,9 @@ hot-deploy, and why a task waiting five minutes costs every other instance nothi
 Declaring `<q:retry>` on a task makes its process **stateful** — the park needs persistence, so a
 process that was otherwise run-to-completion now requires a configured datasource.
 
+A `<q:retry>` task in a called process is refused at deploy; in a package already stored, its failure
+now fails the instance with `SUTRA.DISPATCH.RETRY.UNSUPPORTED_CONTEXT`.
+
 ### What counts as a failed attempt
 
 The failure set is deliberately narrow and different for each task kind.

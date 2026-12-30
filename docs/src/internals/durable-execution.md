@@ -269,6 +269,7 @@ never tag-decoded. `sutra.var.<name>` entries are the user variables the typed e
 | `sutra.var.<name>` | executor | A user variable — tagged typed value at generation 4; a plain string in older rows. |
 | `sutra.enc.<name>` | crypto envelope | Ciphertext for a sensitive variable; the authenticated data binds key id, instance id, and variable name — and deliberately excludes the deployment id, so migration stays decryptable. At generation 4 the encrypted plaintext is the tagged form. |
 | `sutra.keyId` / `sutra.sensitive` | crypto envelope | The tenant key anchor (plaintext, self-describing) and the sensitive-name set. |
+| `sutra.keyAnchor` | crypto envelope | The tenant key anchor of a snapshot with nothing encrypted, written when a key provider is configured. |
 | `sutra.coverage.<pathId>` | coverage | Path-coverage cursors — keyed by declared path id, not node id; migration must not touch them. |
 | `sutra.failureCode` / `sutra.failureDetail` | FAILED re-stamp | Structured code + captured message of the fatal failure, for inspection and post-repair migration. |
 

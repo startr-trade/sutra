@@ -99,6 +99,15 @@ pub const CONFIG_BPMN_RETRY_POLICY_INVALID: &str = "SUTRA.CONFIG.BPMN.RETRY_POLI
 /// not a task-level re-invocation), or a service task wrapped in loop characteristics / nested in
 /// a sub-process (neither can park the durable timer the retry wait needs).
 pub const CONFIG_BPMN_RETRY_NOT_APPLICABLE: &str = "SUTRA.CONFIG.BPMN.RETRY_NOT_APPLICABLE";
+/// A wait (user task, receive task, message or timer catch, channel call, `<q:retry>` or
+/// `<q:reply continue="true">`) sits inside a sub-process, or in a process a call activity calls.
+/// Both run within one step, so the engine cannot wait there. Raised by `sutra lint`,
+/// `sutra package` and a new deploy; a package already deployed keeps loading.
+pub const CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE: &str = "SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE";
+/// A loop marker the engine cannot run: on a user task, a receive task, a catch event, a
+/// transaction, an event sub-process, or an activity directly inside an ad-hoc sub-process. Raised
+/// by `sutra lint`, `sutra package` and a new deploy; a package already deployed keeps loading.
+pub const CONFIG_BPMN_LOOP_NOT_APPLICABLE: &str = "SUTRA.CONFIG.BPMN.LOOP_NOT_APPLICABLE";
 
 // ---- q:stream (streamed channel-call answer) --------------------------------------------------
 

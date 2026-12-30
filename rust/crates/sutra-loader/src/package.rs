@@ -19,7 +19,7 @@
 //!                         `urn:sutra:redactor:<folder…>:<file>:<deploymentId>` (extension
 //!                         omitted — a redactor is a single-engine artifact type)
 //!   schemas/**            codec schemas: one subfolder per codec (its *.xsd files +
-//!                         codec-manifest.yaml companions), or a flat <name>.xsd
+//!                         codec-manifest.yaml and .srl companions), or a flat <name>.xsd
 //!   migrations/<store>/   V<n>__<desc>.sql data-store migrations; each <store> dir must
 //!                         name a store declared in datastores.yaml
 //!   coverage/**           .yaml cross-process coverage files, URN-identified

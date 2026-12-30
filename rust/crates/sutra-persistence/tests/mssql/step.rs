@@ -5,15 +5,19 @@
 
 use std::collections::BTreeMap;
 
-use sutra_persistence::mssql::step::{commit_step, write_step_in};
+use sutra_persistence::mssql::step::{
+    commit_instance_cancel, commit_step, write_instance_cancel_in, write_step_in,
+};
 use sutra_persistence::mssql::stores::{
-    MssqlAliasStore, MssqlInstanceStore, MssqlOutboxStore, MssqlWaitStateStore,
+    MssqlAliasStore, MssqlChannelConcurrencyStore, MssqlInstanceStore, MssqlOutboxStore,
+    MssqlWaitStateStore,
 };
 use sutra_persistence::mssql::{MssqlPool, MssqlTx};
 use sutra_persistence::snapshot::InstanceSnapshot;
-use sutra_persistence::step::{StepAlias, StepWait, StepWrite};
+use sutra_persistence::step::{InstanceCancelOutcome, StepAlias, StepWait, StepWrite};
 use sutra_persistence::stores::{
-    AliasStore, InstanceStore, OutboxEntry, OutboxStore, ReplyMode, WaitStateStore, WaitingFilter,
+    AliasStore, ChannelConcurrencyStore, InstanceStore, OutboxEntry, OutboxStore, ReplyMode,
+    WaitStateStore, WaitingFilter,
 };
 use sutra_persistence::PersistenceError;
 use uuid::Uuid;
@@ -285,4 +289,88 @@ async fn step_rejects_foreign_outbox_entries() {
     let err = commit_step(&pool, &bad).await.unwrap_err();
     assert!(matches!(err, PersistenceError::InvalidArgument(_)));
     assert_eq!(table_counts(&pool).await, (0, 0, 0, 0));
+}
+
+/// An instance parked with a wait row, a live alias and a channel admission row.
+async fn parked_and_admitted(pool: &MssqlPool) -> Uuid {
+    let instance_id = Uuid::new_v4();
+    commit_step(pool, &step(instance_id)).await.unwrap();
+    MssqlChannelConcurrencyStore::new(pool.clone())
+        .record_started(&dep_a(), instance_id, "intake")
+        .await
+        .unwrap();
+    instance_id
+}
+
+/// Rows of `sql`'s count.
+async fn count_where(pool: &MssqlPool, sql: &str) -> i64 {
+    let mut conn = pool.acquire().await.unwrap();
+    let row = conn
+        .client()
+        .simple_query(sql.to_owned())
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .expect("count row");
+    row.get::<i64, _>("n").expect("count value")
+}
+
+/// What a cancel touches: waiting rows, live aliases, admission rows and instance rows.
+async fn cancel_footprint(pool: &MssqlPool) -> (i64, i64, i64, i64) {
+    (
+        count_where(
+            pool,
+            "SELECT COUNT_BIG(*) AS n FROM waiting_event WHERE status = 'WAITING'",
+        )
+        .await,
+        count_where(
+            pool,
+            "SELECT COUNT_BIG(*) AS n FROM alias_index WHERE live = 1",
+        )
+        .await,
+        count_all(pool, "channel_instance").await,
+        count_all(pool, "instance_state").await,
+    )
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_cancel_ends_waits_aliases_and_instance_together() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+
+    assert_eq!(
+        commit_instance_cancel(&pool, &dep_a(), instance_id)
+            .await
+            .unwrap(),
+        InstanceCancelOutcome::Cancelled { retained: false }
+    );
+    assert_eq!(cancel_footprint(&pool).await, (0, 0, 0, 0));
+
+    // A second cancel finds no instance.
+    assert_eq!(
+        commit_instance_cancel(&pool, &dep_a(), instance_id)
+            .await
+            .unwrap(),
+        InstanceCancelOutcome::NotFound
+    );
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_dropped_cancel_leaves_every_row() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+
+    {
+        let mut tx = MssqlTx::begin(&pool).await.unwrap();
+        write_instance_cancel_in(tx.client(), &dep_a(), instance_id)
+            .await
+            .unwrap();
+        // tx dropped here WITHOUT commit.
+    }
+
+    assert_eq!(cancel_footprint(&pool).await, (1, 1, 1, 1));
 }

@@ -29,6 +29,8 @@ mod errors_and_scopes_test;
 mod event_gateway_resume_test;
 #[path = "all/gateways_test.rs"]
 mod gateways_test;
+#[path = "all/inline_scope_waits_test.rs"]
+mod inline_scope_waits_test;
 #[path = "all/integration_examples_test.rs"]
 mod integration_examples_test;
 #[path = "all/message_decode_test.rs"]

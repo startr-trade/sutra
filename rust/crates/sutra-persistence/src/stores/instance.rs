@@ -456,9 +456,9 @@ impl PgInstanceStore {
         Ok(purged)
     }
 
-    /// Retain one instance as terminal in its OWN deployment-scoped transaction — the admin-cancel
-    /// counterpart of [`Self::mark_terminal_in`] (cancel resolves waits and retires aliases through
-    /// their own stores, mirroring the shape it has always had). Returns rows updated.
+    /// Retain one instance as terminal in its OWN deployment-scoped transaction. Returns rows
+    /// updated. An operator cancel does not use it: it ends the instance together with its waits
+    /// and aliases ([`crate::step::commit_instance_cancel`]).
     pub async fn mark_terminal(
         &self,
         deployment: &DeploymentId,

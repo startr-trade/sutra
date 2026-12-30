@@ -20,6 +20,8 @@
 #   imports were read again; the fopen entry was corrected, because the binary does import it.
 #   Added 2026-12-29 for 0.9.2: CVE-2026-120664, checked on the 0.9.2 binary. The other entries
 #   were not re-triaged; their dates stand.
+#   Added 2026-12-30 for 0.9.3: CVE-2026-107495, CVE-2026-133887, CVE-2026-136763 and
+#   CVE-2026-72896, checked on the 0.9.3 binary. The other entries were not re-triaged.
 #   These expire together, on purpose: one dated re-triage of the whole file beats fifteen
 #   staggered reminders. On expiry, for each entry: check whether a fixed version is now
 #   reachable (`cargo update`, or a fresh base-image digest), take it if so, and only renew
@@ -307,4 +309,23 @@ vulnerabilities:
   # certificate verify callback (ssl.certificate.verify_cb).
   - id: CVE-2026-120664
     statement: "libssl3 spends a disproportionate amount of CPU time verifying a certificate chain whose leaf carries an invalid RFC 3779 IPAddrBlocks extension (MEDIUM), in the distroless base; it needs an application verify callback that accepts verification errors. The engine never loads libssl3: readelf -d on the 0.9.2 binary names libgcc_s, libm, libc and the loader only, and the binary holds no libssl or libcrypto name for dlopen. The Kafka client's compiled-in OpenSSL 3.6.3 verifies broker certificates, but with no verify callback: librdkafka passes NULL to SSL_CTX_set_verify unless the application registers one, and the engine registers none, with certificate verification on or off. OpenSSL's default then stops at the first error, so the path is not reached. Debian ships no fixed package (status: affected)."
+    expired_at: 2027-01-26
+
+  # ---- Triaged 2026-12-30 for 0.9.3 -----------------------------------------------------------
+  # Found by the 0.9.3 image scan (DB UpdatedAt 2026-12-30T07:18:06Z). Checked on the 0.9.3 binary:
+  # `readelf -d` lists libgcc_s, libm, libc and the loader only; `readelf --dyn-syms` imports no SSL_,
+  # X509_, EVP_ or CRYPTO_ function; the binary holds no libssl or libcrypto name to load at run
+  # time. Expires with the batch.
+  # RENEWAL CHECK: re-pull the base and re-scan; repeat both readelf checks on the new binary.
+  - id: CVE-2026-107495
+    statement: "libssl3 CCM authentication bypass when additional authenticated data is split across update calls, in the distroless base. The engine never loads libssl3: readelf -d on the 0.9.3 binary names libgcc_s, libm, libc and the loader only, readelf --dyn-syms shows no symbol from libssl or libcrypto (the only OPENSSL_ names are four weak memory hooks of the statically linked AWS-LC), and the binary holds no libssl or libcrypto name for dlopen. This covers the distroless package; the Kafka client's compiled-in OpenSSL is a separate copy. Debian ships no fixed package (status: affected)."
+    expired_at: 2027-01-26
+  - id: CVE-2026-133887
+    statement: "libssl3 NULL pointer dereference in RSA X9.31 signature verification, in the distroless base. The engine never loads libssl3: readelf -d on the 0.9.3 binary names libgcc_s, libm, libc and the loader only, readelf --dyn-syms shows no symbol from libssl or libcrypto (the only OPENSSL_ names are four weak memory hooks of the statically linked AWS-LC), and the binary holds no libssl or libcrypto name for dlopen. This covers the distroless package; the Kafka client's compiled-in OpenSSL is a separate copy. Debian ships no fixed package (status: affected)."
+    expired_at: 2027-01-26
+  - id: CVE-2026-136763
+    statement: "libssl3 client certificate verification bypass in TLS renegotiation with GOST key exchange, in the distroless base. The engine never loads libssl3: readelf -d on the 0.9.3 binary names libgcc_s, libm, libc and the loader only, readelf --dyn-syms shows no symbol from libssl or libcrypto (the only OPENSSL_ names are four weak memory hooks of the statically linked AWS-LC), and the binary holds no libssl or libcrypto name for dlopen. This covers the distroless package; the Kafka client's compiled-in OpenSSL is a separate copy. Debian ships no fixed package (status: affected)."
+    expired_at: 2027-01-26
+  - id: CVE-2026-72896
+    statement: "libssl3 nonce truncation in provider CCM ciphers after a post-key parameter change, in the distroless base. The engine never loads libssl3: readelf -d on the 0.9.3 binary names libgcc_s, libm, libc and the loader only, readelf --dyn-syms shows no symbol from libssl or libcrypto (the only OPENSSL_ names are four weak memory hooks of the statically linked AWS-LC), and the binary holds no libssl or libcrypto name for dlopen. This covers the distroless package; the Kafka client's compiled-in OpenSSL is a separate copy. Debian ships no fixed package (status: affected)."
     expired_at: 2027-01-26

@@ -183,6 +183,11 @@ column(s) ["recordIdTYPO"] that type 'CallDetailRecord' does not declare …
 A csv codec gets no equivalent check: its column names arrive in the header, at runtime, so there
 is nothing to compare against beforehand. That asymmetry is the price of a self-describing format.
 
+### A null element, and what can be looped
+
+A null element binds null. Wait activities, transactions and event sub-processes cannot be looped;
+send, business rule, data and ad-hoc activities can.
+
 ## What to know before scaling it up
 
 The multi-instance loop is **one durable step**. That has three consequences worth stating plainly:

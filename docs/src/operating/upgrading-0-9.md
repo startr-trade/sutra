@@ -3,6 +3,8 @@
 0.9 changes what a package must say to be audited, and where audit is kept. Nothing about how
 instances run changes. Work through the list once per package and once per engine.
 
+0.9.3 does change how some flows run; read [section 8](#8-moving-to-093) too.
+
 ## 1. No tag, no audit
 
 In 0.8 every process was audited, whether or not it said so. From 0.9 a process is audited only
@@ -102,3 +104,35 @@ line can carry the extra keys `diagnosticJson` and `spoolRef`; readers ignore ke
 
 The keys are listed under *Audit sinks* in [Configuration keys](configuration.md#audit-sinks).
 For a first run, see [Recording audit points](../building/recording-audit-points.md).
+
+## 8. Moving to 0.9.3
+
+**Security.** With at-rest encryption configured, earlier releases could store a value marked sensitive
+in clear: an instance whose first park had nothing to encrypt stored sensitive values it received
+later unencrypted, and left them out of the subject index, so an erasure request did not find them.
+From 0.9.3 every park encrypts and indexes them. An instance parked by an earlier release is corrected
+at its next park, or that park is refused where no key can be derived. Until then its stored row stays
+as the earlier release wrote it, and an instance that finishes instead of parking keeps its last row
+unchanged for `sutra.instance.retention`. Copies in backups and in the write-ahead log are outside the
+engine's reach.
+
+Before you upgrade, run `sutra lint` from 0.9.3 on your packages, and check these:
+
+- **A wait inside a sub-process, or a call activity to a process that waits, is refused** by
+  `sutra lint`, `sutra package` and a deploy (`SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE`). A wait is a
+  user task, a receive task, a message or timer catch event, a channel call, `<q:retry>` or
+  `<q:reply continue="true">`. The engine never waited there: the flow went on. Move the wait to the
+  top level of the process.
+- **A package already deployed keeps loading.** An instance that reaches such a wait now fails with
+  `SUTRA.DISPATCH.WAIT.UNSUPPORTED_CONTEXT`, and a `<q:retry>` task that fails in a called process
+  fails the instance.
+- **A loop marker the engine cannot run is refused** (`SUTRA.CONFIG.BPMN.LOOP_NOT_APPLICABLE`): on a
+  user task, a receive task, a catch event, a transaction, an event sub-process, or an activity directly
+  inside an ad-hoc sub-process. A package already deployed keeps loading and runs as before.
+- **A park that has sensitive values and no tenant label to derive a key from is refused**
+  (`SUTRA.RUNTIME.SNAPSHOT.KEY_ANCHOR_MISSING`). This can happen only to a package whose `tenant` label
+  is set to an empty value. With envelope encryption, provision a key for every tenant first. Rows of
+  finished instances are not rewritten.
+- **A snapshot may carry the key `sutra.keyAnchor`.** An engine from 0.6.7 on reads such a snapshot
+  and ignores the key. Its next park drops the key, and the old encryption behaviour applies while that
+  engine runs. 0.9.3 recovers the anchor at its next load.

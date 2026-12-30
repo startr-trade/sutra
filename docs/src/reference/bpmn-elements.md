@@ -49,6 +49,8 @@ A handful of *forms* are also refused, each with a reason the diagnostic states:
 | `eventGatewayType="Parallel"` | meaningful only when instantiating; treating it as `Exclusive` would invert "wait for all" into "wait for one" |
 | an `<eventBasedGateway>` arm that does not park | an arm that resolves instantly makes every other arm unreachable |
 | a durable park inside an inline sub-process | the inline runners cannot park mid-scope — model it at the top level |
+| a call activity to a process that waits | a called process runs inside the caller's step and cannot park |
+| a loop marker on a user task, receive task, catch event, transaction or event sub-process, or on an activity directly inside an ad-hoc sub-process | the engine cannot run that loop |
 
 ## Things that are accepted but carry no token
 

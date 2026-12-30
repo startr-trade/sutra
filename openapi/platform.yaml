@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sutra engine — platform / system API
-  version: 0.9.2
+  version: 0.9.3
   description: |
     The **platform (system) API** the Sutra engine serves on its own HTTP port — distinct from the
     per-deployment channel endpoints (those are generated per archive). This surface is the
@@ -221,7 +221,8 @@ paths:
       tags: [instances]
       summary: Cancel a parked/running instance.
       description: >
-        Resolves the instance's wait points, retires its live aliases, and records it `TERMINATED`.
+        Resolves the instance's wait points, retires its live aliases, and records it `TERMINATED`, in one
+        transaction.
         The row is RETAINED as execution history for `sutra.instance.retention` (deleted outright
         when that is `PT0S`). A FAILED instance is cancellable — that is its release valve — but an
         instance that has already finished is a `409`: re-stamping it would overwrite the verdict it

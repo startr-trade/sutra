@@ -316,6 +316,23 @@ recorded, but a synchronous-call chain still holds that record. It clears when t
 chain's process is gone, or the chain couldn't release the record, it clears when the sweep runs, within
 `sutra.instance.inflight-chain-max-age` (15 minutes by default). Keep retrying.
 
+**"`sutra lint` or a deploy answers `SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE`."** A wait sits inside
+a sub-process, or in a process that a call activity calls. Move the wait to the top level of the
+process.
+
+**"`sutra lint` or a deploy answers `SUTRA.CONFIG.BPMN.LOOP_NOT_APPLICABLE`."** A loop marker sits on
+an element the engine cannot loop. Remove the marker.
+
+**"An instance failed with `SUTRA.DISPATCH.WAIT.UNSUPPORTED_CONTEXT`."** An instance of a package that
+was already stored reached a wait inside a sub-process or a called process. Move the wait to the top
+level and deploy the package again.
+
+**"A step is refused with `SUTRA.RUNTIME.SNAPSHOT.KEY_ANCHOR_MISSING`."** The instance holds sensitive
+values and there is no tenant label to derive a key from. Set a non-empty `tenant` label in the
+package; with envelope encryption, provision that tenant's key.
+
+**"Can a cancel leave an instance half cancelled?"** No. Cancelling an instance is one transaction.
+
 **"A gateway takes the wrong branch."** `sutra explain` the condition expression directly, with a
 `--context` file built from the actual variable values at that point (read them off the audit
 trail or a trace span if you're not sure) — this isolates a FEEL semantics surprise from a

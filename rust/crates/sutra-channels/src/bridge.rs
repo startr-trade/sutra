@@ -67,10 +67,11 @@ pub struct SuspendedInstance {
     /// sink's `(deployment_id, instance_id, seq)` uniqueness intact across suspend/resume and
     /// engine restart. `0` when no audit listener is wired (nothing emits).
     pub audit_seq: u32,
-    /// The migration-stable crypto anchor (`sutra.keyId`): the tenant label whose
-    /// DEK the snapshot's `sutra.enc.` values are encrypted under. Empty ⇒ no encryption for this
-    /// instance (no cipher configured, or nothing in `encrypt_names`). Consumed at PARK time only;
-    /// the load path re-reads it from the snapshot, and a re-park recomputes it.
+    /// The migration-stable crypto anchor: the tenant label whose DEK the snapshot's
+    /// `sutra.enc.` values are encrypted under. Consumed at PARK time. The load path fills it from
+    /// the snapshot (`sutra.keyId`, else `sutra.keyAnchor`), or from the deployment's tenant label
+    /// when the snapshot has neither. A park with a key provider configured, something to encrypt
+    /// or index, and an empty anchor is refused.
     pub key_id: String,
     /// The at-rest encrypt set: variable names whose persisted value must be ciphertext
     /// (`@sensitive` ∪ redactor-controlled — those with a `<name>.redacted` companion). Consumed by

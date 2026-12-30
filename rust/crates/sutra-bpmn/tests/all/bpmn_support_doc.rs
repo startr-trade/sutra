@@ -331,7 +331,9 @@ fn row(kind: NodeKind) -> Row {
             xml: "`<userTask>`",
             variant: "UserTask",
             wait: Wait::Yes,
-            notes: "Parks until an external relay resumes the instance on one of its channels.",
+            notes: "Parks until an external relay resumes the instance on one of its channels. The \
+                    engine holds the wait only; assignment, forms and task lists belong to a \
+                    service beside it.",
         },
         CallActivity => Row {
             xml: "`<callActivity>`",
@@ -339,7 +341,8 @@ fn row(kind: NodeKind) -> Row {
             wait: Wait::No,
             notes: "Invokes another process by `@calledElement` (optionally cross-module via a \
                     namespace). Data associations on the call itself are rejected — pass data \
-                    through the called process's declared variables.",
+                    through the called process's declared variables. The called process runs within the \
+                    caller's step, so it must not wait.",
         },
         SubProcess => Row {
             xml: "`<subProcess>`",
@@ -413,16 +416,20 @@ fn row(kind: NodeKind) -> Row {
             xml: "`<multiInstanceLoopCharacteristics>` (marker on an activity)",
             variant: "MultiInstance",
             wait: Wait::Inherited,
-            notes: "Wraps the inner activity. Sequential or parallel, driven by \
-                    `<loopCardinality>` or a `loopDataInputRef` collection, with an optional \
-                    FEEL `<completionCondition>`.",
+            notes: "Wraps the inner activity. Iterations run one after another within one \
+                    durable step, also when marked parallel, driven by `<loopCardinality>` or a \
+                    `loopDataInputRef` collection, with an optional FEEL `<completionCondition>`. \
+                    A null element binds null. Wait activities, transactions and event sub-processes cannot be looped: see \
+                    \"Scope constraints\".",
         },
         StandardLoop => Row {
             xml: "`<standardLoopCharacteristics>` (marker on an activity)",
             variant: "StandardLoop",
             wait: Wait::Inherited,
             notes: "Wraps the inner activity. Test-before (while) or test-after (repeat) on a \
-                    FEEL `<loopCondition>`, bounded by `@loopMaximum`.",
+                    FEEL `<loopCondition>`, bounded by `@loopMaximum`. Wait activities, \
+                    transactions and event sub-processes cannot be looped: see \
+                    \"Scope constraints\".",
         },
     }
 }
@@ -502,8 +509,11 @@ fn render() -> String {
 
     s.push_str("\n## Scope constraints\n\n");
     s.push_str(
-        "The inline sub-process runners cannot park a durable wait state mid-scope, so the loader\n\
-         rejects a durable park nested inside one:\n\n",
+        "A sub-process and a called process run within one step, so nothing inside one can park a\n\
+         durable wait. The loader refuses the first rows. The rows marked *deploy* are refused by\n\
+         `sutra lint`, `sutra package` and a new deploy; a package already stored still loads, and\n\
+         an instance that reaches such a wait fails with\n\
+         `SUTRA.DISPATCH.WAIT.UNSUPPORTED_CONTEXT`.\n\n",
     );
     s.push_str("| Rejected combination | Diagnostic |\n|---|---|\n");
     s.push_str(&format!(
@@ -524,6 +534,21 @@ fn render() -> String {
         "| An `<intermediateCatchEvent>` with an event definition other than message / timer / \
          link | `{}` |\n",
         codes::PARSE_BPMN_UNSUPPORTED_CATCH_EVENT
+    ));
+    s.push_str(&format!(
+        "| *deploy*: a `<userTask>`, `<receiveTask>`, message catch or \
+         `<q:reply continue=\"true\">` inside any sub-process | `{}` |\n",
+        codes::CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE
+    ));
+    s.push_str(&format!(
+        "| *deploy*: a `<callActivity>` to a process with any parking node | `{}` |\n",
+        codes::CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE
+    ));
+    s.push_str(&format!(
+        "| *deploy*: a loop marker on a user task, a receive task, a catch event or any other \
+         element that is not an activity, on a transaction or an event sub-process, or on an \
+         activity directly inside an ad-hoc sub-process | `{}` |\n",
+        codes::CONFIG_BPMN_LOOP_NOT_APPLICABLE
     ));
     s.push_str("\nModel the parking node at the top level of the process instead.\n");
 

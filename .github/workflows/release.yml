@@ -543,21 +543,23 @@ jobs:
           # entirely. `ring` (the one native-code dependency) builds with the runner's clang,
           # and the CLI's unix-only paths are `#[cfg(unix)]`, which macOS satisfies.
           #
-          # The label names a MAJOR version on purpose. `macos-13` was retired, and a job that
-          # names a runner label which no longer exists does not fail — it waits for a runner
-          # forever, which is a release that hangs rather than one that tells you why.
+          # The label is `macos-latest`, the newest stable Apple-silicon image. A fixed major
+          # version waits on that version's runner pool alone: the v0.9.2 release queued for
+          # hours on a short `macos-15` arm64 pool. A retired label is worse still, because the
+          # job does not fail, it waits for a runner forever. The cost is that the image moves
+          # when GitHub moves the label, so a new Xcode can arrive without a commit here.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-latest
             use_cross: false
             archive: tar.gz
           # Intel macOS, built on the SAME Apple-silicon runner. Xcode's toolchain targets x86_64
           # natively (it is how Intel slices of universal apps are built), and `ring`'s C builds
           # with that clang for either architecture; CI's cli-portability job already compiles
-          # this target on `macos-15`. The Intel runner it replaces was the release's critical
+          # this target on `macos-latest`. The Intel runner it replaces was the release's critical
           # path: 16.6 min in v0.6.21, 21.3 min in v0.6.24, and a second macOS job to queue for.
           # The version check below runs the Intel binary under Rosetta.
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-latest
             use_cross: false
             archive: tar.gz
           # Windows: the MSVC dependency tree adds only schannel + windows-sys (pure-Rust

@@ -4,20 +4,22 @@
 
 use std::collections::BTreeMap;
 
-use sutra_persistence::snapshot::InstanceSnapshot;
+use sutra_persistence::scope::begin_deployment_tx;
+use sutra_persistence::snapshot::{InstanceSnapshot, STATUS_COMPLETED, STATUS_TERMINATED};
 use sutra_persistence::step::{
-    commit_step, commit_step_with_timers_releasing, write_step_in, StepAlias, StepSubject,
+    commit_instance_cancel, commit_step, commit_step_with_timers_releasing,
+    write_instance_cancel_in, write_step_in, InstanceCancelOutcome, StepAlias, StepSubject,
     StepWait, StepWrite,
 };
 use sutra_persistence::stores::{
-    AliasStore, InstanceStore, OutboxEntry, OutboxStore, PgAliasStore, PgInstanceStore,
-    PgOutboxStore, PgSubjectIndexStore, PgWaitStateStore, ReplyMode, SubjectIndexStore,
-    WaitStateStore, WaitingFilter,
+    AliasStore, ChannelConcurrencyStore, InstanceState, InstanceStore, OutboxEntry, OutboxStore,
+    PgAliasStore, PgChannelConcurrencyStore, PgInstanceStore, PgOutboxStore, PgSubjectIndexStore,
+    PgWaitStateStore, ReplyMode, SubjectIndexStore, WaitStateStore, WaitingFilter,
 };
 use sutra_persistence::PersistenceError;
 use uuid::Uuid;
 
-use crate::fixture::{dep_a, fresh_pool, now_micros};
+use crate::fixture::{dep_a, dep_b, fresh_pool, now_micros};
 
 fn snapshot_bytes(instance_suffix: &str) -> Vec<u8> {
     InstanceSnapshot::of_suspended(
@@ -692,4 +694,221 @@ async fn reviving_a_unique_key_another_instance_owns_is_a_collision() {
         aliases.find_live(&dep_a(), "turn", "T-1").await.unwrap(),
         Some(second)
     );
+}
+
+/// An instance parked with a wait row, a live alias and a channel admission row.
+async fn parked_and_admitted(pool: &sqlx::PgPool) -> Uuid {
+    let instance_id = Uuid::new_v4();
+    commit_step(pool, &step(instance_id)).await.unwrap();
+    PgChannelConcurrencyStore::new(pool.clone())
+        .record_started(&dep_a(), instance_id, "intake")
+        .await
+        .unwrap();
+    instance_id
+}
+
+/// What a cancel touches: waiting rows, live aliases, admission rows and the instance row's bytes.
+async fn cancel_footprint(
+    pool: &sqlx::PgPool,
+    instance_id: Uuid,
+) -> (i64, i64, i64, Option<Vec<u8>>) {
+    let count = |sql: &'static str| {
+        sqlx::query_scalar::<_, i64>(sql)
+            .bind(instance_id)
+            .fetch_one(pool)
+    };
+    let waits =
+        count("SELECT COUNT(*) FROM waiting_event WHERE instance_id = $1 AND status = 'WAITING'")
+            .await
+            .unwrap();
+    let aliases = count("SELECT COUNT(*) FROM alias_index WHERE instance_id = $1 AND live = TRUE")
+        .await
+        .unwrap();
+    let admitted = count("SELECT COUNT(*) FROM channel_instance WHERE instance_id = $1")
+        .await
+        .unwrap();
+    let row = sqlx::query_scalar("SELECT serialised FROM instance_state WHERE instance_id = $1")
+        .bind(instance_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+    (waits, aliases, admitted, row)
+}
+
+fn status_of(serialised: &[u8]) -> String {
+    InstanceSnapshot::peek(serialised).unwrap().status
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_cancel_ends_waits_aliases_admission_and_instance_together() {
+    for retain in [true, false] {
+        let pool = fresh_pool().await;
+        let instance_id = parked_and_admitted(&pool).await;
+
+        let outcome = commit_instance_cancel(&pool, &dep_a(), instance_id, retain)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            InstanceCancelOutcome::Cancelled { retained: retain }
+        );
+
+        let (waits, aliases, admitted, row) = cancel_footprint(&pool, instance_id).await;
+        assert_eq!((waits, aliases, admitted), (0, 0, 0), "retain={retain}");
+        assert_eq!(
+            row.as_deref().map(status_of),
+            retain.then(|| STATUS_TERMINATED.to_owned())
+        );
+    }
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_dropped_cancel_leaves_every_row() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let before = cancel_footprint(&pool, instance_id).await;
+
+    for retain in [true, false] {
+        let mut tx = begin_deployment_tx(&pool, &dep_a()).await.unwrap();
+        write_instance_cancel_in(&mut tx, &dep_a(), instance_id, retain)
+            .await
+            .unwrap();
+        drop(tx);
+        assert_eq!(cancel_footprint(&pool, instance_id).await, before);
+    }
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_second_cancel_reports_the_first() {
+    let pool = fresh_pool().await;
+    let retained = parked_and_admitted(&pool).await;
+    commit_instance_cancel(&pool, &dep_a(), retained, true)
+        .await
+        .unwrap();
+    let after_first = cancel_footprint(&pool, retained).await;
+    assert_eq!(
+        commit_instance_cancel(&pool, &dep_a(), retained, true)
+            .await
+            .unwrap(),
+        InstanceCancelOutcome::AlreadyFinished {
+            status: STATUS_TERMINATED.to_owned()
+        }
+    );
+    assert_eq!(cancel_footprint(&pool, retained).await, after_first);
+
+    let pool = fresh_pool().await;
+    let deleted = parked_and_admitted(&pool).await;
+    commit_instance_cancel(&pool, &dep_a(), deleted, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        commit_instance_cancel(&pool, &dep_a(), deleted, false)
+            .await
+            .unwrap(),
+        InstanceCancelOutcome::NotFound
+    );
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_cancel_waits_for_a_finishing_step_and_reports_it() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let completed =
+        InstanceSnapshot::mark_terminal(&snapshot_bytes("alice"), STATUS_COMPLETED).unwrap();
+
+    // A step that finishes the instance holds the row, and commits shortly after the cancel
+    // has started waiting for it.
+    let mut finishing = begin_deployment_tx(&pool, &dep_a()).await.unwrap();
+    PgInstanceStore::mark_terminal_in(&mut finishing, &dep_a(), instance_id, &completed)
+        .await
+        .unwrap();
+    let commit = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        finishing.commit().await.unwrap();
+    });
+
+    let outcome = commit_instance_cancel(&pool, &dep_a(), instance_id, true)
+        .await
+        .unwrap();
+    commit.await.unwrap();
+    assert_eq!(
+        outcome,
+        InstanceCancelOutcome::AlreadyFinished {
+            status: STATUS_COMPLETED.to_owned()
+        }
+    );
+    let row = cancel_footprint(&pool, instance_id).await.3.unwrap();
+    assert_eq!(row, completed, "the finishing step is not overwritten");
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_cancel_that_cannot_lock_the_row_changes_nothing() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let before = cancel_footprint(&pool, instance_id).await;
+
+    let mut holder = begin_deployment_tx(&pool, &dep_a()).await.unwrap();
+    PgInstanceStore::load_for_update(&mut holder, &dep_a(), instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let err = commit_instance_cancel(&pool, &dep_a(), instance_id, true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, PersistenceError::Database { .. }),
+        "got: {err}"
+    );
+    assert_eq!(cancel_footprint(&pool, instance_id).await, before);
+    drop(holder);
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_failed_instance_can_be_cancelled() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let failed =
+        InstanceSnapshot::mark_failed(&snapshot_bytes("alice"), "ACME.STEP", "boom").unwrap();
+    PgInstanceStore::new(pool.clone())
+        .persist(
+            &dep_a(),
+            &InstanceState {
+                instance_id,
+                serialised: failed,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        commit_instance_cancel(&pool, &dep_a(), instance_id, true)
+            .await
+            .unwrap(),
+        InstanceCancelOutcome::Cancelled { retained: true }
+    );
+    let row = cancel_footprint(&pool, instance_id).await.3.unwrap();
+    assert_eq!(status_of(&row), STATUS_TERMINATED);
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_cancel_is_scoped_to_its_deployment() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let before = cancel_footprint(&pool, instance_id).await;
+
+    assert_eq!(
+        commit_instance_cancel(&pool, &dep_b(), instance_id, true)
+            .await
+            .unwrap(),
+        InstanceCancelOutcome::NotFound
+    );
+    assert_eq!(cancel_footprint(&pool, instance_id).await, before);
 }

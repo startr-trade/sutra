@@ -715,7 +715,8 @@ fn read_archive_internal(
     validate_deployment(&deployment, &mut diagnostics);
     // A sealed archive may come from an earlier CLI, which accepted any `dedupKey`. Whoever reads it
     // decides: what is already deployed keeps running, and a new deploy is refused. The same goes for
-    // a literal `local://` send to another package and an unknown called element
+    // a literal `local://` send to another package, an unknown called element, a wait inside a
+    // sub-process or called process and a loop marker the engine cannot run
     // ([`crate::lint::deployment_send_faults`]).
     let refuses = |d: &&LintDiagnostic| {
         d.severity == LintSeverity::Error

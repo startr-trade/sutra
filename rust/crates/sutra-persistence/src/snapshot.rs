@@ -30,6 +30,7 @@
 //! | `sutra.var.<name>` | per variable (string form at v2/v3; TYPED from v4 — see below) |
 //! | `sutra.coverage.<pathId>` | per declared path with counter > 0 |
 //! | `sutra.retry.<nodeId>` | per `<q:retry>` task with failed attempts > 0 |
+//! | `sutra.keyAnchor` | when a key anchor is set and nothing is encrypted (otherwise `sutra.keyId` carries it) |
 //!
 //! Transient variables are NEVER serialized — the caller simply omits them from
 //! [`InstanceSnapshot::variables`]; there is no key to suppress here.
@@ -155,8 +156,12 @@ const K_RETRY_WAIT_PREFIX: &str = "sutra.retryWait.";
 /// DEK and build the AAD for this snapshot's `sutra.enc.` values. Written ONLY when at least one
 /// value is encrypted; stored plaintext (it is not secret) so `read`/`load` rebuilds the cipher
 /// without an external tenant lookup, and it survives a version migration (which changes only
-/// `deployment_id`).
+/// `deployment_id`). Its presence also means "this snapshot is encrypted": a reader with no key
+/// provider refuses it, which is why the anchor of an unencrypted snapshot has its own key.
 const K_KEY_ID: &str = "sutra.keyId";
+
+/// The key anchor of a snapshot that holds nothing encrypted (see the module docs' key table).
+const K_KEY_ANCHOR: &str = "sutra.keyAnchor";
 
 /// The AAD field separator (ASCII Unit Separator) binding a ciphertext to `keyId ⋮ instanceId ⋮
 /// varName`. A byte that cannot occur in a key_id / instance-uuid / variable-name keeps the three
@@ -195,6 +200,9 @@ pub struct InstanceSnapshot {
     /// Round-tripped verbatim so a FAILED instance keeps naming its cause across reads.
     failure_code: String,
     failure_detail: String,
+    /// The label to encrypt this instance's values under once one needs it (`sutra.keyAnchor`).
+    /// Empty unless set by a writer or read back from a snapshot with nothing encrypted.
+    key_anchor: String,
 }
 
 /// Routing keys peeked from persisted bytes without resuming (mirrors
@@ -304,6 +312,7 @@ impl InstanceSnapshot {
             retry_backoff: BTreeMap::new(),
             failure_code: String::new(),
             failure_detail: String::new(),
+            key_anchor: String::new(),
         }
     }
 
@@ -333,6 +342,7 @@ impl InstanceSnapshot {
             retry_backoff: BTreeMap::new(),
             failure_code: String::new(),
             failure_detail: String::new(),
+            key_anchor: String::new(),
         }
     }
 
@@ -410,6 +420,19 @@ impl InstanceSnapshot {
             .filter(|(_, code)| !code.trim().is_empty())
             .collect();
         self
+    }
+
+    /// Keep `anchor` on the snapshot even when nothing is encrypted. Blank = no key is written.
+    #[must_use]
+    pub fn with_key_anchor(mut self, anchor: impl Into<String>) -> Self {
+        self.key_anchor = anchor.into();
+        self
+    }
+
+    /// The stored `sutra.keyAnchor`; empty when the snapshot carries none. Not filled from
+    /// `sutra.keyId`, so a decrypted snapshot equals the one that was written.
+    pub fn key_anchor(&self) -> &str {
+        &self.key_anchor
     }
 
     /// Decodes snapshot bytes with no cipher — every generation, as long as nothing is encrypted.
@@ -536,6 +559,7 @@ impl InstanceSnapshot {
             retry_backoff,
             failure_code: get(K_FAILURE_CODE),
             failure_detail: get(K_FAILURE_DETAIL),
+            key_anchor: get(K_KEY_ANCHOR),
         })
     }
 
@@ -633,12 +657,16 @@ impl InstanceSnapshot {
             (K_COMPLETED, completed.as_str()),
         ];
         // Self-describing crypto anchor: emit the keyId ONLY when something was encrypted, so
-        // `read`/`load` can rebuild the DEK + AAD without an external tenant lookup, and a plaintext
-        // snapshot stays byte-identical to the v2 form (no vestigial key).
+        // `read`/`load` can rebuild the DEK + AAD without an external tenant lookup. With nothing
+        // encrypted, the anchor (when one is set) goes under its own key, so a later write still
+        // knows which label to encrypt under; with none set, a plaintext snapshot stays
+        // byte-identical to the v2 form (no vestigial key).
         if !enc_pairs.is_empty() {
             if let Some(c) = crypto {
                 entries.push((K_KEY_ID, c.key_id));
             }
+        } else if !self.key_anchor.trim().is_empty() {
+            entries.push((K_KEY_ANCHOR, self.key_anchor.as_str()));
         }
         // Suspended-only keys are emitted only when present, so a non-suspended snapshot
         // writes no vestigial empty keys (byte-determinism).
@@ -1113,6 +1141,15 @@ impl RawSnapshot {
     /// The `sutra.keyId` the snapshot was encrypted under, if any.
     pub fn key_id(&self) -> Option<&str> {
         self.map.get(K_KEY_ID).map(String::as_str)
+    }
+
+    /// The label this instance's values are encrypted under, or are to be once one needs it:
+    /// `sutra.keyId`, else `sutra.keyAnchor`. `None` when both are absent or blank.
+    pub fn key_anchor(&self) -> Option<&str> {
+        [K_KEY_ID, K_KEY_ANCHOR]
+            .into_iter()
+            .filter_map(|key| self.get(key))
+            .find(|label| !label.trim().is_empty())
     }
 
     /// One raw entry (undecoded, still encrypted for a `sutra.enc.` key), whichever container the
@@ -2503,5 +2540,75 @@ mod tests {
         let read = InstanceSnapshot::read(&marked).unwrap();
         assert_eq!(read.status(), STATUS_FAILED);
         assert_eq!(read.retry_attempts().get("chargeCard"), Some(&3));
+    }
+
+    // ---- the key anchor -------------------------------------------------------------------
+
+    /// A parked snapshot with one variable, encrypted when `encrypt` is set.
+    fn anchored(snapshot: InstanceSnapshot, encrypt: bool) -> Vec<u8> {
+        let key = sutra_crypto::DataKey::new("tenant-a", [7u8; 32]);
+        let cipher = sutra_crypto::Aes256GcmCipher::new(&key);
+        let ctx = SnapshotCrypto::new(&cipher, "tenant-a", "instance-1");
+        let names: BTreeSet<String> = encrypt
+            .then(|| "inboundId".to_owned())
+            .into_iter()
+            .collect();
+        snapshot
+            .write_encrypted(Some(&ctx), &names)
+            .expect("encodes")
+    }
+
+    #[test]
+    fn a_snapshot_with_nothing_encrypted_keeps_its_anchor() {
+        let bytes = parked().with_key_anchor("tenant-a").write();
+
+        let raw = RawSnapshot::parse(&bytes).unwrap();
+        assert_eq!(raw.key_id(), None);
+        assert_eq!(raw.key_anchor(), Some("tenant-a"));
+        let read = InstanceSnapshot::read(&bytes).unwrap();
+        assert_eq!(read.key_anchor(), "tenant-a");
+        assert_eq!(read, parked().with_key_anchor("tenant-a"));
+    }
+
+    #[test]
+    fn an_encrypted_snapshot_writes_the_key_id_and_no_second_anchor() {
+        let bytes = anchored(parked().with_key_anchor("tenant-a"), true);
+
+        let raw = RawSnapshot::parse(&bytes).unwrap();
+        assert_eq!(raw.key_id(), Some("tenant-a"));
+        assert_eq!(raw.get("sutra.keyAnchor"), None);
+        assert_eq!(raw.key_anchor(), Some("tenant-a"));
+    }
+
+    #[test]
+    fn a_snapshot_without_an_anchor_has_the_bytes_it_always_had() {
+        let plain = parked().write();
+
+        assert_eq!(parked().with_key_anchor("").write(), plain);
+        assert_eq!(parked().with_key_anchor("  ").write(), plain);
+        assert_eq!(RawSnapshot::parse(&plain).unwrap().key_anchor(), None);
+    }
+
+    #[test]
+    fn every_key_patch_carries_the_anchor() {
+        let bytes = parked().with_key_anchor("tenant-a").write();
+        let failed = InstanceSnapshot::mark_failed(&bytes, "SUTRA.RUNTIME.TASK.UNCAUGHT", "x")
+            .expect("mark_failed");
+        let terminal =
+            InstanceSnapshot::mark_terminal(&bytes, STATUS_COMPLETED).expect("mark_terminal");
+        let resumed = InstanceSnapshot::resume_from_failed(&failed).expect("resume_from_failed");
+        let migrated = InstanceSnapshot::migrate_pinned(
+            &bytes,
+            "dep-aaaaaaaaaaaaaaaaaaaaaaaa",
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .expect("migrate_pinned");
+
+        for patched in [failed, terminal, resumed, migrated] {
+            let raw = RawSnapshot::parse(&patched).unwrap();
+            assert_eq!(raw.key_anchor(), Some("tenant-a"));
+        }
     }
 }

@@ -39,8 +39,8 @@ parks iff its inner/wrapped flow does.
 | `<receiveTask>` | `ReceiveTask` | **yes** | Parks until a correlated inbound arrives on one of its `<q:source>` channels — the same park as a message catch event, but as an ACTIVITY it can host boundary events. That is how BPMN says "wait for this message, or time out": attach an interrupting timer boundary. `@instantiate="true"` is rejected — an instantiating receive is a start event's job. |
 | `<sendTask>` | `SendTask` | no | Emit-and-continue; its `<q:send>` is required (enforced at load). Binds `sent`, the view of what it put on the wire, for the steps after it. |
 | `<businessRuleTask>` | `BusinessRuleTask` | no | Evaluates a DMN decision file and merges the result into the variables. |
-| `<userTask>` | `UserTask` | **yes** | Parks until an external relay resumes the instance on one of its channels. |
-| `<callActivity>` | `CallActivity` | no | Invokes another process by `@calledElement` (optionally cross-module via a namespace). Data associations on the call itself are rejected — pass data through the called process's declared variables. |
+| `<userTask>` | `UserTask` | **yes** | Parks until an external relay resumes the instance on one of its channels. The engine holds the wait only; assignment, forms and task lists belong to a service beside it. |
+| `<callActivity>` | `CallActivity` | no | Invokes another process by `@calledElement` (optionally cross-module via a namespace). Data associations on the call itself are rejected — pass data through the called process's declared variables. The called process runs within the caller's step, so it must not wait. |
 | `<subProcess>` | `SubProcess` | inherited | Embedded: expanded inline and run synchronously by the inline runner. See "Scope constraints" — the inline runners cannot park mid-scope. |
 | `<transaction>` | `TransactionSubProcess` | inherited | One store transaction around the inner flow; a `<cancelEventDefinition>` end rolls it back. |
 | `<adHocSubProcess>` | `AdHocSubProcess` | no | Activities with no enforced sequence flow, run in document order until a FEEL `<completionCondition>` holds. |
@@ -50,8 +50,8 @@ parks iff its inner/wrapped flow does.
 | `<inclusiveGateway>` | `InclusiveGateway` | no | OR-fork / OR-join. |
 | `<parallelGateway>` | `ParallelGateway` | no | AND-fork / AND-join. |
 | `<complexGateway>` | `ComplexGateway` | no | Inclusive-style fork plus a FEEL `<activationCondition>` N-of-M join. |
-| `<multiInstanceLoopCharacteristics>` (marker on an activity) | `MultiInstance` | inherited | Wraps the inner activity. Sequential or parallel, driven by `<loopCardinality>` or a `loopDataInputRef` collection, with an optional FEEL `<completionCondition>`. |
-| `<standardLoopCharacteristics>` (marker on an activity) | `StandardLoop` | inherited | Wraps the inner activity. Test-before (while) or test-after (repeat) on a FEEL `<loopCondition>`, bounded by `@loopMaximum`. |
+| `<multiInstanceLoopCharacteristics>` (marker on an activity) | `MultiInstance` | inherited | Wraps the inner activity. Iterations run one after another within one durable step, also when marked parallel, driven by `<loopCardinality>` or a `loopDataInputRef` collection, with an optional FEEL `<completionCondition>`. A null element binds null. Wait activities, transactions and event sub-processes cannot be looped: see "Scope constraints". |
+| `<standardLoopCharacteristics>` (marker on an activity) | `StandardLoop` | inherited | Wraps the inner activity. Test-before (while) or test-after (repeat) on a FEEL `<loopCondition>`, bounded by `@loopMaximum`. Wait activities, transactions and event sub-processes cannot be looped: see "Scope constraints". |
 
 ## Rejected flow nodes
 
@@ -71,8 +71,11 @@ The loader fails closed on these rather than ignoring them — diagnostic `SUTRA
 
 ## Scope constraints
 
-The inline sub-process runners cannot park a durable wait state mid-scope, so the loader
-rejects a durable park nested inside one:
+A sub-process and a called process run within one step, so nothing inside one can park a
+durable wait. The loader refuses the first rows. The rows marked *deploy* are refused by
+`sutra lint`, `sutra package` and a new deploy; a package already stored still loads, and
+an instance that reaches such a wait fails with
+`SUTRA.DISPATCH.WAIT.UNSUPPORTED_CONTEXT`.
 
 | Rejected combination | Diagnostic |
 |---|---|
@@ -80,6 +83,9 @@ rejects a durable park nested inside one:
 | `<q:retry>` on any node inside one of those sub-processes (a retry park is a durable timer) | `SUTRA.CONFIG.BPMN.RETRY_NOT_APPLICABLE` |
 | An event sub-process whose start event is not error-triggered | `SUTRA.PARSE.SUBPROCESS.UNSUPPORTED` |
 | An `<intermediateCatchEvent>` with an event definition other than message / timer / link | `SUTRA.PARSE.BPMN.UNSUPPORTED_CATCH_EVENT` |
+| *deploy*: a `<userTask>`, `<receiveTask>`, message catch or `<q:reply continue="true">` inside any sub-process | `SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE` |
+| *deploy*: a `<callActivity>` to a process with any parking node | `SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE` |
+| *deploy*: a loop marker on a user task, a receive task, a catch event or any other element that is not an activity, on a transaction or an event sub-process, or on an activity directly inside an ad-hoc sub-process | `SUTRA.CONFIG.BPMN.LOOP_NOT_APPLICABLE` |
 
 Model the parking node at the top level of the process instead.
 

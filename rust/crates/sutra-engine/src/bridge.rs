@@ -38,6 +38,7 @@
 //! different feature (an execution LOG, keyed off the audit journal rather than the recovery
 //! substrate) and is deliberately out of P1-2's scope.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlx::PgPool;
@@ -124,6 +125,9 @@ pub struct PersistenceBridge {
     /// The tenant-DEK provider for encryption at rest. `None` ⇒ encryption disabled
     /// (`sutra.crypto.master-key` unset): snapshots persist plaintext v2 exactly as before.
     key_provider: Option<Arc<dyn KeyProvider + Send + Sync>>,
+    /// The tenant label by deployment id: the key anchor of an instance whose snapshot carries
+    /// none ([`Self::with_deployment_key_anchors`]).
+    deployment_key_anchors: HashMap<String, String>,
     /// This lane's instance-ownership identity: `sutra_channels::bridge::replica_id`
     /// (`<host>-<pid>-<8 hex>`, resolved once per process), shard-suffixed to
     /// `…-s<shard>` by [`Self::with_shard_owner`] on the engine path. Every claim is
@@ -250,6 +254,7 @@ impl PersistenceBridge {
             inbox: PgInboxStore::new(pool.clone()),
             pool,
             key_provider,
+            deployment_key_anchors: HashMap::new(),
             claim_owner: replica_id().to_string(),
             retention: DEFAULT_INSTANCE_RETENTION,
             outbox_signal: None,
@@ -262,6 +267,17 @@ impl PersistenceBridge {
             attempts: None,
             attempt_resolver: None,
         }
+    }
+
+    /// The tenant label of every deployment this engine serves, by deployment id: the anchor of
+    /// an instance whose snapshot carries none.
+    #[must_use]
+    pub fn with_deployment_key_anchors(
+        mut self,
+        anchors: HashMap<String, String>,
+    ) -> PersistenceBridge {
+        self.deployment_key_anchors = anchors;
+        self
     }
 
     /// Take the recorded-but-unwritten dedup keys of `dep`, for the step commit about to run.
@@ -501,8 +517,9 @@ impl PersistenceBridge {
     }
 
     /// Encode a parked snapshot, encrypting its `encrypt_names` values at rest when a key provider
-    /// is configured and the instance carries a keyId + a non-empty encrypt-set.
-    /// Otherwise a plaintext snapshot. Fails closed: a cipher/key error aborts the park.
+    /// is configured; with a provider the key anchor is kept on the snapshot either way. Without
+    /// a provider, a plaintext snapshot. Fails closed: a missing anchor or a cipher/key error
+    /// aborts the park.
     fn encode_snapshot(
         &self,
         snapshot: &SuspendedInstance,
@@ -525,17 +542,94 @@ impl PersistenceBridge {
         .with_retry_attempts(snapshot.retry_attempts.clone())
         .with_retry_backoff(snapshot.retry_backoff.clone());
 
-        match &self.key_provider {
-            Some(provider) if !snapshot.encrypt_names.is_empty() && !snapshot.key_id.is_empty() => {
-                let key = provider.data_key(&snapshot.key_id).map_err(crypto_diag)?;
-                let cipher = Aes256GcmCipher::new(&key);
-                let ctx = SnapshotCrypto::new(&cipher, &snapshot.key_id, instance_id);
-                let names = snapshot.encrypt_names.iter().cloned().collect();
-                snap.write_encrypted(Some(&ctx), &names)
-                    .map_err(crypto_diag)
-            }
-            _ => Ok(snap.write()),
+        let Some(provider) = &self.key_provider else {
+            return Ok(snap.write());
+        };
+        self.require_key_anchor(snapshot, instance_id)?;
+        let snap = snap.with_key_anchor(snapshot.key_id.trim());
+        if snapshot.encrypt_names.is_empty() {
+            return Ok(snap.write());
         }
+        let key = provider.data_key(&snapshot.key_id).map_err(crypto_diag)?;
+        let cipher = Aes256GcmCipher::new(&key);
+        let ctx = SnapshotCrypto::new(&cipher, &snapshot.key_id, instance_id);
+        let names = snapshot.encrypt_names.iter().cloned().collect();
+        snap.write_encrypted(Some(&ctx), &names)
+            .map_err(crypto_diag)
+    }
+
+    /// Whether this park may be written: refuses names to encrypt, or subject keys, with no
+    /// anchor.
+    fn require_key_anchor(
+        &self,
+        snapshot: &SuspendedInstance,
+        instance_id: &str,
+    ) -> Result<(), Diagnostic> {
+        if self.key_provider.is_none()
+            || !snapshot.key_id.trim().is_empty()
+            || (snapshot.encrypt_names.is_empty() && snapshot.subjects.is_empty())
+        {
+            return Ok(());
+        }
+        Err(Diagnostic::error(
+            channel_codes::RUNTIME_SNAPSHOT_KEY_ANCHOR_MISSING,
+            format!(
+                "instance {instance_id} of deployment {} has {} value(s) to encrypt and {} \
+                 subject key(s), but the deployment declares no tenant label to derive the key \
+                 from; the step is not written",
+                snapshot.deployment_id,
+                snapshot.encrypt_names.len(),
+                snapshot.subjects.len(),
+            ),
+        ))
+    }
+
+    /// The stored snapshot as the resume paths use it. `load` is the row read plus this.
+    fn rehydrate(
+        &self,
+        serialised: &[u8],
+        instance_id: &str,
+    ) -> Result<SuspendedInstance, Diagnostic> {
+        // Decrypt at-rest values when the snapshot self-describes a keyId (fail-closed on a missing
+        // provider). The anchor is carried forward so a re-park encrypts under the same
+        // migration-stable label even though the resume path has no channel binding.
+        let raw = RawSnapshot::parse(serialised).map_err(decode_diag)?;
+        let decoded = decode_raw_snapshot(self.key_provider.as_deref(), &raw, instance_id)?;
+        // A snapshot with neither key holds no ciphertext, so the label of the deployment it is
+        // pinned to is safe to adopt: it is the one subject erasure finds the instance by.
+        let key_id = raw
+            .key_anchor()
+            .or_else(|| {
+                self.deployment_key_anchors
+                    .get(decoded.deployment_id())
+                    .map(String::as_str)
+                    .filter(|label| !label.trim().is_empty())
+            })
+            .unwrap_or_default()
+            .to_owned();
+        Ok(SuspendedInstance {
+            process_id: decoded.process_id().to_string(),
+            deployment_id: decoded.deployment_id().to_string(),
+            status: decoded.status().to_string(),
+            suspended: decoded.is_suspended(),
+            completed_nodes: decoded.completed_nodes().to_vec(),
+            variables: decoded
+                .variables()
+                .iter()
+                .map(|(k, v)| (k.clone(), snapshot_values::to_feel(v)))
+                .collect(),
+            sensitive: decoded.sensitive().to_vec(),
+            waiting_nodes: decoded.waiting_nodes().to_vec(),
+            start_node: decoded.start_node().to_string(),
+            coverage: decoded.coverage().clone(),
+            retry_attempts: decoded.retry_attempts().clone(),
+            retry_backoff: decoded.retry_backoff().clone(),
+            audit_seq: decoded.audit_seq(),
+            key_id,
+            // Recomputed fresh at each re-park (persisted_variables) — not needed on load.
+            encrypt_names: Vec::new(),
+            subjects: Vec::new(),
+        })
     }
 
     /// Blind-index this instance's `@subjectKey` values: HMAC each raw value under the tenant's
@@ -864,35 +958,7 @@ impl InstanceBridge for PersistenceBridge {
         let Some(row) = row else {
             return Ok(None);
         };
-        // Decrypt at-rest values when the snapshot self-describes a keyId (fail-closed on a missing
-        // provider). The keyId itself is carried forward so a re-park re-encrypts under the same
-        // migration-stable anchor even though the resume path has no channel binding.
-        let raw = RawSnapshot::parse(&row.serialised).map_err(decode_diag)?;
-        let key_id = raw.key_id().unwrap_or_default().to_owned();
-        let decoded = decode_raw_snapshot(self.key_provider.as_deref(), &raw, instance_id)?;
-        Ok(Some(SuspendedInstance {
-            process_id: decoded.process_id().to_string(),
-            deployment_id: decoded.deployment_id().to_string(),
-            status: decoded.status().to_string(),
-            suspended: decoded.is_suspended(),
-            completed_nodes: decoded.completed_nodes().to_vec(),
-            variables: decoded
-                .variables()
-                .iter()
-                .map(|(k, v)| (k.clone(), snapshot_values::to_feel(v)))
-                .collect(),
-            sensitive: decoded.sensitive().to_vec(),
-            waiting_nodes: decoded.waiting_nodes().to_vec(),
-            start_node: decoded.start_node().to_string(),
-            coverage: decoded.coverage().clone(),
-            retry_attempts: decoded.retry_attempts().clone(),
-            retry_backoff: decoded.retry_backoff().clone(),
-            audit_seq: decoded.audit_seq(),
-            key_id,
-            // Recomputed fresh at each re-park (persisted_variables) — not needed on load.
-            encrypt_names: Vec::new(),
-            subjects: Vec::new(),
-        }))
+        self.rehydrate(&row.serialised, instance_id).map(Some)
     }
 
     async fn find_live_alias(
@@ -1629,6 +1695,134 @@ mod dedup_tests {
     async fn a_forget_the_store_cannot_answer_says_so() {
         let bridge = bridge_with_no_database();
         assert!(!bridge.forget(&deployment(), "in", "evt-1").await);
+    }
+}
+
+#[cfg(test)]
+mod key_anchor_tests {
+    use super::*;
+
+    const VALUE: &str = "salary-value-7f3a9c";
+    const INSTANCE: &str = "00000000-0000-0000-0000-0000000000e4";
+
+    /// A bridge with a key provider. The encode path never reaches the database.
+    fn bridge_with_provider() -> PersistenceBridge {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://sutra@127.0.0.1:1/none")
+            .expect("a lazy pool never connects here");
+        PersistenceBridge::with_key_provider(
+            pool,
+            Some(Arc::new(sutra_crypto::HkdfKeyProvider::new(b"key-anchor"))),
+        )
+    }
+
+    /// A park with a sensitive value and no key anchor.
+    fn unanchored() -> SuspendedInstance {
+        SuspendedInstance {
+            process_id: "review".to_string(),
+            deployment_id: "dep-0000000000000000000000e4".to_string(),
+            status: "SUSPENDED".to_string(),
+            suspended: true,
+            variables: vec![("salary".to_string(), sutra_feel::FeelValue::from(VALUE))],
+            sensitive: vec!["salary".to_string()],
+            waiting_nodes: vec!["W".to_string()],
+            encrypt_names: vec!["salary".to_string()],
+            ..Default::default()
+        }
+    }
+
+    fn bridge_without_provider() -> PersistenceBridge {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://sutra@127.0.0.1:1/none")
+            .expect("a lazy pool never connects here");
+        PersistenceBridge::new(pool)
+    }
+
+    #[tokio::test]
+    async fn a_park_with_a_subject_key_and_no_anchor_is_refused() {
+        let snapshot = SuspendedInstance {
+            encrypt_names: Vec::new(),
+            subjects: vec![("employee".to_string(), VALUE.to_string())],
+            ..unanchored()
+        };
+        let d = bridge_with_provider()
+            .encode_snapshot(&snapshot, INSTANCE)
+            .expect_err("refused");
+        assert_eq!(d.code, channel_codes::RUNTIME_SNAPSHOT_KEY_ANCHOR_MISSING);
+        assert!(!d.message.contains(VALUE), "{}", d.message);
+    }
+
+    #[tokio::test]
+    async fn without_a_key_provider_nothing_is_refused_and_no_anchor_is_written() {
+        let bridge = bridge_without_provider();
+        for key_id in ["", "tenant-a"] {
+            let snapshot = SuspendedInstance {
+                key_id: key_id.to_string(),
+                ..unanchored()
+            };
+            let bytes = bridge
+                .encode_snapshot(&snapshot, INSTANCE)
+                .expect("written");
+            let raw = RawSnapshot::parse(&bytes).expect("parses");
+            assert_eq!(raw.get("sutra.keyAnchor"), None);
+        }
+    }
+
+    /// Stored bytes holding nothing encrypted, pinned to `unanchored`'s deployment.
+    fn plaintext(anchor: &str) -> Vec<u8> {
+        InstanceSnapshot::of_suspended(
+            "review",
+            unanchored().deployment_id,
+            Vec::new(),
+            Default::default(),
+            vec!["W".to_string()],
+            "",
+            0,
+        )
+        .with_key_anchor(anchor)
+        .write()
+    }
+
+    #[tokio::test]
+    async fn rehydrate_prefers_the_stored_anchor_then_the_deployments_tenant() {
+        let anchors = HashMap::from([(unanchored().deployment_id, "tenant-map".to_string())]);
+        let bridge = bridge_with_provider().with_deployment_key_anchors(anchors);
+        let loaded = |b: &PersistenceBridge, bytes: &[u8]| {
+            b.rehydrate(bytes, INSTANCE).expect("reads").key_id
+        };
+
+        let with_key_id = SuspendedInstance {
+            key_id: "tenant-id".to_string(),
+            ..unanchored()
+        };
+        let encrypted = bridge
+            .encode_snapshot(&with_key_id, INSTANCE)
+            .expect("encrypts");
+        assert_eq!(loaded(&bridge, &encrypted), "tenant-id");
+        assert_eq!(
+            loaded(&bridge, &plaintext("tenant-anchor")),
+            "tenant-anchor"
+        );
+        assert_eq!(loaded(&bridge, &plaintext("")), "tenant-map");
+        assert_eq!(loaded(&bridge_with_provider(), &plaintext("")), "");
+    }
+
+    #[test]
+    fn an_anchored_plaintext_snapshot_reads_without_a_key_provider() {
+        let decoded = decode_persisted_snapshot(None, &plaintext("tenant-a"), INSTANCE)
+            .expect("nothing is encrypted");
+        assert_eq!(decoded.key_anchor(), "tenant-a");
+    }
+
+    #[tokio::test]
+    async fn a_park_with_names_to_encrypt_and_no_anchor_is_refused() {
+        match bridge_with_provider().encode_snapshot(&unanchored(), INSTANCE) {
+            Err(d) => assert_eq!(d.code, "SUTRA.RUNTIME.SNAPSHOT.KEY_ANCHOR_MISSING"),
+            Ok(bytes) => panic!(
+                "the park was accepted; the stored bytes hold the value in clear: {}",
+                bytes.windows(VALUE.len()).any(|w| w == VALUE.as_bytes())
+            ),
+        }
     }
 }
 

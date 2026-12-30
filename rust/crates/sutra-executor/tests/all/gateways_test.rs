@@ -2,12 +2,18 @@
 //! gateways, multi-instance (sequential / parallel / collection) and standard loops.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::common::*;
 use sutra_bpmn::Node;
 use sutra_executor::executor::feel_condition_evaluator;
-use sutra_executor::{TaskRegistry, TokenExecutor};
+use sutra_executor::{
+    CollectingSink, DecisionEngine, DecisionEngineRegistry, DecisionRegistry, EmissionSink,
+    TaskRegistry, TokenExecutor, Variables,
+};
 use sutra_feel::FeelValue;
 
 // ---- ComplexGatewayTest ---------------------------------------------------------
@@ -735,4 +741,176 @@ async fn loop_maximum_caps_iterations() {
         .unwrap();
     assert_eq!(*counter.borrow(), 2);
     assert_eq!(result.output("count"), Some(&num(2)));
+}
+
+// ---- loop markers on activities that finish within one step ------------------------------
+
+const THREE_TIMES: &str = "<bpmn:multiInstanceLoopCharacteristics isSequential=\"true\">\
+    <bpmn:loopCardinality>3</bpmn:loopCardinality></bpmn:multiInstanceLoopCharacteristics>";
+
+/// `S -> Step -> E`; `step` is the element with id `Step`.
+fn one_step(step: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:q="urn:sutra:q:1.0">
+          <bpmn:process id="p1">
+            <bpmn:startEvent id="S"/>
+            <bpmn:dataObject id="doTotal" name="total"/>
+            {step}
+            <bpmn:endEvent id="E"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Step"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="Step" targetRef="E"/>
+          </bpmn:process>
+        </bpmn:definitions>"#
+    )
+}
+
+/// Counts its evaluations.
+struct CountingDecision(Arc<AtomicUsize>);
+
+impl DecisionEngine for CountingDecision {
+    fn name(&self) -> &str {
+        "count"
+    }
+    fn extensions(&self) -> Vec<String> {
+        vec![".count".to_string()]
+    }
+    fn evaluate(&self, _id: &str, _d: &[u8], _input: &Variables) -> Result<Variables, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Variables::new())
+    }
+}
+
+#[tokio::test]
+async fn a_looped_send_rule_data_or_ad_hoc_activity_runs_each_iteration() {
+    let mut failures = Vec::new();
+
+    let send = one_step(&format!(
+        r#"<bpmn:sendTask id="Step">
+             <bpmn:extensionElements><q:send destination="https://ops.example/notify"/></bpmn:extensionElements>
+             {THREE_TIMES}
+           </bpmn:sendTask>"#
+    ));
+    let sink = Rc::new(CollectingSink::new());
+    let outcome = TokenExecutor::builder(TaskRegistry::new())
+        .with_emission_sink(Rc::clone(&sink) as Rc<dyn EmissionSink>)
+        .build()
+        .execute_sync(&proc(&send, "p1"), vars(&[("payload.body", string("x"))]))
+        .await;
+    let keys: HashSet<String> = sink
+        .emissions()
+        .iter()
+        .map(|e| e.outbox_key.clone())
+        .collect();
+    if outcome.is_err() || keys.len() != 3 {
+        failures.push(format!("send: {outcome:?}, {} distinct keys", keys.len()));
+    }
+
+    let rule = one_step(&format!(
+        r#"<bpmn:businessRuleTask id="Step" implementation="r.count">{THREE_TIMES}</bpmn:businessRuleTask>"#
+    ));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut decisions = DecisionRegistry::new();
+    decisions.register("r.count", b"x".to_vec());
+    let outcome = TokenExecutor::builder(TaskRegistry::new())
+        .with_decisions(
+            DecisionEngineRegistry::new().register(CountingDecision(Arc::clone(&runs))),
+            decisions,
+        )
+        .build()
+        .execute_sync(&proc(&rule, "p1"), vars(&[]))
+        .await;
+    if outcome.is_err() || runs.load(Ordering::SeqCst) != 3 {
+        failures.push(format!("business rule: {outcome:?}"));
+    }
+
+    let data = one_step(&format!(
+        r#"<bpmn:serviceTask id="Step">
+             {THREE_TIMES}
+             <bpmn:dataInputAssociation>
+               <bpmn:assignment><bpmn:from>total + 1</bpmn:from><bpmn:to>total</bpmn:to></bpmn:assignment>
+             </bpmn:dataInputAssociation>
+           </bpmn:serviceTask>"#
+    ));
+    let outcome = TokenExecutor::builder(TaskRegistry::new())
+        .with_feel()
+        .build()
+        .execute_sync(&proc(&data, "p1"), vars(&[("total", num(0))]))
+        .await;
+    match outcome {
+        Ok(result) if result.output("total") == Some(&num(3)) => {}
+        other => failures.push(format!("data task: {other:?}")),
+    }
+
+    let ad_hoc = one_step(&format!(
+        r#"<bpmn:adHocSubProcess id="Step">
+             {THREE_TIMES}
+             <bpmn:serviceTask id="A" implementation="${{tick}}"/>
+           </bpmn:adHocSubProcess>"#
+    ));
+    let counter = Rc::new(RefCell::new(0));
+    let c = Rc::clone(&counter);
+    let outcome = TokenExecutor::builder(TaskRegistry::new().register("tick", move |_, _| {
+        *c.borrow_mut() += 1;
+        ok_map(&[])
+    }))
+    .build()
+    .execute_sync(&proc(&ad_hoc, "p1"), vars(&[]))
+    .await;
+    if outcome.is_err() || *counter.borrow() != 3 {
+        failures.push(format!("ad-hoc: {outcome:?}"));
+    }
+
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// ---- null elements -----------------------------------------------------------------------
+
+/// Run the collection loop over `items` and return what each iteration saw as `entry`, with the
+/// final outputs. `before` sets variables of the process ahead of the loop.
+async fn entries_seen(
+    items: Vec<FeelValue>,
+    before: &[(&str, FeelValue)],
+) -> (Vec<FeelValue>, sutra_executor::ExecResult) {
+    let bpmn = mi_process(
+        r#"<bpmn:multiInstanceLoopCharacteristics isSequential="true">
+             <bpmn:loopDataInputRef>items</bpmn:loopDataInputRef>
+             <bpmn:inputDataItem name="entry"/>
+           </bpmn:multiInstanceLoopCharacteristics>"#,
+    )
+    .replace("${tick}", "${capture}");
+    let seen: Rc<RefCell<Vec<FeelValue>>> = Rc::new(RefCell::new(Vec::new()));
+    let s = Rc::clone(&seen);
+    let registry = TaskRegistry::new().register("capture", move |_, ctx| {
+        s.borrow_mut()
+            .push(ctx.variable("entry").cloned().unwrap_or(FeelValue::Null));
+        ok_map(&[])
+    });
+    let mut variables = vars(before);
+    variables.insert("items", FeelValue::List(items));
+    let result = TokenExecutor::builder(registry)
+        .build()
+        .execute_sync(&proc(&bpmn, "p1"), variables)
+        .await
+        .unwrap();
+    let seen = seen.borrow().clone();
+    (seen, result)
+}
+
+#[tokio::test]
+async fn a_null_element_binds_null() {
+    let (seen, _) =
+        entries_seen(vec![string("alpha"), FeelValue::Null, string("gamma")], &[]).await;
+    assert_eq!(seen, [string("alpha"), FeelValue::Null, string("gamma")]);
+    // A variable of the item's name set before the loop is replaced too.
+    let (seen, _) = entries_seen(vec![FeelValue::Null], &[("entry", string("before"))]).await;
+    assert_eq!(seen, [FeelValue::Null]);
+}
+
+#[tokio::test]
+async fn the_item_and_loop_counter_stay_after_the_loop() {
+    let (_, result) = entries_seen(vec![string("alpha"), string("gamma")], &[]).await;
+    assert_eq!(result.output("entry"), Some(&string("gamma")));
+    assert_eq!(result.output("loopCounter"), Some(&num(1)));
 }

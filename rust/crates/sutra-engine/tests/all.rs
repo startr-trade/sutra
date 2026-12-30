@@ -50,6 +50,8 @@ mod first_delivery_latency_it;
 mod incident_dead_letter_it;
 #[path = "all/instance_migration_it.rs"]
 mod instance_migration_it;
+#[path = "all/key_anchor_it.rs"]
+mod key_anchor_it;
 #[path = "all/leadership_it.rs"]
 mod leadership_it;
 #[path = "all/load_support.rs"]

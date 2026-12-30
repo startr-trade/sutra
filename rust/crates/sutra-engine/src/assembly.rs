@@ -2296,6 +2296,17 @@ fn install_transport_audit_journal<'a>(
     sutra_channels::transport_audit().install(journal);
 }
 
+/// Deployment id → tenant label of every plan, for
+/// [`PersistenceBridge::with_deployment_key_anchors`]. A blank label anchors nothing.
+fn deployment_key_anchors<'a>(
+    plans: impl Iterator<Item = &'a DeploymentPlan>,
+) -> HashMap<String, String> {
+    plans
+        .filter(|plan| !plan.namespace.tenant.trim().is_empty())
+        .map(|plan| (plan.dep.value().to_string(), plan.namespace.tenant.clone()))
+        .collect()
+}
+
 /// Runs ON the actor lane: assemble the `Rc`-based executor + channel engine over the
 /// activation's shared read-only registries.
 ///
@@ -2756,6 +2767,9 @@ pub(crate) fn build_engine(
             // RETAINS the instance row (re-stamped COMPLETED, queryable for the window) or deletes
             // it outright the way it always used to (`PT0S`).
             let bridge = PersistenceBridge::with_key_provider(pool, key_provider)
+                .with_deployment_key_anchors(deployment_key_anchors(
+                    active.iter().chain(draining.iter()),
+                ))
                 .with_retention(instance_retention)
                 // Shard-scoped ownership: same owner ⇒ same lane ⇒ already serialised
                 // (`-s0` at the single-lane default; the store treats it as opaque).
@@ -3910,5 +3924,58 @@ mod codec_identity_tests {
             assert!(found[0].message.contains(part), "{}", found[0].message);
         }
         assert!(deprecated_codec_references(&deployment(None), &bundles).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod key_anchor_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn plan(dep: &str, tenant: &str) -> DeploymentPlan {
+        let mut plan = plan_deployment(&LoadedDeployment {
+            id: DeploymentId::of(dep).expect("valid deployment id"),
+            tenant: "acme".to_string(),
+            module: "review".to_string(),
+            version: "1.0.0".to_string(),
+            namespace: "urn:sutra:module:review:1.0.0".to_string(),
+            processes: BTreeMap::new(),
+            process_files: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            templates: BTreeMap::new(),
+            scripts: BTreeMap::new(),
+            redactors: BTreeMap::new(),
+            codecs: BTreeMap::new(),
+            schema_files: BTreeMap::new(),
+            migrations: BTreeMap::new(),
+            coverage_files: BTreeMap::new(),
+            coverages: Vec::new(),
+            channels_yaml: None,
+            datastores_yaml: None,
+            properties: Default::default(),
+            binding_dir: std::path::PathBuf::new(),
+            bundle_codecs: Default::default(),
+        })
+        .expect("plans");
+        plan.namespace.tenant = tenant.to_string();
+        plan
+    }
+
+    #[test]
+    fn key_anchors_cover_every_labelled_plan() {
+        let labelled = "dep-0000000000000000000000a1";
+        let other = "dep-0000000000000000000000a2";
+        let plans = [
+            plan(labelled, "tenant-a"),
+            plan(other, "tenant-b"),
+            plan("dep-0000000000000000000000a3", " "),
+        ];
+        assert_eq!(
+            deployment_key_anchors(plans.iter()),
+            HashMap::from([
+                (labelled.to_string(), "tenant-a".to_string()),
+                (other.to_string(), "tenant-b".to_string()),
+            ])
+        );
     }
 }

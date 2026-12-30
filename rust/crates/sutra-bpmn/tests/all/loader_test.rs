@@ -979,3 +979,85 @@ fn an_instantiating_event_gateway_is_refused() {
         .expect_err("an instantiating race is a start event's job");
     assert!(err.message.contains("startEvent"), "{}", err.message);
 }
+
+/// A process whose sub-process is repeated twice and holds `inner`.
+fn looped_sub_process(inner: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+          <bpmn:process id="p1">
+            <bpmn:startEvent id="S"/>
+            <bpmn:subProcess id="Sub">
+              <bpmn:multiInstanceLoopCharacteristics>
+                <bpmn:loopCardinality>2</bpmn:loopCardinality>
+              </bpmn:multiInstanceLoopCharacteristics>
+              <bpmn:startEvent id="InS"/>
+              {inner}
+              <bpmn:endEvent id="InE"/>
+              <bpmn:sequenceFlow id="i1" sourceRef="InS" targetRef="W"/>
+              <bpmn:sequenceFlow id="i2" sourceRef="W" targetRef="InE"/>
+            </bpmn:subProcess>
+            <bpmn:endEvent id="E"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Sub"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="Sub" targetRef="E"/>
+          </bpmn:process>
+        </bpmn:definitions>"#
+    )
+}
+
+#[test]
+fn a_loop_wrapper_waits_when_what_it_wraps_waits() {
+    let module = loader()
+        .load(looped_sub_process(r#"<bpmn:userTask id="W"/>"#).as_bytes())
+        .unwrap();
+    assert!(module
+        .process("p1")
+        .unwrap()
+        .node("Sub")
+        .unwrap()
+        .is_wait_state());
+    let module = loader()
+        .load(looped_sub_process(r#"<bpmn:manualTask id="W"/>"#).as_bytes())
+        .unwrap();
+    assert!(!module
+        .process("p1")
+        .unwrap()
+        .node("Sub")
+        .unwrap()
+        .is_wait_state());
+}
+
+#[test]
+fn a_dropped_loop_marker_is_recorded() {
+    const MARKER: &str = "<bpmn:multiInstanceLoopCharacteristics>\
+        <bpmn:loopCardinality>2</bpmn:loopCardinality></bpmn:multiInstanceLoopCharacteristics>";
+    let bpmn = format!(
+        r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+          <bpmn:process id="p1">
+            <bpmn:startEvent id="S"/>
+            <bpmn:userTask id="Approve">{MARKER}</bpmn:userTask>
+            <bpmn:serviceTask id="Work" implementation="${{work}}">{MARKER}</bpmn:serviceTask>
+            <bpmn:subProcess id="Sub">
+              <bpmn:startEvent id="InS"/>
+              <bpmn:userTask id="Inner">{MARKER}</bpmn:userTask>
+              <bpmn:endEvent id="InE"/>
+              <bpmn:sequenceFlow id="i1" sourceRef="InS" targetRef="Inner"/>
+              <bpmn:sequenceFlow id="i2" sourceRef="Inner" targetRef="InE"/>
+            </bpmn:subProcess>
+            <bpmn:endEvent id="E"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Approve"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="Approve" targetRef="Work"/>
+            <bpmn:sequenceFlow id="f3" sourceRef="Work" targetRef="Sub"/>
+            <bpmn:sequenceFlow id="f4" sourceRef="Sub" targetRef="E"/>
+          </bpmn:process>
+        </bpmn:definitions>"#
+    );
+    let module = loader().load(bpmn.as_bytes()).unwrap();
+    let process = module.process("p1").unwrap();
+    assert_eq!(process.ignored_loop_markers, ["Approve"]);
+    match process.node("Sub").unwrap() {
+        Node::SubProcess { inner, .. } => assert_eq!(inner.ignored_loop_markers, ["Inner"]),
+        other => panic!("expected SubProcess, got {other:?}"),
+    }
+}

@@ -525,6 +525,7 @@ impl BpmnModelLoader {
             scan,
             inherited_data,
         } = scope;
+        let mut ignored_loop_markers: Vec<String> = Vec::new();
         let mut nodes: Vec<Node> = Vec::new();
         let mut flows: Vec<SequenceFlow> = Vec::new();
         let mut activity_ids: HashSet<String> = HashSet::new();
@@ -542,6 +543,7 @@ impl BpmnModelLoader {
             if fe.ns.as_deref() != Some(BPMN_NS) {
                 continue;
             }
+            let before = nodes.len();
             match fe.local.as_str() {
                 "startEvent" => {
                     let start_id = required(fe.attr_or_empty("id"), "startEvent", "id")?;
@@ -815,6 +817,14 @@ impl BpmnModelLoader {
                 // documentation, …) are inert.
                 _ => {}
             }
+            // An arm that does not wrap its node drops the marker; remember it, so that lint and
+            // a new deploy can refuse it.
+            let wrapped = nodes[before..]
+                .iter()
+                .any(|n| matches!(n, Node::MultiInstance { .. } | Node::StandardLoop { .. }));
+            if has_loop_marker(fe) && !wrapped {
+                ignored_loop_markers.push(fe.attr_or_empty("id").to_string());
+            }
         }
 
         for be in boundaries_pending {
@@ -859,6 +869,7 @@ impl BpmnModelLoader {
                 .cloned()
                 .unwrap_or_default(),
         )
+        .map(|process| process.with_ignored_loop_markers(ignored_loop_markers))
     }
 
     /// Build an embedded / transaction / ad-hoc / (error-triggered) event sub-process
@@ -1655,6 +1666,15 @@ fn build_sequence_flow(sf: &XmlElement) -> Result<SequenceFlow, SutraError> {
         target_ref: target,
         condition,
     })
+}
+
+/// Whether the element carries a loop or multi-instance marker.
+fn has_loop_marker(fe: &XmlElement) -> bool {
+    fe.child_ns(BPMN_NS, "standardLoopCharacteristics")
+        .is_some()
+        || fe
+            .child_ns(BPMN_NS, "multiInstanceLoopCharacteristics")
+            .is_some()
 }
 
 /// Wrap an activity carrying loop characteristics in the matching marker node.
