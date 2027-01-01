@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use crate::diag::Diagnostic;
 #[cfg(feature = "transport")]
@@ -95,6 +96,13 @@ pub trait MessageSink: Send + Sync {
     fn writes_audit_events(&self) -> bool {
         false
     }
+
+    /// The engine that holds this sink stops: close what the sink keeps pooled. A send that runs
+    /// at the time, or comes later, still works. A sink that pools nothing keeps the default,
+    /// which does nothing.
+    fn drain<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Scheme → sink resolution for the outbox dispatcher (the sink registry).
@@ -129,6 +137,27 @@ impl SinkRegistry {
     /// posture (a retry can never grow a sink).
     pub fn resolve(&self, destination: &str) -> Option<Arc<dyn MessageSink>> {
         scheme_of(destination).and_then(|scheme| self.find(scheme))
+    }
+
+    /// [`MessageSink::drain`] on every registered sink, once each (also a sink registered under
+    /// several schemes), all at the same time.
+    pub async fn drain(&self) {
+        let mut sinks: Vec<&Arc<dyn MessageSink>> = Vec::new();
+        for sink in self.sinks.values() {
+            if !sinks.iter().any(|seen| Arc::ptr_eq(seen, sink)) {
+                sinks.push(sink);
+            }
+        }
+        let mut pending: Vec<BoxFuture<'_, ()>> = sinks.iter().map(|sink| sink.drain()).collect();
+        std::future::poll_fn(move |cx| {
+            pending.retain_mut(|drain| drain.as_mut().poll(cx).is_pending());
+            if pending.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     /// Every registered scheme, sorted (diagnostics).
@@ -470,6 +499,58 @@ mod tests {
         fn send<'a>(&'a self, _message: &'a OutboundMessage) -> BoxFuture<'a, SendOutcome> {
             Box::pin(async move { self.outcome.clone() })
         }
+    }
+
+    /// Counts its drains.
+    struct DrainCountingSink {
+        schemes: Vec<String>,
+        drains: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MessageSink for DrainCountingSink {
+        fn schemes(&self) -> Vec<String> {
+            self.schemes.clone()
+        }
+
+        fn send<'a>(&'a self, _message: &'a OutboundMessage) -> BoxFuture<'a, SendOutcome> {
+            Box::pin(async { SendOutcome::Delivered })
+        }
+
+        fn drain<'a>(&'a self) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                // Still pending at the first poll, so the registry has to come back to it.
+                tokio::task::yield_now().await;
+                self.drains
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_drains_each_sink_once() {
+        let counting = |schemes: &[&str]| {
+            Arc::new(DrainCountingSink {
+                schemes: schemes.iter().map(|s| s.to_string()).collect(),
+                drains: Default::default(),
+            })
+        };
+        let two_schemes = counting(&["one", "ones"]);
+        let one_scheme = counting(&["two"]);
+        let mut registry = SinkRegistry::new();
+        registry.register(Arc::clone(&two_schemes) as Arc<dyn MessageSink>);
+        registry.register(Arc::clone(&one_scheme) as Arc<dyn MessageSink>);
+        // A sink without a `drain` of its own.
+        registry.register(Arc::new(FixedSink {
+            schemes: vec!["plain".to_string()],
+            outcome: SendOutcome::Delivered,
+        }));
+
+        registry.drain().await;
+
+        let drains =
+            |sink: &DrainCountingSink| sink.drains.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(drains(&two_schemes), 1, "once, not once per scheme");
+        assert_eq!(drains(&one_scheme), 1);
     }
 
     fn message(destination: &str) -> OutboundMessage {

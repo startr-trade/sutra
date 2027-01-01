@@ -820,11 +820,20 @@
         not audited, whatever the deployment configures. Where the events are stored is a
         deployment setting (the package manifest's audit.sink and audit.sinks), never a BPMN one:
         the sink and target attributes were removed in 0.9 and are now a load error. On a flow
-        node: only capture="none" has an effect, and it opts that node out.
+        node: capture="none" opts that node out, and point names an audit point, with an optional
+        key and up to 64 q:field children, each a name (unique within the element) and a FEEL
+        expression. key and q:field need point; point, key and q:field are a load error on the
+        process-level element. A node holds at most one q:audit that names a point. A node's
+        point is recorded when the process is audited with events="points" or events="all".
       </xsd:documentation>
     </xsd:annotation>
+    <xsd:sequence>
+      <xsd:element name="field" type="q:AuditFieldType" minOccurs="0" maxOccurs="64"/>
+    </xsd:sequence>
     <xsd:attribute name="events" type="q:AuditEventScope" default="points"/>
     <xsd:attribute name="capture" type="q:AuditCapture" default="metadata"/>
+    <xsd:attribute name="point" type="q:AuditPointName"/>
+    <xsd:attribute name="key" type="xsd:string"/>
     <xsd:attribute name="version" type="xsd:string">
       <xsd:annotation>
         <xsd:documentation>
@@ -834,6 +843,23 @@
       </xsd:annotation>
     </xsd:attribute>
   </xsd:complexType>
+
+  <xsd:complexType name="AuditFieldType">
+    <xsd:attribute name="name" type="q:AuditFieldName" use="required"/>
+    <xsd:attribute name="expression" type="xsd:string" use="required"/>
+  </xsd:complexType>
+
+  <xsd:simpleType name="AuditPointName">
+    <xsd:restriction base="xsd:string">
+      <xsd:pattern value="[A-Za-z][A-Za-z0-9._\-]{0,127}"/>
+    </xsd:restriction>
+  </xsd:simpleType>
+
+  <xsd:simpleType name="AuditFieldName">
+    <xsd:restriction base="xsd:string">
+      <xsd:pattern value="[A-Za-z][A-Za-z0-9_]{0,63}"/>
+    </xsd:restriction>
+  </xsd:simpleType>
 
   <xsd:simpleType name="AuditEventScope">
     <xsd:annotation>

@@ -1,9 +1,10 @@
 //! Named object stores, and the recorded media erasure and retention delete.
 //!
-//! The stores are engine configuration (`sutra.object-stores.<name>.*`), installed once at boot
-//! into the process-wide [`sutra_objectstore::registry`]: an `llm` channel reads media references
-//! from the one its `llm.media-store` names, and the two deletion paths below find the store a
-//! recording lives in from the reference's URI.
+//! The stores are engine configuration (`sutra.object-stores.<name>.*`), built at boot into the
+//! engine's own [`ObjectStores`]: the two deletion paths below find the store a recording lives
+//! in there, from the reference's URI. The same stores are installed into the process-wide
+//! [`sutra_objectstore::registry`], from which an `llm` channel reads media references by the
+//! name its `llm.media-store` gives.
 //!
 //! A `<q:audit capture="media">` process records, on its audit events, references
 //! (`{"media": [{kind: "media", uri, sha256, …}]}`) to the media a transport stored for it.
@@ -15,7 +16,7 @@
 //! the instance and retries on its next sweep.
 
 use serde_json::{json, Value};
-use sutra_objectstore::{registry, NamedStore, StoreLocation, StoreSettings};
+use sutra_objectstore::{registry, NamedStore, ObjectStores, StoreLocation, StoreSettings};
 
 use crate::config::ObjectStoreConfig;
 
@@ -26,9 +27,9 @@ pub const ERASED_FOR_SUBJECT: &str = "subject-erasure";
 /// `mediaErasure.reason` for the end of terminal retention.
 pub const ERASED_FOR_RETENTION: &str = "retention";
 
-/// Resolve each declared store's secret references and install the stores (boot). Any store
-/// that cannot be built refuses startup.
-pub fn install_object_stores(configs: &[ObjectStoreConfig]) -> Result<(), String> {
+/// Resolve each declared store's secret references, build the engine's set of stores and install
+/// it into the process-wide registry (boot). Any store that cannot be built refuses startup.
+pub fn install_object_stores(configs: &[ObjectStoreConfig]) -> Result<ObjectStores, String> {
     let resolve = |name: &str, field: &str, reference: &Option<String>| {
         reference
             .as_deref()
@@ -57,14 +58,19 @@ pub fn install_object_stores(configs: &[ObjectStoreConfig]) -> Result<(), String
                 .map_err(|e| format!("sutra.object-stores.{}: {e}", config.name))?,
         );
     }
-    registry::install(stores);
-    Ok(())
+    let stores = ObjectStores::new(stores);
+    registry::install_set(&stores);
+    Ok(stores)
 }
 
 /// Delete every object the media payload `payload` references (references already marked
 /// erased are skipped) and return the amended payload. `Err` lists, per reference, why its
 /// object could not be deleted; nothing is amended then.
-pub async fn erase_media(payload: &str, reason: &str) -> Result<String, Vec<String>> {
+pub async fn erase_media(
+    payload: &str,
+    reason: &str,
+    stores: &ObjectStores,
+) -> Result<String, Vec<String>> {
     let value: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
     let references: Vec<Value> = value
         .get("media")
@@ -78,7 +84,7 @@ pub async fn erase_media(payload: &str, reason: &str) -> Result<String, Vec<Stri
             continue;
         };
         if reference.get("erased") != Some(&Value::Bool(true)) {
-            match registry::for_uri(uri) {
+            match stores.for_uri(uri) {
                 None => failures.push(format!(
                     "{uri}: no declared object store (sutra.object-stores.<name>) holds it"
                 )),
@@ -118,10 +124,10 @@ mod tests {
 
     use super::*;
 
-    fn store(name: &str, uri: &str) -> MemoryObjectStore {
+    fn store(stores: &ObjectStores, name: &str, uri: &str) -> MemoryObjectStore {
         let location = StoreLocation::parse(uri).unwrap();
         let raw = MemoryObjectStore::new(location.clone());
-        registry::register(NamedStore::new(
+        stores.register(NamedStore::new(
             name,
             Arc::new(raw.clone()),
             location,
@@ -133,7 +139,8 @@ mod tests {
 
     #[tokio::test]
     async fn erasing_deletes_the_objects_and_marks_the_payload() {
-        let raw = store("media-erase-ok", "memory://media-erase-ok/calls");
+        let stores = ObjectStores::default();
+        let raw = store(&stores, "media-erase-ok", "memory://media-erase-ok/calls");
         let a = raw
             .put("c1.wav", b"one".to_vec(), "audio/wav")
             .await
@@ -147,7 +154,9 @@ mod tests {
             {"kind": "media", "uri": b.uri, "sha256": b.sha256},
         ]})
         .to_string();
-        let amended = erase_media(&payload, ERASED_FOR_RETENTION).await.unwrap();
+        let amended = erase_media(&payload, ERASED_FOR_RETENTION, &stores)
+            .await
+            .unwrap();
         assert!(raw.keys().is_empty(), "both objects deleted");
         assert!(amended.starts_with("{\"media\":"), "{amended}");
         let amended: Value = serde_json::from_str(&amended).unwrap();
@@ -158,14 +167,21 @@ mod tests {
         assert_eq!(amended[MEDIA_ERASURE_KEY]["reason"], ERASED_FOR_RETENTION);
         assert_eq!(amended[MEDIA_ERASURE_KEY]["objects"], 2);
         // Erasing again is harmless: erased references are skipped.
-        assert!(erase_media(&amended.to_string(), ERASED_FOR_RETENTION)
-            .await
-            .is_ok());
+        assert!(
+            erase_media(&amended.to_string(), ERASED_FOR_RETENTION, &stores)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn a_reference_no_declared_store_holds_is_reported_not_dropped() {
-        let raw = store("media-erase-partial", "memory://media-erase-partial");
+        let stores = ObjectStores::default();
+        let raw = store(
+            &stores,
+            "media-erase-partial",
+            "memory://media-erase-partial",
+        );
         let a = raw
             .put("c1.wav", b"one".to_vec(), "audio/wav")
             .await
@@ -175,7 +191,9 @@ mod tests {
             {"kind": "media", "uri": "s3://media-erase-undeclared/c.wav", "sha256": "00"},
         ]})
         .to_string();
-        let failures = erase_media(&payload, ERASED_FOR_SUBJECT).await.unwrap_err();
+        let failures = erase_media(&payload, ERASED_FOR_SUBJECT, &stores)
+            .await
+            .unwrap_err();
         assert_eq!(failures.len(), 1);
         assert!(
             failures[0].contains("media-erase-undeclared"),

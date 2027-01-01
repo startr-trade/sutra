@@ -298,6 +298,7 @@ async fn boot(deployments_dir: PathBuf, datasource_url: String) -> RunningEngine
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: Default::default(),
     })
     .await
     .expect("engine boots")
@@ -545,6 +546,206 @@ async fn a_hot_deploy_hands_the_schedule_to_the_replacement() {
         capture.delivered("/h2-fired") > 1,
         "while the replacement keeps going"
     );
+
+    engine.shutdown().await;
+}
+
+// ---- (f) one engine starts an occurrence -------------------------------------------------------
+
+/// How long the stub keeps the synchronous call of [`LONG_CALL`] waiting.
+const LONG_CALL_TIME: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// `slow-start`: timer start → A (synchronous call) → E.
+const LONG_CALL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0"
+                  targetNamespace="urn:sutra:module:nightly:1.0.0">
+  <bpmn:process id="slow-start" isExecutable="true">
+    <bpmn:startEvent id="Tick">
+      <bpmn:timerEventDefinition><bpmn:timeDate>2020-01-01T00:00:00Z</bpmn:timeDate></bpmn:timerEventDefinition>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="A" implementation="channel:svc">
+      <bpmn:extensionElements>
+        <q:source channel="svc-answers" name="a"/>
+        <q:timeout duration="PT60S"/>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="Tick" targetRef="A"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>
+"#;
+
+fn long_call_package(stub: SocketAddr) -> PathBuf {
+    let root = temp_root("pkg-src");
+    let channels = format!(
+        r#"channels:
+  - name: svc-answers
+    transport: http
+    bind: "POST /channels/svc-answers"
+    codec: json
+    cloudevents-mode: none
+    auth:
+      scheme: apikey
+      apikey:
+        value: slow-start-key
+        header: X-Api-Key
+  - name: svc
+    direction: outbound
+    transport: http
+    bind: "http://{stub}/svc"
+    ack-mode: on-complete
+"#
+    );
+    write(&root, "bpmn/slow-start.bpmn", LONG_CALL);
+    write(&root, "channels.yaml", &channels);
+    write(
+        &root,
+        "package.yaml",
+        "labels:\n  \"tenant\": \"t1\"\n  \"module\": \"nightly\"\n  \"version\": \"1.0.0\"\nengine:\n  minContract: 1\n",
+    );
+    root
+}
+
+/// A stub that counts the calls as they come in and answers each after [`LONG_CALL_TIME`].
+async fn slow_stub() -> (SocketAddr, Arc<AtomicU32>) {
+    let calls: Arc<AtomicU32> = Arc::default();
+    let counted = Arc::clone(&calls);
+    let app = axum::Router::new().route(
+        "/svc",
+        axum::routing::post(move || {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(LONG_CALL_TIME).await;
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"v":1}"#,
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("stub listener");
+    let addr = listener.local_addr().expect("stub addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("stub serve");
+    });
+    (addr, calls)
+}
+
+async fn timer_leader(pool: &PgPool) -> String {
+    sqlx::query_scalar("SELECT holder FROM lease WHERE name = 'timer-leader'")
+        .fetch_one(pool)
+        .await
+        .expect("timer-leader lease")
+}
+
+/// The lead moves to another engine while the first one is still starting the process: the
+/// occurrence stays the first one's, the call is made once, and the row is resolved.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker"]
+async fn a_long_start_is_not_repeated_by_the_next_leader() {
+    let (pool, url) = fresh_db().await;
+    let (stub, calls) = slow_stub().await;
+    let archive = package(&long_call_package(stub));
+    let dir = temp_root("dir");
+    place_archive(&dir, "nightly.sutra", &archive);
+
+    let first = boot(dir.clone(), url.clone()).await;
+    assert!(
+        wait_until(20, || async { calls.load(Ordering::SeqCst) == 1 }).await,
+        "the start makes its call"
+    );
+    let first_leader = timer_leader(&pool).await;
+    let second = boot(dir, url).await;
+
+    // End the first engine's lease until the other one has taken it: a renewal by the first
+    // engine can come first, and then it is ended again.
+    assert!(
+        wait_until(20, || async {
+            sqlx::query(
+                "UPDATE lease SET expires_at = now() - interval '1 second' \
+                 WHERE name = 'timer-leader' AND holder = $1",
+            )
+            .bind(&first_leader)
+            .execute(&pool)
+            .await
+            .expect("end the lease");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            timer_leader(&pool).await != first_leader
+        })
+        .await,
+        "the other engine takes the lead"
+    );
+
+    // The first call ends and its engine settles the row.
+    assert!(
+        wait_until(40, || async { scheduled_count(&pool).await == 0 }).await,
+        "the row is resolved: {:?}",
+        schedule_rows(&pool).await
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "one engine starts the occurrence"
+    );
+
+    second.shutdown().await;
+    first.shutdown().await;
+}
+
+/// A settle that fails is tried again; the occurrence is not started a second time for it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker"]
+async fn a_failed_settle_is_tried_again_without_a_second_start() {
+    let (pool, url) = fresh_db().await;
+    let (sink, capture) = capture_server().await;
+    // Refuses the first update that empties `taken_by`. A sequence is not rolled back, so the
+    // second one passes.
+    for statement in [
+        "CREATE SEQUENCE settle_attempts",
+        "CREATE FUNCTION refuse_first_settle() RETURNS trigger AS $$ BEGIN \
+           IF OLD.taken_by IS NOT NULL AND NEW.taken_by IS NULL THEN \
+             IF nextval('settle_attempts') = 1 THEN RAISE EXCEPTION 'refused by the test'; \
+             END IF; \
+           END IF; \
+           RETURN NEW; END $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER refuse_first_settle BEFORE UPDATE ON timer_schedule \
+           FOR EACH ROW EXECUTE FUNCTION refuse_first_settle()",
+    ] {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("make the trigger");
+    }
+
+    let archive = package(&timer_start_package(
+        sink,
+        "set",
+        "<bpmn:timeDate>2020-01-01T00:00:00Z</bpmn:timeDate>",
+    ));
+    let dir = temp_root("dir");
+    place_archive(&dir, "nightly.sutra", &archive);
+    let engine = boot(dir, url).await;
+
+    assert!(
+        wait_until(30, || async {
+            capture.delivered("/set-fired") >= 1 && scheduled_count(&pool).await == 0
+        })
+        .await,
+        "the row is settled after the refusal: {:?}",
+        schedule_rows(&pool).await
+    );
+    let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM settle_attempts")
+        .fetch_one(&pool)
+        .await
+        .expect("attempts");
+    assert_eq!(attempts, 2, "one refused settle and one that passed");
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(capture.delivered("/set-fired"), 1, "started once");
 
     engine.shutdown().await;
 }

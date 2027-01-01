@@ -11,11 +11,12 @@
 //! shown as every observability surface shows a correlation key: masked when the key, or a
 //! variable its expression reads, is `sensitive` or redactor-controlled.
 
+use sutra_executor::listener::REDACT_ALIAS_VALUE;
+
 use crate::codes;
 use crate::dispatch::InboundMessage;
 use crate::transport_audit::{
-    transport_audit, TransportAuditEvent, TransportAuditOutcome, TransportAuditRegistry,
-    TransportAuditScope,
+    TransportAuditEvent, TransportAuditOutcome, TransportAuditRegistry, TransportAuditScope,
 };
 
 /// The audit namespace of the record; with [`UNCORRELATED_EVENT`] the event type is
@@ -23,6 +24,8 @@ use crate::transport_audit::{
 const UNCORRELATED_NAMESPACE: &str = "inbound";
 /// See [`UNCORRELATED_NAMESPACE`].
 const UNCORRELATED_EVENT: &str = "RELAY_UNCORRELATED";
+/// The event type the two make.
+pub(crate) const UNCORRELATED_EVENT_TYPE: &str = "inbound.RELAY_UNCORRELATED";
 
 /// One correlation key the relay path computed and found no live instance for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,9 @@ pub struct UncorrelatedRelayRecord {
     pub dedup_key: String,
     pub cause_code: String,
     pub tried: Vec<TriedCorrelationKey>,
+    /// The end of the redaction-off window when one is open for the deployment: the log line and
+    /// the audit record then show the keys as they are.
+    pub clear_until: Option<String>,
 }
 
 impl UncorrelatedRelayRecord {
@@ -90,6 +96,7 @@ impl UncorrelatedRelayRecord {
             dedup_key: message.idempotency_key.clone(),
             cause_code: cause_code.to_string(),
             tried,
+            clear_until: None,
         }
     }
 
@@ -98,17 +105,37 @@ impl UncorrelatedRelayRecord {
         !self.tried.is_empty() && self.tried.iter().all(|k| k.ended)
     }
 
-    /// The keys as one log field: `alias=value` (shown values), comma-separated.
+    /// A key's value as the line and the record show it.
+    fn value_of<'k>(&self, key: &'k TriedCorrelationKey) -> &'k str {
+        if self.clear_until.is_some() {
+            &key.alias_value
+        } else {
+            &key.shown_value
+        }
+    }
+
+    /// The reason codes of what a line written in clear would have masked.
+    fn clear_codes(&self) -> Option<&'static str> {
+        self.clear_until.as_ref()?;
+        let masked = self.tried.iter().any(|k| k.alias_value != k.shown_value);
+        Some(if masked { REDACT_ALIAS_VALUE } else { "" })
+    }
+
+    /// The keys as one log field: `alias=value`, comma-separated.
     fn keys_field(&self) -> String {
         self.tried
             .iter()
-            .map(|k| format!("{}={}", k.alias_name, k.shown_value))
+            .map(|k| format!("{}={}", k.alias_name, self.value_of(k)))
             .collect::<Vec<_>>()
             .join(",")
     }
 
-    /// The WARN line and the deployment's audit record.
-    pub fn report(&self, outcome: &UncorrelatedOutcome) -> TransportAuditOutcome {
+    /// The WARN line and the deployment's audit record, appended through `registry`.
+    pub fn report(
+        &self,
+        registry: &TransportAuditRegistry,
+        outcome: &UncorrelatedOutcome,
+    ) -> TransportAuditOutcome {
         let (what, started_process, instance_id) = describe(outcome);
         tracing::warn!(
             code = codes::INBOUND_RELAY_UNCORRELATED,
@@ -120,13 +147,15 @@ impl UncorrelatedRelayRecord {
             message_type = self.message_type.as_deref().unwrap_or(""),
             dedup_key = %self.dedup_key,
             keys = %self.keys_field(),
+            sutra.redaction_off = self.clear_until.as_deref(),
+            sutra.redaction_off.codes = self.clear_codes(),
             ended = self.all_ended(),
             outcome = what,
             started_process = started_process.unwrap_or(""),
             instance.id = instance_id.unwrap_or(""),
             "inbound message correlates to no live instance"
         );
-        self.audit_into(transport_audit(), outcome)
+        self.audit_into(registry, outcome)
     }
 
     /// The audit record alone, into `registry`.
@@ -144,7 +173,7 @@ impl UncorrelatedRelayRecord {
                     "process": k.process_id,
                     "node": k.wait_node_id,
                     "alias": k.alias_name,
-                    "value": k.shown_value,
+                    "value": self.value_of(k),
                     "deployment": k.deployment_id,
                     "ended": k.ended,
                 })
@@ -168,13 +197,17 @@ impl UncorrelatedRelayRecord {
         if let UncorrelatedOutcome::StartFailed { code, .. } = outcome {
             detail["startCode"] = serde_json::Value::String(code.clone());
         }
+        let mut event = TransportAuditEvent::new(UNCORRELATED_NAMESPACE, UNCORRELATED_EVENT)
+            .with_diagnostic_code(&self.cause_code)
+            .with_diagnostic_json(&detail);
+        if self.clear_until.is_some() {
+            event = event.written_in_clear();
+        }
         registry.append(
             TransportAuditScope::Deployment {
                 module_key: self.module_key.clone(),
             },
-            TransportAuditEvent::new(UNCORRELATED_NAMESPACE, UNCORRELATED_EVENT)
-                .with_diagnostic_code(&self.cause_code)
-                .with_diagnostic_json(&detail),
+            event,
         )
     }
 }

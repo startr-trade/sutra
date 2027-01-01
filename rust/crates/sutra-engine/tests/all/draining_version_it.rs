@@ -11,6 +11,7 @@ use crate::archive_activation_conformance::{
     boot_db_engine, capture_server, fresh_db, http_request, package, post, temp_root, wait_until,
     write, Capture,
 };
+use crate::audit_admin_support as admin;
 use crate::leadership_it::{declare_queue, rabbit_port, raw_connection};
 
 const AUTH: &str = "    auth:\n      scheme: apikey\n      apikey:\n        value: flip-key\n        header: X-Api-Key\n";
@@ -450,6 +451,7 @@ async fn a_parked_old_version_resumes_from_a_queue_the_new_version_took() {
     let port = rabbit_port();
     let queue = format!("drain-q-{}", std::process::id());
     declare_queue(port, &queue).await;
+    // Read through a reference in the package; every test sets the same value.
     std::env::set_var("E3_RABBIT_USER", "guest");
     std::env::set_var("E3_RABBIT_PASSWORD", "guest");
     let v1 = package(&queue_catch_package("1.0.0", &queue, port, sink));
@@ -1119,10 +1121,6 @@ async fn a_retired_version_reopens_when_an_instance_landed() {
 
 /// A folder engine on `dir` with a database.
 async fn boot_folder(dir: PathBuf, url: String) -> sutra_engine::RunningEngine {
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     crate::archive_activation_conformance::boot_archive_engine(dir, Some(url)).await
 }
 
@@ -1371,6 +1369,7 @@ async fn a_moved_queue_stops_v1s_consumer_and_warns() {
     let (old_queue, new_queue) = (format!("drain-old-{pid}"), format!("drain-new-{pid}"));
     declare_queue(port, &old_queue).await;
     declare_queue(port, &new_queue).await;
+    // Read through a reference in the package; every test sets the same value.
     std::env::set_var("E3_RABBIT_USER", "guest");
     std::env::set_var("E3_RABBIT_PASSWORD", "guest");
     let v1 = package(&queue_catch_package("1.0.0", &old_queue, port, sink));
@@ -1588,6 +1587,7 @@ async fn an_old_versions_message_starts_on_it_on_a_channel_only_it_has() {
     let (only_queue, both_queue) = (format!("drain-only-{pid}"), format!("drain-both-{pid}"));
     declare_queue(rabbit, &only_queue).await;
     declare_queue(rabbit, &both_queue).await;
+    // Read through a reference in the package; every test sets the same value.
     std::env::set_var("E3_RABBIT_USER", "guest");
     std::env::set_var("E3_RABBIT_PASSWORD", "guest");
     let engine = boot_db_engine(url).await;
@@ -1857,10 +1857,6 @@ async fn a_stored_row_keeps_running() {
 #[ignore = "docker"]
 async fn a_folder_archive_with_a_crossing_send_is_failed() {
     let (_pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let (sink, _capture) = capture_server().await;
     let dir = temp_root("drain-dir");
     crate::archive_activation_conformance::place_archive(
@@ -3157,4 +3153,375 @@ async fn back_to_back_upgrades_serve_every_request_on_the_version_just_deployed(
         }
     }
     engine.shutdown().await;
+}
+
+/// The client connections open to the database named `db`, one line each with its last statement,
+/// read over a connection to the server's own database.
+async fn connections_of(admin: &mut sqlx::PgConnection, db: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws(' | ', pid, state, backend_start, left(query, 160)) \
+         FROM pg_stat_activity WHERE datname = $1 ORDER BY backend_start",
+    )
+    .bind(db)
+    .fetch_all(admin)
+    .await
+    .expect("pg_stat_activity")
+}
+
+/// The connections still open to the database of `url` after at most five seconds.
+async fn connections_left(url: &str) -> Vec<String> {
+    let (base, db) = url.rsplit_once('/').expect("a database URL");
+    let mut admin = <sqlx::PgConnection as sqlx::Connection>::connect(&format!("{base}/postgres"))
+        .await
+        .expect("admin connection");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let open = connections_of(&mut admin, db).await;
+        if open.is_empty() || std::time::Instant::now() >= deadline {
+            return open;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+async fn assert_no_connection(what: &str, url: &str) {
+    let open = connections_left(url).await;
+    assert!(
+        open.is_empty(),
+        "{what}: {} connections left, threads {:?}:\n{}",
+        open.len(),
+        thread_names(),
+        open.join("\n")
+    );
+}
+
+/// A database engine of the deploy API with one instance of `gate` parked: the engine and its
+/// database's URL.
+async fn engine_with_a_parked_gate() -> (sutra_engine::RunningEngine, String) {
+    let (pool, url) = fresh_db().await;
+    pool.close().await;
+    let (sink, _capture) = capture_server().await;
+    let engine = boot_db_engine(url.clone()).await;
+    let addr = engine.local_addr;
+    let v1 = package(&internal_package("1.0.0", sink));
+    let (status, body) = post(addr, "/admin/deployments", &v1).await;
+    assert_eq!(status, 200, "v1: {body}");
+    let (status, body) = post(addr, "/d/gate-start", br#"{"key":"G1"}"#).await;
+    assert_eq!(status, 200, "park one instance: {body}");
+    (engine, url)
+}
+
+/// The runtime of the process lives on, so nothing but the stop itself gives the connections
+/// back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker"]
+async fn a_stopped_engine_leaves_no_connection() {
+    let (engine, url) = engine_with_a_parked_gate().await;
+    engine.shutdown().await;
+    assert_no_connection("the engine database", &url).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker"]
+async fn a_kept_alive_client_holds_no_connection() {
+    let (engine, url) = engine_with_a_parked_gate().await;
+    let gate = format!("http://127.0.0.1:{}/d/gate-start", engine.local_addr.port());
+    // One client, which keeps its connection for its next request.
+    let client = reqwest::Client::new();
+    let request = |key: &str| {
+        client
+            .post(&gate)
+            .header("X-Api-Key", "flip-key")
+            .header("Content-Type", "application/json")
+            .body(format!(r#"{{"key":"{key}"}}"#))
+            .send()
+    };
+    let first = request("K1").await.expect("the first request");
+    assert_eq!(first.status().as_u16(), 200);
+    first.bytes().await.expect("the whole answer");
+
+    engine.shutdown().await;
+    assert_no_connection("the engine database", &url).await;
+    if let Ok(answer) = request("K2").await {
+        assert!(
+            answer.status().is_server_error(),
+            "a stopped engine took a request: {}",
+            answer.status()
+        );
+    }
+}
+
+/// `go` parks on the channel `more`; that message writes the note of the data store and ends.
+const NOTE_BODY: &str = r#"<bpmn:dataStore id="notes" name="notes"/>
+    <bpmn:dataObject id="doPayload" name="payload"/>
+    <bpmn:dataStoreReference id="refWrite" dataStoreRef="notes">
+      <bpmn:extensionElements><q:store key="payload.key"/></bpmn:extensionElements>
+    </bpmn:dataStoreReference>
+    <bpmn:receiveTask id="Wait">
+      <bpmn:extensionElements>
+        <q:source channel="more" name="payload"/>
+        <q:alias name="noteKey" expression="payload.key" unique="true"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+    </bpmn:receiveTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="Wait" targetRef="Keep"/>
+    <bpmn:serviceTask id="Keep">
+      <bpmn:incoming>f2</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing>
+      <bpmn:dataOutputAssociation>
+        <bpmn:sourceRef>doPayload</bpmn:sourceRef><bpmn:targetRef>refWrite</bpmn:targetRef>
+      </bpmn:dataOutputAssociation>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f3" sourceRef="Keep" targetRef="End"/>
+    <bpmn:endEvent id="End"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>"#;
+
+const NOTE_TABLE: &str = "CREATE TABLE IF NOT EXISTS data_store (\n\
+   tenant_id VARCHAR(64) NOT NULL, module_id VARCHAR(256) NOT NULL,\n\
+   module_version VARCHAR(64) NOT NULL, store_name VARCHAR(128) NOT NULL,\n\
+   store_key VARCHAR(512) NOT NULL, store_value TEXT NOT NULL,\n\
+   rev BIGINT NOT NULL DEFAULT 1,\n\
+   updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,\n\
+   PRIMARY KEY (tenant_id, module_id, module_version, store_name, store_key));\n";
+
+/// The note's receive task alone: `go` parks on `more`, and that message ends the instance.
+const KEYED_BODY: &str = r#"<bpmn:receiveTask id="Wait">
+      <bpmn:extensionElements>
+        <q:source channel="more" name="payload"/>
+        <q:alias name="noteKey" expression="payload.key" unique="true"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+    </bpmn:receiveTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="Wait" targetRef="End"/>
+    <bpmn:endEvent id="End"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>"#;
+
+/// An audited process that parks on `more` under the key its start message named.
+fn keyed_package(body: &str, files: &[(&str, &str)]) -> Vec<u8> {
+    admin::package(&admin::Fixture {
+        extension: r#"<q:audit events="all" capture="payload"/>"#,
+        start: r#"<q:source channel="go" name="payload"/>
+        <q:alias name="noteKey" expression="payload.key" unique="true"/>"#,
+        first: "Wait",
+        body,
+        channels: &["more"],
+        files,
+        pool: None,
+    })
+}
+
+/// Send `body` to the fixture package's channel `channel`.
+fn channel_request(
+    addr: SocketAddr,
+    channel: &str,
+    body: &'static str,
+) -> impl std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static {
+    reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/channels/{channel}",
+            addr.port()
+        ))
+        .header("X-Api-Key", admin::KEY)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+}
+
+/// An engine of the deploy API, which also listens for other replicas' deploys, with the SQL
+/// audit store and a package that writes a data store on a third database. One instance is
+/// parked.
+struct NoteEngine {
+    running: sutra_engine::RunningEngine,
+    /// The URLs of the engine, audit and data store databases.
+    url: String,
+    audit_url: String,
+    data_url: String,
+}
+
+/// `var` names the data store's URL in the package.
+async fn note_engine(var: &str) -> NoteEngine {
+    let (data, data_url) = admin::database(&[]).await;
+    sqlx::raw_sql(NOTE_TABLE)
+        .execute(&data)
+        .await
+        .expect("the store's table");
+    data.close().await;
+    std::env::set_var(var, &data_url);
+    let datastores = format!(
+        "datastores:\n  - name: notes\n    type: sql\n    sql:\n      url-ref: env:{var}\n      \
+         migrations: migrations/notes\n"
+    );
+    let archive = keyed_package(
+        NOTE_BODY,
+        &[
+            ("datastores.yaml", &datastores),
+            ("migrations/notes/V001__notes.sql", NOTE_TABLE),
+        ],
+    );
+    let (audit, audit_url) = admin::database(&["shipped/audit"]).await;
+    audit.close().await;
+    let (pool, url) = admin::database(&["shipped/core", "shipped/deploy", "native"]).await;
+    pool.close().await;
+    let mut audit = admin::audit_config();
+    audit.sql.url = Some(audit_url.clone());
+    let mut config =
+        crate::archive_activation_conformance::archive_engine_config(temp_root("note"), None);
+    config.deployment_source = sutra_engine::DeploymentSourceKind::Db;
+    config.deployments_dir = None;
+    config.datasource_url = Some(url.clone());
+    config.admin_auth = sutra_engine::config::AdminAuthConfig {
+        dev_disabled: true,
+        ..Default::default()
+    };
+    config.audit = audit;
+    let running = sutra_engine::serve(config).await.expect("engine boots");
+    let (status, body) = post(running.local_addr, "/admin/deployments", &archive).await;
+    assert_eq!(status, 200, "deploy: {body}");
+    let parked = channel_request(running.local_addr, "go", r#"{"key":"K"}"#)
+        .await
+        .expect("the start");
+    assert!(
+        parked.status().is_success(),
+        "the instance parks: {}",
+        parked.status()
+    );
+    NoteEngine {
+        running,
+        url,
+        audit_url,
+        data_url,
+    }
+}
+
+/// The count `sql` selects in the database of `url`, over a connection closed again.
+async fn count_in(url: &str, sql: &str) -> i64 {
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(url)
+        .await
+        .expect("connection");
+    let count = sqlx::query_scalar(sql)
+        .fetch_one(&mut conn)
+        .await
+        .expect("count");
+    sqlx::Connection::close(conn).await.expect("close");
+    count
+}
+
+const NOTES: &str = "SELECT COUNT(*) FROM data_store";
+const COMPLETIONS: &str =
+    "SELECT COUNT(*) FROM audit_event WHERE event_type = 'INSTANCE_COMPLETED'";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker"]
+async fn a_drained_engine_leaves_no_connection() {
+    let engine = note_engine("SUTRA_IT_NOTES_DRAINED").await;
+    let answer = channel_request(engine.running.local_addr, "more", r#"{"key":"K"}"#)
+        .await
+        .expect("the write");
+    assert!(answer.status().is_success(), "{}", answer.status());
+    assert!(
+        wait_until(15, || async {
+            count_in(&engine.audit_url, COMPLETIONS).await == 1
+        })
+        .await,
+        "the SQL audit store has been used"
+    );
+
+    engine.running.drain().await;
+
+    assert_no_connection("the engine database", &engine.url).await;
+    assert_no_connection("the audit database", &engine.audit_url).await;
+    assert_no_connection("the data store's database", &engine.data_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker"]
+async fn a_stop_waits_for_the_running_step() {
+    let engine = note_engine("SUTRA_IT_NOTES_HELD").await;
+    let data = sqlx::PgPool::connect(&engine.data_url)
+        .await
+        .expect("data store");
+    // The write of the step takes a second.
+    for statement in [
+        "CREATE FUNCTION slow_note() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(1); \
+         RETURN NEW; END $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER slow_note BEFORE INSERT ON data_store \
+         FOR EACH ROW EXECUTE FUNCTION slow_note()",
+    ] {
+        sqlx::raw_sql(statement)
+            .execute(&data)
+            .await
+            .expect("the slow write");
+    }
+
+    let held = tokio::spawn(channel_request(
+        engine.running.local_addr,
+        "more",
+        r#"{"key":"K"}"#,
+    ));
+    assert!(
+        wait_until(5, || {
+            let data = data.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event = 'PgSleep'",
+                )
+                .fetch_one(&data)
+                .await
+                .is_ok_and(|held| held == 1)
+            }
+        })
+        .await,
+        "the step is inside its write"
+    );
+    data.close().await;
+
+    engine.running.shutdown().await;
+
+    // Read at once: both are there when the stop returns.
+    assert_eq!(
+        count_in(&engine.data_url, NOTES).await,
+        1,
+        "the step has committed its write"
+    );
+    assert_eq!(
+        count_in(&engine.audit_url, COMPLETIONS).await,
+        1,
+        "the step's records are in the audit store"
+    );
+    let answer = held.await.expect("request task").expect("the held request");
+    assert_eq!(answer.status().as_u16(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker"]
+async fn the_stop_of_one_engine_leaves_the_pools_of_another() {
+    let files = || admin::Options {
+        stores: admin::Stores::Files,
+        ..Default::default()
+    };
+    let archive = keyed_package(KEYED_BODY, &[]);
+    let first = admin::Engine::boot(&archive, files()).await;
+    let second = admin::Engine::boot(&archive, files()).await;
+    first.park(r#"{"key":"A"}"#).await;
+    first.running.shutdown().await;
+
+    let instance = second.park(r#"{"key":"B"}"#).await;
+    let (status, answer) = second
+        .call("POST", "/channels/more", r#"{"key":"B"}"#)
+        .await;
+    assert!(status < 300, "the second resumes: {status} {answer}");
+    assert!(
+        wait_until(15, || async {
+            !second.instances("SUSPENDED").await.contains(&instance)
+        })
+        .await
+    );
+    second.running.shutdown().await;
+}
+
+fn thread_names() -> Vec<String> {
+    std::fs::read_dir("/proc/self/task")
+        .into_iter()
+        .flatten()
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+        .map(|name| name.trim().to_string())
+        .collect()
 }

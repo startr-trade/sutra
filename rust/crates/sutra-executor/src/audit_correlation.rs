@@ -25,6 +25,11 @@ use sutra_bpmn::model::ProcessDefinition;
 use sutra_bpmn::qbindings::AliasBinding;
 use sutra_feel::value::FeelValue;
 
+use crate::failure_text::sensitive_names;
+use crate::listener::{
+    named_item, MaskedItem, MaskedPart, REDACT_ALIAS_VALUE, REDACT_INBOUND_MESSAGE,
+    REDACT_SENSITIVE_VARIABLE, REDACT_UNATTRIBUTED,
+};
 use crate::variables::Variables;
 
 /// Evaluates one FEEL expression over the instance variables (the executor's value evaluator).
@@ -38,7 +43,52 @@ pub fn correlation_snapshot(
     variables: &Variables,
     evaluate: AliasEvaluator<'_>,
 ) -> BTreeMap<String, String> {
+    correlation_snapshot_listed(process, variables, evaluate).0
+}
+
+/// [`correlation_snapshot`], and which of its keys are masked and why.
+pub fn correlation_snapshot_listed(
+    process: &ProcessDefinition,
+    variables: &Variables,
+    evaluate: AliasEvaluator<'_>,
+) -> (BTreeMap<String, String>, Vec<MaskedItem>) {
     let mut out = BTreeMap::new();
+    let mut masked = Vec::new();
+    let aliases = declared_aliases(process);
+    if aliases.is_empty() {
+        return (out, masked);
+    }
+    let sensitive = sensitive_names(process);
+    for alias in aliases {
+        if let Some((value, code)) = alias_value(alias, variables, &sensitive, evaluate) {
+            if let Some(code) = code {
+                masked.push(named_item(MaskedPart::Correlation, &alias.name, code));
+            }
+            out.insert(alias.name.clone(), value);
+        }
+    }
+    (out, masked)
+}
+
+/// [`correlation_snapshot`] with every value as it is, for the records written while redaction
+/// is off.
+pub fn correlation_snapshot_clear(
+    process: &ProcessDefinition,
+    variables: &Variables,
+    evaluate: AliasEvaluator<'_>,
+) -> BTreeMap<String, String> {
+    declared_aliases(process)
+        .into_iter()
+        .filter_map(|alias| {
+            let path = plain_path(&alias.expression);
+            let value = real_alias_value(alias, path.as_deref(), variables, evaluate)?;
+            Some((alias.name.clone(), render(&value)))
+        })
+        .collect()
+}
+
+/// The process's `<q:alias>` declarations: the first of each name, in document order.
+fn declared_aliases(process: &ProcessDefinition) -> Vec<&AliasBinding> {
     let mut aliases: Vec<&AliasBinding> = Vec::new();
     for node in process.nodes() {
         for alias in &process.bindings_for(node.id()).aliases {
@@ -47,21 +97,24 @@ pub fn correlation_snapshot(
             }
         }
     }
-    if aliases.is_empty() {
-        return out;
-    }
-    let sensitive: HashSet<&str> = process
-        .declared_variables
-        .iter()
-        .filter(|d| d.sensitive)
-        .map(|d| d.name.as_str())
-        .collect();
-    for alias in aliases {
-        if let Some(value) = alias_value(alias, variables, &sensitive, evaluate) {
-            out.insert(alias.name.clone(), value);
-        }
-    }
-    out
+    aliases
+}
+
+/// An alias's value, unmasked, or `None` when it has none yet.
+fn real_alias_value(
+    alias: &AliasBinding,
+    path: Option<&[&str]>,
+    variables: &Variables,
+    evaluate: AliasEvaluator<'_>,
+) -> Option<FeelValue> {
+    variables
+        .get(&alias.name)
+        .cloned()
+        .or_else(|| match path {
+            Some(segments) => walk(variables.get(segments[0])?, &segments[1..]).cloned(),
+            None => evaluate(&alias.expression, variables),
+        })
+        .filter(|v| !v.is_null())
 }
 
 /// How one correlation key already computed from `variables` is shown on an observability
@@ -102,40 +155,48 @@ pub fn shown_alias_value(
     value.to_string()
 }
 
-/// One alias's rendered value, or `None` when it has none yet.
+/// One alias's rendered value and the reason it is masked, or `None` when it has none yet.
 fn alias_value(
     alias: &AliasBinding,
     variables: &Variables,
     sensitive: &HashSet<&str>,
     evaluate: AliasEvaluator<'_>,
-) -> Option<String> {
+) -> Option<(String, Option<&'static str>)> {
     let roots = expression_roots(&alias.expression);
     let path = plain_path(&alias.expression);
-    let value = variables
-        .get(&alias.name)
-        .cloned()
-        .or_else(|| match &path {
-            Some(segments) => walk(variables.get(segments[0])?, &segments[1..]).cloned(),
-            None => evaluate(&alias.expression, variables),
-        })
-        .filter(|v| !v.is_null())?;
-    if sensitive.contains(alias.name.as_str()) {
-        return Some(sutra_bpmn::REDACTED_PLACEHOLDER.to_string());
+    let value = real_alias_value(alias, path.as_deref(), variables, evaluate)?;
+    if sensitive.contains(alias.name.as_str()) || roots.iter().any(|r| sensitive.contains(r)) {
+        return Some((
+            sutra_bpmn::REDACTED_PLACEHOLDER.to_string(),
+            Some(REDACT_SENSITIVE_VARIABLE),
+        ));
     }
+    let has = |name: &str, suffix: &str| variables.get(&format!("{name}{suffix}")).is_some();
+    // A projection stored without its list cannot say why.
+    let copied = |name: &str| {
+        if has(name, sutra_bpmn::REDACTION_LIST_SUFFIX) {
+            REDACT_ALIAS_VALUE
+        } else {
+            REDACT_UNATTRIBUTED
+        }
+    };
+    let real = render(&value);
     if let Some(masked) = masked_by_input(&roots, path.as_deref(), variables, sensitive) {
-        return Some(masked);
+        let code = (masked != real).then(|| {
+            roots
+                .iter()
+                .find(|r| has(r, sutra_bpmn::REDACTION_COMPANION_SUFFIX))
+                .map_or(REDACT_UNATTRIBUTED, |root| copied(root))
+        });
+        return Some((masked, code));
     }
-    if variables
-        .get(&format!(
-            "{}{}",
-            alias.name,
-            sutra_bpmn::REDACTION_COMPANION_SUFFIX
-        ))
-        .is_some()
-    {
-        return Some(sutra_bpmn::REDACTED_PLACEHOLDER.to_string());
+    if has(&alias.name, sutra_bpmn::REDACTION_COMPANION_SUFFIX) {
+        return Some((
+            sutra_bpmn::REDACTED_PLACEHOLDER.to_string(),
+            Some(copied(&alias.name)),
+        ));
     }
-    Some(render(&value))
+    Some((real, None))
 }
 
 /// The masked rendering of an expression whose inputs are protected, or `None` when none is: a
@@ -171,7 +232,7 @@ fn masked_by_input(
 /// The fields of the intake's `event` map that carry no payload content. Everything else under
 /// `event` (the raw body, the headers, a CloudEvent's data) repeats what a redactor exists to
 /// hide, under a name that has no `.redacted` projection of its own.
-const EVENT_METADATA_FIELDS: [&str; 5] = [
+pub(crate) const EVENT_METADATA_FIELDS: [&str; 5] = [
     "channel",
     "contentType",
     "dedupKey",
@@ -198,30 +259,73 @@ pub fn receipt_attribute_snapshot(
         .filter(|d| d.sensitive)
         .map(|d| d.name.as_str())
         .collect();
-    let any_redactor = variables
-        .as_feel_context()
-        .keys()
-        .any(|k| k.ends_with(sutra_bpmn::REDACTION_COMPANION_SUFFIX));
+    let any_redactor = holds_redactor_projection(variables);
     for attribute in &process.receipt_attributes {
         let expression = attribute.expression.as_str();
         let Some(value) = evaluate(expression, variables).filter(|v| !v.is_null()) else {
             continue;
         };
-        let roots = expression_roots(expression);
-        let path = plain_path(expression);
-        let shown = masked_by_input(&roots, path.as_deref(), variables, &sensitive).or_else(|| {
-            let metadata = path
-                .as_ref()
-                .is_some_and(|p| p.len() == 2 && EVENT_METADATA_FIELDS.contains(&p[1]));
-            (any_redactor && roots.contains(&"event") && !metadata)
-                .then(|| sutra_bpmn::REDACTED_PLACEHOLDER.to_string())
-        });
+        let shown = shown_value(expression, &value, variables, &sensitive, any_redactor)
+            .map(|(masked, _)| masked);
         out.insert(
             attribute.name.clone(),
             shown.unwrap_or_else(|| render(&value)),
         );
     }
     out
+}
+
+/// Whether the instance holds any redactor's masked projection of a variable.
+pub(crate) fn holds_redactor_projection(variables: &Variables) -> bool {
+    variables
+        .as_feel_context()
+        .keys()
+        .any(|k| k.ends_with(sutra_bpmn::REDACTION_COMPANION_SUFFIX))
+}
+
+/// What an observability surface shows of `value`, the result of `expression`: the masked text
+/// and the reason, or `None` to show the value. A `sensitive` input masks it outright, a
+/// redactor-controlled input reads the projection, and once any redactor has run, `event` is
+/// shown only through the fields that carry no payload content.
+pub(crate) fn shown_value(
+    expression: &str,
+    value: &FeelValue,
+    variables: &Variables,
+    sensitive: &HashSet<&str>,
+    any_redactor: bool,
+) -> Option<(String, &'static str)> {
+    let roots = expression_roots(expression);
+    let path = plain_path(expression);
+    if let Some(masked) = masked_by_input(&roots, path.as_deref(), variables, sensitive) {
+        if roots.iter().any(|r| sensitive.contains(r)) {
+            return Some((masked, REDACT_SENSITIVE_VARIABLE));
+        }
+        // The projection may hold the value unchanged: then nothing is masked.
+        return (masked != render(value)).then(|| (masked, projection_code(&roots, variables)));
+    }
+    let metadata = path
+        .as_ref()
+        .is_some_and(|p| p.len() == 2 && EVENT_METADATA_FIELDS.contains(&p[1]));
+    (any_redactor && roots.contains(&"event") && !metadata).then(|| {
+        (
+            sutra_bpmn::REDACTED_PLACEHOLDER.to_string(),
+            REDACT_INBOUND_MESSAGE,
+        )
+    })
+}
+
+/// Why a copy of a redacted input is masked. A projection stored without its list cannot say.
+pub(crate) fn projection_code(roots: &[&str], variables: &Variables) -> &'static str {
+    let has = |suffix: &str| {
+        roots
+            .iter()
+            .any(|r| variables.get(&format!("{r}{suffix}")).is_some())
+    };
+    if has(sutra_bpmn::REDACTION_LIST_SUFFIX) {
+        REDACT_ALIAS_VALUE
+    } else {
+        REDACT_UNATTRIBUTED
+    }
 }
 
 /// Whether `expression` reads the variable `name`, by the rule redaction itself uses: over-
@@ -264,7 +368,7 @@ fn is_identifier(s: &str) -> bool {
 /// Every identifier the expression could read as a variable: identifiers outside string
 /// literals that do not follow a `.`. Over-inclusive on purpose (function names and keywords
 /// are listed too): the result only decides what to mask, so listing too much is safe.
-fn expression_roots(expression: &str) -> Vec<&str> {
+pub(crate) fn expression_roots(expression: &str) -> Vec<&str> {
     let bytes = expression.as_bytes();
     let mut roots = Vec::new();
     let mut i = 0;
@@ -627,5 +731,50 @@ mod tests {
             sutra_bpmn::REDACTED_PLACEHOLDER,
             "a non-path expression over a redacted input is masked whole"
         );
+    }
+
+    #[test]
+    fn a_masked_correlation_key_and_a_sensitive_variable_are_listed() {
+        let p = process(
+            r#"<q:variable name="secret" sensitive="true"/>"#,
+            r#"<q:alias name="holder" expression="secret"/>
+               <q:alias name="acct" expression="payload.account"/>
+               <q:alias name="ref" expression="payload.ref"/>"#,
+            "",
+        );
+        let companion = |n: &str| format!("{n}{}", sutra_bpmn::REDACTION_COMPANION_SUFFIX);
+        let mut vars: Variables = [
+            ("secret".to_string(), s("S-1")),
+            (
+                "payload".to_string(),
+                map(&[("account", s("12345678")), ("ref", s("R-2"))]),
+            ),
+            (
+                companion("payload"),
+                map(&[("account", s("[REDACTED]")), ("ref", s("R-2"))]),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let listed = |vars: &Variables| -> Vec<(String, String)> {
+            correlation_snapshot_listed(&p, vars, &no_eval)
+                .1
+                .into_iter()
+                .map(|item| (item.name.expect("a key"), item.code))
+                .collect()
+        };
+        let expected = |code: &str| {
+            vec![
+                ("holder".to_string(), REDACT_SENSITIVE_VARIABLE.to_string()),
+                ("acct".to_string(), code.to_string()),
+            ]
+        };
+        // A projection stored with no list cannot say why it masks.
+        assert_eq!(listed(&vars), expected(REDACT_UNATTRIBUTED));
+        vars.insert(
+            format!("payload{}", sutra_bpmn::REDACTION_LIST_SUFFIX),
+            FeelValue::List(Vec::new()),
+        );
+        assert_eq!(listed(&vars), expected(REDACT_ALIAS_VALUE));
     }
 }

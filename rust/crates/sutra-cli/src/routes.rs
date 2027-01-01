@@ -5,8 +5,10 @@
 //! routes as the compliance signal* chapter).
 //!
 //! Semantics:
-//! - Continuations of a node = its outgoing sequence flows PLUS the outgoing flows of any
-//!   boundary event attached to it (an interrupting outcome is an alternative route).
+//! - Continuations of a node are those of [`ProcessDefinition::next_flows_of`]: its outgoing
+//!   sequence flows, those of any boundary event attached to it except a compensation
+//!   boundary (an interrupting outcome is an alternative route), and behind a link throw those
+//!   of its link catch.
 //! - Simple paths: a sequence flow is never revisited within one route, so cyclic graphs
 //!   terminate (a route that can only continue by re-walking a flow ends where it stands).
 //! - Declared coverage routes are transport-agnostic — the intake flow is irrelevant,
@@ -94,7 +96,7 @@ fn walk<'a>(
     max_paths: usize,
 ) -> Result<(), RouteExplosion> {
     let mut advanced = false;
-    for flow in continuations(process, node_id) {
+    for flow in process.next_flows_of(node_id) {
         if current.iter().any(|f| f.id == flow.id) {
             continue; // simple path: never re-fire a flow within one route
         }
@@ -111,24 +113,6 @@ fn walk<'a>(
         routes.push(current.iter().map(|f| f.id.clone()).collect());
     }
     Ok(())
-}
-
-/// Outgoing flows of the node plus those of its attached boundary events.
-fn continuations<'a>(process: &'a ProcessDefinition, node_id: &str) -> Vec<&'a SequenceFlow> {
-    let mut out = process.outgoing(node_id);
-    for node in process.nodes() {
-        if let Node::BoundaryEvent {
-            id,
-            attached_to_ref,
-            ..
-        } = node
-        {
-            if attached_to_ref == node_id {
-                out.extend(process.outgoing(id));
-            }
-        }
-    }
-    out
 }
 
 /// Drop the leading flows whose source is a start event; keep the full route when
@@ -254,6 +238,37 @@ mod tests {
         let p = module.process("p").unwrap();
         let coverage = enumerate_coverage_routes(p, DEFAULT_MAX_PATHS).unwrap();
         assert_eq!(coverage, vec![vec!["ok".to_owned()], vec!["ko".to_owned()]]);
+    }
+
+    #[test]
+    fn a_route_goes_on_behind_a_link_and_not_over_compensation() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0"
+                  targetNamespace="urn:test:routes">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="S"><bpmn:extensionElements><q:source channel="in"/></bpmn:extensionElements></bpmn:startEvent>
+    <bpmn:sequenceFlow id="i" sourceRef="S" targetRef="A"/>
+    <bpmn:manualTask id="A"/>
+    <bpmn:boundaryEvent id="BA" attachedToRef="A"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>
+    <bpmn:manualTask id="Undo" isForCompensation="true"/>
+    <bpmn:association id="a1" sourceRef="BA" targetRef="Undo"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="A" targetRef="Jump"/>
+    <bpmn:intermediateThrowEvent id="Jump"><bpmn:linkEventDefinition name="on"/></bpmn:intermediateThrowEvent>
+    <bpmn:intermediateCatchEvent id="Land"><bpmn:linkEventDefinition name="on"/></bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f2" sourceRef="Land" targetRef="B"/>
+    <bpmn:manualTask id="B"/>
+    <bpmn:sequenceFlow id="f3" sourceRef="B" targetRef="End"/>
+    <bpmn:endEvent id="End"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+        let module = load(xml);
+        let p = module.process("p").unwrap();
+        let coverage = enumerate_coverage_routes(p, DEFAULT_MAX_PATHS).unwrap();
+        assert_eq!(
+            coverage,
+            vec![vec!["f1".to_owned(), "f2".to_owned(), "f3".to_owned()]]
+        );
     }
 
     #[test]

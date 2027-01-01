@@ -27,7 +27,7 @@ use sqlx::{PgPool, Row};
 use sutra_engine::{serve, DeploymentSourceKind, EngineConfig};
 use sutra_persistence::migrate::{apply_migrations, collect_migrations};
 
-const API_KEY: &str = "call-log-it-key";
+pub(crate) const API_KEY: &str = "call-log-it-key";
 
 // ---- fixture ---------------------------------------------------------------------------------
 
@@ -167,6 +167,7 @@ fn config_for(deployments_dir: PathBuf, url: &str) -> EngineConfig {
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: Default::default(),
     }
 }
 
@@ -237,6 +238,7 @@ async fn await_rows(pool: &PgPool, expected: i64) -> i64 {
 #[ignore = "docker"]
 async fn a_csv_batch_is_receipted_immediately_and_loads_as_typed_rows() {
     let (url, pool) = fresh_database().await;
+    // Read through a reference in the package; the CSV test sets the same value.
     std::env::set_var("CDR_UPLOAD_API_KEY", API_KEY);
     std::env::set_var("CALL_LOG_DB_URL", &url);
     std::env::set_var("CALL_LOG_DB_USER", "postgres");

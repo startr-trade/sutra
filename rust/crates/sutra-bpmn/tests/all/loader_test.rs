@@ -1061,3 +1061,52 @@ fn a_dropped_loop_marker_is_recorded() {
         other => panic!("expected SubProcess, got {other:?}"),
     }
 }
+
+// ---- coverage paths -----------------------------------------------------------
+
+/// A task with an error boundary, and a `<q:coverage>` over `flows`.
+fn covered_boundary(flows: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:q="urn:sutra:q:1.0">
+          <bpmn:process id="p">
+            <bpmn:extensionElements><q:coverage path="ko" flows="{flows}"/></bpmn:extensionElements>
+            <bpmn:startEvent id="S"/>
+            <bpmn:manualTask id="Task"/>
+            <bpmn:boundaryEvent id="Failed" attachedToRef="Task">
+              <bpmn:errorEventDefinition/>
+            </bpmn:boundaryEvent>
+            <bpmn:manualTask id="Repair"/>
+            <bpmn:endEvent id="E"/>
+            <bpmn:sequenceFlow id="in" sourceRef="S" targetRef="Task"/>
+            <bpmn:sequenceFlow id="ok" sourceRef="Task" targetRef="E"/>
+            <bpmn:sequenceFlow id="ko" sourceRef="Failed" targetRef="Repair"/>
+            <bpmn:sequenceFlow id="done" sourceRef="Repair" targetRef="E"/>
+          </bpmn:process>
+        </bpmn:definitions>"#
+    )
+}
+
+#[test]
+fn a_path_over_a_boundary_event_loads() {
+    let module = loader()
+        .load(covered_boundary("in ko done").as_bytes())
+        .expect("loads");
+    let process = module.process("p").expect("process");
+    assert_eq!(process.coverage_paths[0].flows, ["in", "ko", "done"]);
+}
+
+#[test]
+fn a_path_with_a_gap_is_refused() {
+    for flows in ["in done", "ok ko"] {
+        let e = loader()
+            .load(covered_boundary(flows).as_bytes())
+            .unwrap_err();
+        assert_eq!(
+            e.code,
+            sutra_bpmn::codes::CONFIG_COVERAGE_INVALID_ROUTE,
+            "{flows}: {e}"
+        );
+    }
+}

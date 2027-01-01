@@ -37,6 +37,7 @@ use sutra_executor::{CoverageFragment, CoverageMetricStore, CoverageMetrics, Sto
 use sutra_loader::{CoverageFile, CoverageRoute};
 
 use super::coverage_compliance::{compliance_report, ComplianceReport};
+use crate::bpmn_edit::seed_coverage;
 use crate::exit;
 use crate::output::{report_format, Diagnostic, Io, ReportFormat, Severity};
 use crate::routes::{
@@ -705,8 +706,8 @@ fn correlation_id(rel: &str) -> String {
     }
 }
 
-/// Per-process sequence-flow adjacency: flow A connects to flow B when `A.targetRef ==
-/// B.sourceRef` (`ProcessDefinition::outgoing(A.target_ref)`).
+/// Per-process sequence-flow adjacency: flow A connects to flow B when B can come next after A
+/// ([`ProcessDefinition::next_flows`]).
 fn intra_process_adjacency(procs: &[&ProcessDefinition]) -> Adjacency {
     procs
         .iter()
@@ -715,11 +716,7 @@ fn intra_process_adjacency(procs: &[&ProcessDefinition]) -> Adjacency {
                 .flows()
                 .iter()
                 .map(|f| {
-                    let succ = p
-                        .outgoing(&f.target_ref)
-                        .iter()
-                        .map(|s| s.id.clone())
-                        .collect();
+                    let succ = p.next_flows(f).iter().map(|s| s.id.clone()).collect();
                     (f.id.clone(), succ)
                 })
                 .collect();
@@ -984,149 +981,6 @@ fn same_declarations(a: &[(String, Route)], b: &[(String, Route)]) -> bool {
             .collect::<std::collections::BTreeSet<_>>()
     };
     set(a) == set(b)
-}
-
-// --------------------------------------------------------------------- bpmn text surgery
-
-/// Insert (or with `replace` first remove) the `<q:coverage>` declarations of `process_id`
-/// in the raw XML — a surgical text edit that leaves every other byte alone (the file is
-/// the user's; only the declarations this command owns are touched).
-fn seed_coverage(
-    xml: &str,
-    process_id: &str,
-    paths: &[(String, Route)],
-    replace: bool,
-) -> Result<String, String> {
-    let mut xml = ensure_q_namespace(xml)?;
-
-    // Locate the process block.
-    let open_re = regex::Regex::new(&format!(
-        r#"<([A-Za-z0-9_]+:)?process\b[^>]*\bid="{}""#,
-        regex::escape(process_id)
-    ))
-    .expect("static regex");
-    let m = open_re
-        .find(&xml)
-        .ok_or_else(|| format!("process '{process_id}' not found in the file"))?;
-    let prefix = open_re
-        .captures(&xml)
-        .and_then(|c| c.get(1).map(|p| p.as_str().to_string()))
-        .unwrap_or_default();
-    let open_end = xml[m.start()..]
-        .find('>')
-        .map(|i| m.start() + i + 1)
-        .ok_or("malformed process open tag")?;
-    let close_tag = format!("</{prefix}process>");
-    let close_start = xml[open_end..]
-        .find(&close_tag)
-        .map(|i| open_end + i)
-        .ok_or_else(|| format!("closing {close_tag} not found"))?;
-
-    let mut block = xml[open_end..close_start].to_string();
-
-    if replace {
-        let mut removed = false;
-        block = block
-            .lines()
-            .filter(|line| {
-                let is_coverage = line.trim_start().starts_with("<q:coverage ");
-                removed |= is_coverage;
-                !is_coverage
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !removed {
-            return Err(format!(
-                "existing <q:coverage> declarations of '{process_id}' are not one-per-line \
-                 and cannot be replaced textually — remove them by hand and re-run"
-            ));
-        }
-    }
-
-    // Find the process's own <extensionElements> (its first child element, by the BPMN
-    // sequence) or create one right after the open tag.
-    let ext_tag = format!("{prefix}extensionElements");
-    let first_child = first_element_name(&block);
-    if first_child.as_deref() == Some(ext_tag.as_str()) {
-        let ext_close = format!("</{ext_tag}>");
-        let close_idx = block
-            .find(&ext_close)
-            .ok_or_else(|| format!("closing {ext_close} not found"))?;
-        // Indentation: the closing tag's line indent + 2 for the declarations.
-        let line_start = block[..close_idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let indent = &block[line_start..close_idx];
-        let child_indent = format!("{indent}  ");
-        let lines = coverage_lines(paths, &child_indent);
-        block.insert_str(line_start, &format!("{lines}\n"));
-    } else {
-        // No extensionElements yet: create the block as the first child.
-        let process_indent = line_indent(&xml[..m.start()]);
-        let ext_indent = format!("{process_indent}  ");
-        let child_indent = format!("{ext_indent}  ");
-        let lines = coverage_lines(paths, &child_indent);
-        let inserted = format!("\n{ext_indent}<{ext_tag}>\n{lines}\n{ext_indent}</{ext_tag}>\n");
-        block.insert_str(0, &inserted);
-    }
-
-    xml.replace_range(open_end..close_start, &block);
-    Ok(xml)
-}
-
-fn coverage_lines(paths: &[(String, Route)], indent: &str) -> String {
-    paths
-        .iter()
-        .map(|(id, flows)| {
-            format!(
-                r#"{indent}<q:coverage path="{id}" flows="{}"/>"#,
-                flows.join(" ")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The local part of the first element inside the block (skipping comments), qualified.
-fn first_element_name(block: &str) -> Option<String> {
-    let mut rest = block;
-    loop {
-        let idx = rest.find('<')?;
-        let after = &rest[idx..];
-        if let Some(comment) = after.strip_prefix("<!--") {
-            let end = comment.find("-->")?;
-            rest = &comment[end + 3..];
-            continue;
-        }
-        let name: String = after[1..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '_' || *c == '-')
-            .collect();
-        return Some(name);
-    }
-}
-
-/// Indentation of the last line of `before` (the text preceding a tag).
-fn line_indent(before: &str) -> String {
-    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    before[line_start..]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect()
-}
-
-/// Add `xmlns:q` to the document element when missing (the declarations need it).
-fn ensure_q_namespace(xml: &str) -> Result<String, String> {
-    let re = regex::Regex::new(r"<([A-Za-z0-9_]+:)?definitions\b").expect("static regex");
-    let m = re.find(xml).ok_or("no <definitions> document element")?;
-    let open_end = xml[m.start()..]
-        .find('>')
-        .map(|i| m.start() + i)
-        .ok_or("malformed definitions open tag")?;
-    if xml[m.start()..open_end].contains("xmlns:q=") {
-        return Ok(xml.to_string());
-    }
-    let mut out = xml.to_string();
-    out.insert_str(open_end, r#" xmlns:q="urn:sutra:q:1.0""#);
-    Ok(out)
 }
 
 // ------------------------------------------------------------------ channels + datastore
@@ -2644,6 +2498,126 @@ datastores:
             err.contains("COVERAGE_DB") || out.contains("COVERAGE_DB"),
             "note surfaced"
         );
+    }
+
+    /// A process whose `extensionElements` part is `head`, with `body` behind the start event's
+    /// flow into `A`.
+    fn edit_model(head: &str, body: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0"
+                  targetNamespace="urn:test:edit">
+  <bpmn:process id="flow" isExecutable="true">{head}
+    <bpmn:startEvent id="S">
+      <bpmn:extensionElements><q:source channel="in"/></bpmn:extensionElements>
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="i" sourceRef="S" targetRef="A"/>
+    <bpmn:manualTask id="A"/>
+{body}
+  </bpmn:process>
+</bpmn:definitions>
+"#
+        )
+    }
+
+    const LINE: &str = r#"    <bpmn:sequenceFlow id="f1" sourceRef="A" targetRef="E"/>
+    <bpmn:endEvent id="E"/>"#;
+
+    /// Run `init` over `xml` and return the file it wrote, having asserted that it loads with
+    /// the one route declared and that `check` is clean.
+    fn init_over(label: &str, xml: &str, force: bool) -> String {
+        let root = scratch_dir(label);
+        let bpmn = root.join("flow.bpmn");
+        std::fs::write(&bpmn, xml).unwrap();
+        let (code, out, err) = run_init(&bpmn, force);
+        assert_eq!(code, crate::exit::OK, "out={out} err={err}");
+        let seeded = std::fs::read_to_string(&bpmn).unwrap();
+        BpmnModelLoader::new().load(seeded.as_bytes()).unwrap();
+        let (code, out, _) = run_check(&bpmn);
+        assert_eq!(code, crate::exit::OK, "{out}");
+        seeded
+    }
+
+    /// `after` is `before` with one run of text inserted.
+    fn assert_only_inserted(before: &str, after: &str) {
+        let (b, a) = (before.as_bytes(), after.as_bytes());
+        let prefix = b.iter().zip(a).take_while(|(x, y)| x == y).count();
+        let suffix = b
+            .iter()
+            .rev()
+            .zip(a.iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        assert!(prefix + suffix >= b.len(), "{before}\n---\n{after}");
+    }
+
+    #[test]
+    fn init_declares_a_route_over_a_boundary_event() {
+        let xml = edit_model(
+            "",
+            r#"    <bpmn:sequenceFlow id="f1" sourceRef="A" targetRef="B"/>
+    <bpmn:manualTask id="B"/>
+    <bpmn:boundaryEvent id="Failed" attachedToRef="B"><bpmn:errorEventDefinition/></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="ok" sourceRef="B" targetRef="E"/>
+    <bpmn:sequenceFlow id="ko" sourceRef="Failed" targetRef="KO"/>
+    <bpmn:endEvent id="E"/>
+    <bpmn:endEvent id="KO"/>"#,
+        );
+        let seeded = init_over("cov-boundary", &xml, false);
+        assert!(seeded.contains(r#"flows="f1 ok""#), "{seeded}");
+        assert!(seeded.contains(r#"flows="f1 ko""#), "{seeded}");
+    }
+
+    #[test]
+    fn init_adds_to_extension_elements_on_one_line() {
+        let xml = edit_model(
+            r#"
+    <bpmn:extensionElements><q:variables><q:variable name="n" type="string"/></q:variables></bpmn:extensionElements>"#,
+            LINE,
+        );
+        let seeded = init_over("cov-one-line", &xml, false);
+        assert_only_inserted(&xml, &seeded);
+        assert_eq!(seeded.matches("<bpmn:extensionElements>").count(), 2);
+        assert!(seeded.contains(r#"flows="f1""#), "{seeded}");
+    }
+
+    #[test]
+    fn init_adds_to_extension_elements_that_are_empty() {
+        let empty = r#"<bpmn:extensionElements />"#;
+        let xml = edit_model(&format!("\n    {empty}"), LINE);
+        let seeded = init_over("cov-empty", &xml, false);
+        let (before, after) = xml.split_once(empty).unwrap();
+        assert!(seeded.starts_with(before), "{seeded}");
+        assert!(seeded.ends_with(after), "{seeded}");
+        assert!(seeded.contains(r#"flows="f1""#), "{seeded}");
+    }
+
+    #[test]
+    fn init_adds_to_extension_elements_after_documentation() {
+        let xml = edit_model(
+            r#"
+    <bpmn:documentation>a > b</bpmn:documentation>
+    <bpmn:extensionElements>
+    </bpmn:extensionElements>"#,
+            LINE,
+        );
+        let seeded = init_over("cov-documentation", &xml, false);
+        assert_only_inserted(&xml, &seeded);
+        assert_eq!(seeded.matches("<bpmn:extensionElements>").count(), 2);
+    }
+
+    #[test]
+    fn init_replaces_declarations_that_share_a_line() {
+        let head = r#"
+    <bpmn:extensionElements>
+      <q:coverage path="a" flows="i"/> <q:coverage path="b" flows="f1"/>
+    </bpmn:extensionElements>"#;
+        let xml = edit_model(head, LINE);
+        let seeded = init_over("cov-shared-line", &xml, true);
+        assert!(!seeded.contains(r#"path="a""#), "{seeded}");
+        assert_eq!(seeded.matches("<q:coverage ").count(), 1, "{seeded}");
+        assert!(seeded.contains(r#"path="b" flows="f1""#), "{seeded}");
     }
 
     #[test]

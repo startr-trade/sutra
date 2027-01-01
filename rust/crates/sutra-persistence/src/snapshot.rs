@@ -30,6 +30,8 @@
 //! | `sutra.var.<name>` | per variable (string form at v2/v3; TYPED from v4 — see below) |
 //! | `sutra.coverage.<pathId>` | per declared path with counter > 0 |
 //! | `sutra.retry.<nodeId>` | per `<q:retry>` task with failed attempts > 0 |
+//! | `sutra.gateways` | a parked process with a converging parallel, inclusive or complex gateway |
+//! | `sutra.coverageCycle` | when the compliance cycle of a parked instance is known |
 //! | `sutra.keyAnchor` | when a key anchor is set and nothing is encrypted (otherwise `sutra.keyId` carries it) |
 //!
 //! Transient variables are NEVER serialized — the caller simply omits them from
@@ -162,6 +164,11 @@ const K_KEY_ID: &str = "sutra.keyId";
 
 /// The key anchor of a snapshot that holds nothing encrypted (see the module docs' key table).
 const K_KEY_ANCHOR: &str = "sutra.keyAnchor";
+/// The tokens that wait at converging gateways, one string the executor writes and reads. A
+/// missing key means "not known"; an empty state in it means "nothing waits".
+const K_GATEWAYS: &str = "sutra.gateways";
+/// The compliance cycle the instance counts for: `none`, or `label:<label>`.
+const K_COVERAGE_CYCLE: &str = "sutra.coverageCycle";
 
 /// The AAD field separator (ASCII Unit Separator) binding a ciphertext to `keyId ⋮ instanceId ⋮
 /// varName`. A byte that cannot occur in a key_id / instance-uuid / variable-name keeps the three
@@ -196,6 +203,10 @@ pub struct InstanceSnapshot {
     /// code of the failure that parked it (`sutra.retryWait.<nodeId>`). Empty entries are not
     /// written — see [`K_RETRY_WAIT_PREFIX`].
     retry_backoff: BTreeMap<String, String>,
+    /// `sutra.gateways`; `None` writes no key.
+    gateways: Option<String>,
+    /// `sutra.coverageCycle`; `None` writes no key.
+    coverage_cycle: Option<String>,
     /// The fatal step's diagnostic code + message, present only on a [`STATUS_FAILED`] snapshot.
     /// Round-tripped verbatim so a FAILED instance keeps naming its cause across reads.
     failure_code: String,
@@ -310,6 +321,8 @@ impl InstanceSnapshot {
             coverage: BTreeMap::new(),
             retry_attempts: BTreeMap::new(),
             retry_backoff: BTreeMap::new(),
+            gateways: None,
+            coverage_cycle: None,
             failure_code: String::new(),
             failure_detail: String::new(),
             key_anchor: String::new(),
@@ -340,6 +353,8 @@ impl InstanceSnapshot {
             coverage: BTreeMap::new(),
             retry_attempts: BTreeMap::new(),
             retry_backoff: BTreeMap::new(),
+            gateways: None,
+            coverage_cycle: None,
             failure_code: String::new(),
             failure_detail: String::new(),
             key_anchor: String::new(),
@@ -420,6 +435,32 @@ impl InstanceSnapshot {
             .filter(|(_, code)| !code.trim().is_empty())
             .collect();
         self
+    }
+
+    /// The tokens that wait at converging gateways, as the executor wrote them. `None` or blank
+    /// writes no key.
+    #[must_use]
+    pub fn with_gateways(mut self, gateways: Option<String>) -> Self {
+        self.gateways = gateways.filter(|text| !text.trim().is_empty());
+        self
+    }
+
+    /// The stored `sutra.gateways`; `None` when the snapshot carries none.
+    pub fn gateways(&self) -> Option<&str> {
+        self.gateways.as_deref()
+    }
+
+    /// The compliance cycle the instance counts for, `none` or `label:<label>`. `None` or blank
+    /// writes no key.
+    #[must_use]
+    pub fn with_coverage_cycle(mut self, cycle: Option<String>) -> Self {
+        self.coverage_cycle = cycle.filter(|text| !text.trim().is_empty());
+        self
+    }
+
+    /// The stored `sutra.coverageCycle`; `None` when the snapshot carries none.
+    pub fn coverage_cycle(&self) -> Option<&str> {
+        self.coverage_cycle.as_deref()
     }
 
     /// Keep `anchor` on the snapshot even when nothing is encrypted. Blank = no key is written.
@@ -557,6 +598,8 @@ impl InstanceSnapshot {
             coverage,
             retry_attempts,
             retry_backoff,
+            gateways: Some(get(K_GATEWAYS)).filter(|text| !text.trim().is_empty()),
+            coverage_cycle: Some(get(K_COVERAGE_CYCLE)).filter(|text| !text.trim().is_empty()),
             failure_code: get(K_FAILURE_CODE),
             failure_detail: get(K_FAILURE_DETAIL),
             key_anchor: get(K_KEY_ANCHOR),
@@ -690,6 +733,12 @@ impl InstanceSnapshot {
         if !self.failure_detail.is_empty() {
             entries.push((K_FAILURE_DETAIL, self.failure_detail.as_str()));
         }
+        if let Some(gateways) = &self.gateways {
+            entries.push((K_GATEWAYS, gateways.as_str()));
+        }
+        if let Some(cycle) = &self.coverage_cycle {
+            entries.push((K_COVERAGE_CYCLE, cycle.as_str()));
+        }
         for (k, v) in &coverage {
             entries.push((k.as_str(), v.as_str()));
         }
@@ -739,7 +788,29 @@ impl InstanceSnapshot {
     /// for byte: marking an instance dead can never downgrade its at-rest protection, and needs no
     /// key material at all. Output stays canonical (the writer re-sorts), so byte-determinism holds.
     pub fn mark_failed(bytes: &[u8], failure_code: &str, detail: &str) -> Result<Vec<u8>, String> {
+        Self::mark_failed_at(bytes, failure_code, detail, None)
+    }
+
+    /// [`mark_failed`](Self::mark_failed), also recording the last audit number the failed pass
+    /// used: `sutra.auditSeq` becomes the larger of the stored number and `audit_seq`, so that a
+    /// later pass does not use a number again. `None` leaves it.
+    pub fn mark_failed_at(
+        bytes: &[u8],
+        failure_code: &str,
+        detail: &str,
+        audit_seq: Option<u32>,
+    ) -> Result<Vec<u8>, String> {
         let mut map = Self::raw_map(bytes)?;
+        if let Some(given) = audit_seq {
+            let stored = map
+                .get(K_AUDIT_SEQ)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            // 0 is never written: the codec omits the key.
+            if given > stored {
+                map.insert(K_AUDIT_SEQ.to_owned(), given.to_string());
+            }
+        }
         map.insert(K_STATUS.to_owned(), STATUS_FAILED.to_owned());
         if failure_code.is_empty() {
             map.remove(K_FAILURE_CODE);
@@ -948,6 +1019,11 @@ impl InstanceSnapshot {
                 .join(",")
         };
         map.insert(K_DEPLOYMENT_ID.to_owned(), new_deployment_id.to_owned());
+        // The target can have other gateways and flows: the next resume works the counts out
+        // over the target graph, with the mapped node ids.
+        map.remove(K_GATEWAYS);
+        // Cycles are declared for each deployment.
+        map.remove(K_COVERAGE_CYCLE);
         if let Some(process_id) = new_process_id.filter(|p| !p.is_empty()) {
             map.insert(K_PROCESS_ID.to_owned(), process_id.to_owned());
         }
@@ -1152,6 +1228,17 @@ impl RawSnapshot {
             .find(|label| !label.trim().is_empty())
     }
 
+    /// The process the instance runs.
+    pub fn process_id(&self) -> Option<&str> {
+        self.get(K_PROCESS_ID)
+    }
+
+    /// The label of the compliance cycle the instance counts for; `None` for the plain rows or
+    /// when the snapshot names none.
+    pub fn coverage_cycle_label(&self) -> Option<&str> {
+        self.get(K_COVERAGE_CYCLE)?.strip_prefix("label:")
+    }
+
     /// One raw entry (undecoded, still encrypted for a `sutra.enc.` key), whichever container the
     /// snapshot was stored in — for inspection and tests.
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -1255,6 +1342,24 @@ mod tests {
                 .with_failure("SUTRA.RUNTIME.TASK.UNCAUGHT", "the task threw")
                 .write()
         );
+    }
+
+    #[test]
+    fn a_failed_snapshot_keeps_the_last_audit_number() {
+        let stored = parked().write();
+        let before = InstanceSnapshot::peek(&stored).unwrap().audit_seq;
+        let number = |audit_seq| {
+            let marked =
+                InstanceSnapshot::mark_failed_at(&stored, "SUTRA.X", "boom", audit_seq).unwrap();
+            InstanceSnapshot::peek(&marked).unwrap().audit_seq
+        };
+        assert_eq!(number(Some(before + 5)), before + 5, "the larger number");
+        assert_eq!(
+            number(Some(before.saturating_sub(1))),
+            before,
+            "never lower"
+        );
+        assert_eq!(number(None), before);
     }
 
     #[test]
@@ -1692,6 +1797,78 @@ mod tests {
         );
         let expected = "sutra.auditSeq=7\nsutra.completedNodes=S,A\nsutra.deploymentId=dep-0123456789abcdef01234567\nsutra.processId=p1\nsutra.snapshot=2\nsutra.startNode=S\nsutra.status=SUSPENDED\nsutra.var.approvedBy=A\nsutra.var.inboundId=INB-7\nsutra.waitingNodes=U\n";
         assert_eq!(text(snap.write()), expected);
+    }
+
+    #[test]
+    fn a_process_without_a_join_writes_the_snapshot_it_wrote_before() {
+        let parked = || {
+            InstanceSnapshot::of_suspended(
+                "p1",
+                "dep-0123456789abcdef01234567",
+                strs(&["S"]),
+                vars(&[("x", "1")]),
+                strs(&["U"]),
+                "S",
+                1,
+            )
+        };
+        let without = parked().write();
+        assert_eq!(parked().with_gateways(None).write(), without);
+        assert!(!text(without.clone()).contains(K_GATEWAYS));
+        assert_eq!(InstanceSnapshot::read(&without).unwrap().gateways(), None);
+
+        let state = r#"{"scopes":{"":{}},"v":1}"#;
+        let with = parked().with_gateways(Some(state.to_string())).write();
+        let read = InstanceSnapshot::read(&with).unwrap();
+        assert_eq!(read.gateways(), Some(state));
+        assert_eq!(read.write(), with);
+    }
+
+    #[test]
+    fn a_migration_drops_the_counts() {
+        let original = parked()
+            .with_gateways(Some(r#"{"scopes":{"":{}},"v":1}"#.to_string()))
+            .write();
+        let migrated = InstanceSnapshot::migrate_pinned(
+            &original,
+            "dep-aaaaaaaaaaaaaaaaaaaaaaaa",
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(InstanceSnapshot::read(&migrated).unwrap().gateways(), None);
+    }
+
+    #[test]
+    fn a_migration_drops_the_cycle() {
+        let original = InstanceSnapshot::of_suspended(
+            "p1",
+            "dep-0123456789abcdef01234567",
+            strs(&["S"]),
+            vars(&[("x", "1")]),
+            strs(&["U"]),
+            "S",
+            1,
+        )
+        .with_coverage_cycle(Some("label:2026-12".to_string()))
+        .write();
+        assert_eq!(
+            InstanceSnapshot::read(&original).unwrap().coverage_cycle(),
+            Some("label:2026-12")
+        );
+        let migrated = InstanceSnapshot::migrate_pinned(
+            &original,
+            "dep-aaaaaaaaaaaaaaaaaaaaaaaa",
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            InstanceSnapshot::read(&migrated).unwrap().coverage_cycle(),
+            None
+        );
     }
 
     #[test]

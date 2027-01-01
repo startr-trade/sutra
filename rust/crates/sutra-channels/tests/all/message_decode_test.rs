@@ -189,7 +189,7 @@ fn decode_redactors_write_companion_and_fail_closed() {
         field(&masked.value, "card"),
         FeelValue::String(SECRET.to_string())
     );
-    let companion = masked.masked.expect("companion");
+    let companion = masked.masked.expect("companion").projection;
     assert_eq!(
         field(&companion, "card"),
         FeelValue::String(REDACTED_MARKER.to_string())
@@ -210,8 +210,8 @@ fn decode_redactors_write_companion_and_fail_closed() {
         )
         .unwrap();
     assert_eq!(
-        crashed.masked,
-        Some(FeelValue::String(REDACTED_MARKER.to_string()))
+        crashed.masked.expect("companion").projection,
+        FeelValue::String(REDACTED_MARKER.to_string())
     );
 
     // An unknown redactor refuses the step, naming no input.

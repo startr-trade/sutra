@@ -716,7 +716,8 @@ fn read_archive_internal(
     // A sealed archive may come from an earlier CLI, which accepted any `dedupKey`. Whoever reads it
     // decides: what is already deployed keeps running, and a new deploy is refused. The same goes for
     // a literal `local://` send to another package, an unknown called element, a wait inside a
-    // sub-process or called process and a loop marker the engine cannot run
+    // sub-process or called process, a loop marker the engine cannot run and a NOT NULL column
+    // with a DEFAULT under an optional member of a data-store record
     // ([`crate::lint::deployment_send_faults`]).
     let refuses = |d: &&LintDiagnostic| {
         d.severity == LintSeverity::Error

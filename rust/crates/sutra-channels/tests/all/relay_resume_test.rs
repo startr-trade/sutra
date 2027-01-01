@@ -1121,3 +1121,115 @@ fn a_relay_correlates_through_the_start_alias_when_the_wait_renames_its_payload(
         d.message
     );
 }
+
+// ============================ stored gateway counts =====================================
+
+/// S forks to the user task U and to `a`; both join at J. Behind it a task replies, and the
+/// flow waits again at U2.
+const REPLY_THEN_WAIT_BPMN: &str = r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0">
+  <bpmn:process id="hold">
+    <bpmn:startEvent id="S">
+      <bpmn:extensionElements>
+        <q:source channel="start-in" name="payload"/>
+        <q:alias name="e2eId" expression="event.body" unique="true" onConflict="correlate"/>
+      </bpmn:extensionElements>
+    </bpmn:startEvent>
+    <bpmn:parallelGateway id="F"/>
+    <bpmn:userTask id="U">
+      <bpmn:extensionElements>
+        <q:source channel="relay-in" name="decision"/>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:serviceTask id="a" implementation="render"/>
+    <bpmn:parallelGateway id="J"/>
+    <bpmn:serviceTask id="T" implementation="render">
+      <bpmn:extensionElements><q:reply/></bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:userTask id="U2">
+      <bpmn:extensionElements>
+        <q:source channel="relay-in" name="second"/>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="F"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="F" targetRef="U"/>
+    <bpmn:sequenceFlow id="f3" sourceRef="F" targetRef="a"/>
+    <bpmn:sequenceFlow id="f4" sourceRef="U" targetRef="J"/>
+    <bpmn:sequenceFlow id="f5" sourceRef="a" targetRef="J"/>
+    <bpmn:sequenceFlow id="f6" sourceRef="J" targetRef="T"/>
+    <bpmn:sequenceFlow id="f7" sourceRef="T" targetRef="U2"/>
+    <bpmn:sequenceFlow id="f8" sourceRef="U2" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+
+#[test]
+fn a_reply_task_completed_before_the_wait_still_answers() {
+    let gateways = sutra_executor::GatewayState {
+        parallel: BTreeMap::from([("J".to_string(), BTreeMap::from([("f5".to_string(), 1)]))]),
+        ..Default::default()
+    };
+    let bridge = Rc::new(FakeBridge {
+        alias_owner: Some("11111111-1111-4111-8111-111111111111".to_string()),
+        loaded: Some(SuspendedInstance {
+            completed_nodes: vec!["S".to_string(), "a".to_string()],
+            carried: sutra_executor::CarriedState {
+                gateways: Some(gateways),
+                ..Default::default()
+            },
+            ..parked_at_user_task()
+        }),
+        ..Default::default()
+    });
+    let engine = replying_engine_with_bridge(Rc::clone(&bridge));
+
+    let outcome =
+        drive(engine.dispatch(&inbound("relay-in", b"K-100"))).expect("the relay resumes");
+
+    let DispatchOutcome::Completed { reply, .. } = outcome else {
+        panic!("expected an answered turn");
+    };
+    let reply = reply.expect("the reply reached before the next wait answers");
+    assert_eq!(reply.body.into_inner(), b"rendered");
+    assert!(*bridge.reparked.borrow(), "the instance waits again");
+}
+
+fn replying_engine_with_bridge(bridge: Rc<FakeBridge>) -> ChannelEngine {
+    let module = BpmnModelLoader::new()
+        .load(REPLY_THEN_WAIT_BPMN.as_bytes())
+        .expect("BPMN loads");
+    let tasks = TaskRegistry::new().register("render", |_input, _ctx| {
+        Ok(sutra_feel::FeelValue::Map(
+            [(
+                "responseBody".to_string(),
+                sutra_feel::FeelValue::String("rendered".to_string()),
+            )]
+            .into_iter()
+            .collect(),
+        ))
+    });
+    let sink = Rc::new(DrainingSink::new());
+    let executor = TokenExecutor::builder(tasks)
+        .with_feel()
+        .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>)
+        .build();
+    ChannelEngine::builder(
+        executor,
+        sink,
+        InboundChain::new(
+            CodecRegistry::with_builtins(),
+            sutra_channels::FormatRegistry::with_builtins(),
+            ValidatorRegistry::new(),
+        ),
+    )
+    .with_binding(ChannelBinding::new(
+        "relay-in",
+        namespace(),
+        deployment(),
+        "raw-text",
+    ))
+    .with_module(&deployment(), &module)
+    .with_instance_bridge(bridge as Rc<dyn InstanceBridge>)
+    .build()
+}

@@ -14,6 +14,7 @@ use sutra_llm_spi::{
     codes, AudioFormat, FinishReason, LlmAudio, LlmCapabilities, LlmFailure, LlmJobRef, LlmRequest,
     LlmResponse, LlmSpeechRequest, LlmTranscriptionRequest, RetryableClass,
 };
+use sutra_objectstore::ObjectStores;
 use tracing::field::Empty;
 use tracing::Instrument;
 
@@ -766,6 +767,7 @@ pub struct LlmSink {
     table: Arc<ChannelTable>,
     port: Arc<dyn ReplyPort>,
     jobs: Arc<JobStoreSlot>,
+    stores: Option<Arc<ObjectStores>>,
 }
 
 impl LlmSink {
@@ -774,7 +776,14 @@ impl LlmSink {
             table,
             port,
             jobs: Arc::new(JobStoreSlot::new()),
+            stores: None,
         }
+    }
+
+    /// Read media references from `stores`; `None` reads the process's set.
+    pub fn with_object_stores(mut self, stores: Option<Arc<ObjectStores>>) -> LlmSink {
+        self.stores = stores;
+        self
     }
 
     /// Record `mode: job` submissions through `jobs`.
@@ -867,7 +876,8 @@ impl LlmSink {
                 )
             }
         };
-        match crate::media::resolve_media(&mut call, &channel).await {
+        let stores = self.stores.as_deref();
+        match crate::media::resolve_media_from(&mut call, &channel, stores).await {
             Ok(()) => {}
             Err(crate::media::MediaFailure::Permanent(d)) => {
                 return SendOutcome::PermanentFailure(d)

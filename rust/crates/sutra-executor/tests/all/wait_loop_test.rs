@@ -9,10 +9,12 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use crate::common::start as start_event;
 use crate::common::*;
 use sutra_executor::{
-    CollectingSink, DeploymentId, EmissionSink, OutboundChannelRegistry, ResolvedOutboundChannel,
-    StatefulExecResult, TaskRegistry, TimerFire, TokenExecutor, Variables,
+    CarriedState, CollectingSink, CoverageCorrelation, DeploymentId, EmissionSink, ExecError,
+    GatewayState, OutboundChannelRegistry, ResolvedOutboundChannel, StatefulExecResult,
+    TaskRegistry, TimerFire, TokenExecutor, Variables,
 };
 
 const INSTANCE: &str = "11111111-2222-4333-8444-555555555555";
@@ -29,6 +31,7 @@ struct Parked {
     variables: Variables,
     fresh: Vec<String>,
     timers: Vec<String>,
+    carried: CarriedState,
 }
 
 fn parked(result: StatefulExecResult) -> Parked {
@@ -39,6 +42,7 @@ fn parked(result: StatefulExecResult) -> Parked {
             variables,
             fresh_waits,
             timer_waits,
+            carried,
             ..
         } => Parked {
             waiting: waiting_nodes,
@@ -46,6 +50,7 @@ fn parked(result: StatefulExecResult) -> Parked {
             variables,
             fresh: fresh_waits,
             timers: timer_waits.into_iter().map(|t| t.node_id).collect(),
+            carried,
         },
         StatefulExecResult::Completed { .. } => panic!("expected a park, got completion"),
     }
@@ -99,7 +104,47 @@ async fn relay(
         .expect("resume runs")
 }
 
+/// A relay that hands the pass what `carried` says of the earlier ones.
+async fn answer_with(
+    executor: &TokenExecutor,
+    bpmn: &str,
+    at: &Parked,
+    node: &str,
+    payload: Variables,
+    carried: &CarriedState,
+) -> Result<StatefulExecResult, ExecError> {
+    executor
+        .resume_correlated(
+            &proc(bpmn, "p1"),
+            INSTANCE,
+            &at.completed,
+            at.variables.clone(),
+            node,
+            &payload,
+            dep(),
+            BTreeMap::new(),
+            None,
+            &at.waiting,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            CoverageCorrelation::default(),
+            carried,
+        )
+        .await
+}
+
 async fn fire(executor: &TokenExecutor, bpmn: &str, at: &Parked, node: &str) -> StatefulExecResult {
+    fire_with(executor, bpmn, at, node, &CarriedState::default()).await
+}
+
+async fn fire_with(
+    executor: &TokenExecutor,
+    bpmn: &str,
+    at: &Parked,
+    node: &str,
+    carried: &CarriedState,
+) -> StatefulExecResult {
     let fire = TimerFire {
         deployment: dep(),
         instance_id: INSTANCE.to_string(),
@@ -119,6 +164,7 @@ async fn fire(executor: &TokenExecutor, bpmn: &str, at: &Parked, node: &str) -> 
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            carried,
         )
         .await
         .expect("timer resume runs")
@@ -204,6 +250,7 @@ async fn an_instance_parked_by_an_earlier_engine_resumes_into_the_loop() {
         variables: vars(&[("turn", num(1))]),
         fresh: Vec::new(),
         timers: Vec::new(),
+        carried: CarriedState::default(),
     };
 
     let at = parked(relay(&executor, TURN_LOOP, &legacy, "W", vars(&[])).await);
@@ -512,6 +559,37 @@ async fn a_won_race_drops_the_losing_arm_from_the_frontier() {
         panic!("the winner's path completes");
     };
     assert!(visited_nodes.contains("E") && !visited_nodes.contains("E2"));
+}
+
+/// With the carried state the pass does not replay, so the nodes of earlier passes are visited
+/// only because they are taken from the completed nodes. The reply rule reads that set.
+#[tokio::test]
+async fn a_carried_resume_counts_the_completed_nodes_as_visited() {
+    const ONE_WAIT: &str = r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="p1">
+    <bpmn:startEvent id="S"/>
+    <bpmn:manualTask id="A"/>
+    <bpmn:userTask id="U"/>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f0" sourceRef="S" targetRef="A"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="A" targetRef="U"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="U" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+    let executor = feel_executor(TaskRegistry::new());
+    let at = parked(start(&executor, ONE_WAIT).await);
+    let carried = CarriedState {
+        gateways: Some(Default::default()),
+        ..Default::default()
+    };
+    let done = answer_with(&executor, ONE_WAIT, &at, "U", vars(&[]), &carried)
+        .await
+        .expect("resume runs");
+    let StatefulExecResult::Completed { visited_nodes, .. } = done else {
+        panic!("the path completes");
+    };
+    assert!(visited_nodes.contains("A"), "{visited_nodes:?}");
 }
 
 // ---- a parallel join inside a loop -----------------------------------------------------------
@@ -845,4 +923,858 @@ async fn a_resume_reports_the_satisfied_wait_not_the_gateway_in_front_of_it() {
         "the timer resume leaves T and runs the loop body once"
     );
     assert_eq!(counts.get(), 2);
+}
+
+// ---- what a later pass knows of an earlier one ------------------------------------------------
+
+/// The task names `bpmn` ran since `from`.
+fn since(log: &std::cell::RefCell<Vec<String>>, from: usize) -> Vec<String> {
+    log.borrow()[from..].to_vec()
+}
+
+#[tokio::test]
+async fn a_join_behind_an_escalation_boundary_survives_a_wait() {
+    let bpmn = definitions(&process_xml(
+        "p1",
+        &format!(
+            r#"{}{}<bpmn:boundaryEvent id="B" attachedToRef="t" cancelActivity="false">{}</bpmn:boundaryEvent>
+               {}{}<bpmn:userTask id="W"/><bpmn:parallelGateway id="Join"/>{}{}{}{}"#,
+            crate::common::start("S"),
+            task("t"),
+            escalation_def("esc"),
+            throw("Escalate", &escalation_def("esc")),
+            task("h"),
+            end("E"),
+            seq(&["S", "t", "Escalate", "W", "Join", "E"]),
+            seq(&["B", "h", "Join"]),
+            ""
+        ),
+    ));
+    let harness = harness(&bpmn);
+    let at = parked(start(&harness.executor, &bpmn).await);
+    assert_eq!(at.waiting, ["W"]);
+    let done = relay(&harness.executor, &bpmn, &at, "W", vars(&[])).await;
+    assert!(
+        matches!(done, StatefulExecResult::Completed { .. }),
+        "{done:?}"
+    );
+}
+
+/// The elements of a task `id` compensated by the task `u<id>`.
+fn compensated(id: &str) -> String {
+    let undo = format!("u{id}");
+    format!(
+        "{}{}{}{}",
+        task(id),
+        boundary(&format!("B{id}"), id, COMPENSATE),
+        task(&undo),
+        flow(&format!("B{id}"), &undo)
+    )
+}
+
+#[tokio::test]
+async fn a_throw_after_a_wait_compensates_what_ran_before_it() {
+    let bpmn = definitions(&process_xml(
+        "p1",
+        &format!(
+            r#"{}{}{}<bpmn:userTask id="W"/>{}{}{}"#,
+            crate::common::start("S"),
+            compensated("A"),
+            compensated("C"),
+            throw("Throw", COMPENSATE),
+            end("E"),
+            seq(&["S", "A", "C", "W", "Throw", "E"])
+        ),
+    ));
+    let harness = harness(&bpmn);
+    let at = parked(start(&harness.executor, &bpmn).await);
+    let before = harness.ran().len();
+    relay(&harness.executor, &bpmn, &at, "W", vars(&[])).await;
+    assert_eq!(since(&harness.log, before), ["uC", "uA"]);
+}
+
+#[tokio::test]
+async fn each_completion_is_compensated_once() {
+    // Two throws in one pass, and one on each side of a wait.
+    for path in [
+        &["S", "A", "T1", "T2", "E"][..],
+        &["S", "A", "T1", "W", "T2", "E"][..],
+    ] {
+        let wait = if path.contains(&"W") {
+            r#"<bpmn:userTask id="W"/>"#
+        } else {
+            ""
+        };
+        let bpmn = definitions(&process_xml(
+            "p1",
+            &format!(
+                "{}{}{wait}{}{}{}{}",
+                crate::common::start("S"),
+                compensated("A"),
+                throw("T1", COMPENSATE),
+                throw("T2", COMPENSATE),
+                end("E"),
+                seq(path)
+            ),
+        ));
+        let harness = harness(&bpmn);
+        let first = start(&harness.executor, &bpmn).await;
+        if path.contains(&"W") {
+            relay(&harness.executor, &bpmn, &parked(first), "W", vars(&[])).await;
+        }
+        assert_eq!(harness.ran(), ["A", "uA"], "{path:?}");
+    }
+
+    // Three laps with a wait in each, then a throw: three runs. One more completion after that,
+    // and another throw: one more run.
+    let bpmn = definitions(&process_xml(
+        "p1",
+        &format!(
+            r#"{}{}<bpmn:userTask id="W"/>
+               <bpmn:exclusiveGateway id="G" default="f_G_T1"/>
+               {}<bpmn:exclusiveGateway id="G2" default="f_G2_E"/>{}{}{}{}{}"#,
+            crate::common::start("S"),
+            compensated("A"),
+            throw("T1", COMPENSATE),
+            end("E"),
+            seq(&["S", "A", "W", "G", "T1", "G2", "E"]),
+            r#"<bpmn:sequenceFlow id="lap" sourceRef="G" targetRef="A">
+                 <bpmn:conditionExpression>more</bpmn:conditionExpression>
+               </bpmn:sequenceFlow>"#,
+            r#"<bpmn:sequenceFlow id="again" sourceRef="G2" targetRef="A">
+                 <bpmn:conditionExpression>redo</bpmn:conditionExpression>
+               </bpmn:sequenceFlow>"#,
+            ""
+        ),
+    ));
+    let harness = harness(&bpmn);
+    let mut at = parked(start(&harness.executor, &bpmn).await);
+    for more in [true, true] {
+        let payload = vars(&[("more", boolean(more)), ("redo", boolean(false))]);
+        at = parked(relay(&harness.executor, &bpmn, &at, "W", payload).await);
+    }
+    // The third completion leaves the lap loop, is compensated with the two before it, and
+    // `redo` sends the token round once more.
+    let payload = vars(&[("more", boolean(false)), ("redo", boolean(true))]);
+    at = parked(relay(&harness.executor, &bpmn, &at, "W", payload).await);
+    assert_eq!(harness.ran(), ["A", "A", "A", "uA", "uA", "uA", "A"]);
+    let before = harness.ran().len();
+    let payload = vars(&[("more", boolean(false)), ("redo", boolean(false))]);
+    relay(&harness.executor, &bpmn, &at, "W", payload).await;
+    assert_eq!(since(&harness.log, before), ["uA"]);
+}
+
+#[tokio::test]
+async fn every_run_of_a_handler_reads_the_current_variables() {
+    // Three laps overwrite `item` with the lap's number and add it to `items`; the handler sees
+    // only the last `item`, and can take each lap's off the list.
+    for wait in [false, true] {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let taken = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let laps = Rc::new(Cell::new(0));
+        let (in_lap, in_seen, in_taken) = (Rc::clone(&laps), Rc::clone(&seen), Rc::clone(&taken));
+        let registry = TaskRegistry::new()
+            .register("lap", move |_, ctx| {
+                in_lap.set(in_lap.get() + 1);
+                let n = in_lap.get();
+                let mut items = match ctx.variable("items") {
+                    Some(sutra_feel::FeelValue::List(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                items.push(num(n));
+                ok_map(&[
+                    ("item", num(n)),
+                    ("items", sutra_feel::FeelValue::List(items)),
+                    ("more", boolean(n < 3)),
+                ])
+            })
+            .register("undo", move |_, ctx| {
+                in_seen
+                    .borrow_mut()
+                    .push(ctx.variable("item").cloned().expect("item"));
+                let Some(sutra_feel::FeelValue::List(items)) = ctx.variable("items") else {
+                    panic!("items");
+                };
+                let mut items = items.clone();
+                in_taken.borrow_mut().push(items.pop().expect("an item"));
+                ok_map(&[("items", sutra_feel::FeelValue::List(items))])
+            });
+        let (path_in, catch) = if wait {
+            (r#"<bpmn:userTask id="W"/>"#, "W")
+        } else {
+            (r#"<bpmn:manualTask id="W"/>"#, "")
+        };
+        let bpmn = definitions(&process_xml(
+            "p1",
+            &format!(
+                r#"{}{}{}{}{}{path_in}<bpmn:exclusiveGateway id="G" default="f_G_Throw"/>{}{}{}
+                   <bpmn:sequenceFlow id="again" sourceRef="G" targetRef="A">
+                     <bpmn:conditionExpression>more</bpmn:conditionExpression>
+                   </bpmn:sequenceFlow>"#,
+                crate::common::start("S"),
+                r#"<bpmn:serviceTask id="A" implementation="${lap}"/>"#,
+                boundary("BA", "A", COMPENSATE),
+                r#"<bpmn:serviceTask id="U" implementation="${undo}"/>"#,
+                flow("BA", "U"),
+                throw("Throw", COMPENSATE),
+                end("E"),
+                seq(&["S", "A", "W", "G", "Throw", "E"]),
+            ),
+        ));
+        let executor = feel_executor(registry);
+        let mut result = start(&executor, &bpmn).await;
+        while !catch.is_empty() {
+            match result {
+                StatefulExecResult::Completed { .. } => break,
+                suspended => {
+                    result = relay(&executor, &bpmn, &parked(suspended), catch, vars(&[])).await;
+                }
+            }
+        }
+        assert_eq!(*seen.borrow(), [num(3), num(3), num(3)], "wait {wait}");
+        assert_eq!(*taken.borrow(), [num(3), num(2), num(1)], "wait {wait}");
+    }
+}
+
+// ---- what the walk follows, and when an inclusive join opens ----------------------------------
+
+/// A process `p1` of `body`.
+fn p1(body: &[String]) -> String {
+    definitions(&process_xml("p1", &body.concat()))
+}
+
+fn user(id: &str) -> String {
+    format!(r#"<bpmn:userTask id="{id}"/>"#)
+}
+
+fn gateway(tag: &str, id: &str) -> String {
+    format!(r#"<bpmn:{tag} id="{id}"/>"#)
+}
+
+/// A timer boundary `id` on `on`; a recurring one when `every` is set.
+fn timer(id: &str, on: &str, interrupting: bool, recurring: bool) -> String {
+    let due = if recurring {
+        "<bpmn:timeCycle>R/PT1H</bpmn:timeCycle>"
+    } else {
+        "<bpmn:timeDuration>PT1H</bpmn:timeDuration>"
+    };
+    format!(
+        r#"<bpmn:boundaryEvent id="{id}" attachedToRef="{on}" cancelActivity="{interrupting}"><bpmn:timerEventDefinition>{due}</bpmn:timerEventDefinition></bpmn:boundaryEvent>"#
+    )
+}
+
+/// How often the task `name` ran.
+fn times(harness: &Harness, name: &str) -> usize {
+    harness.ran().iter().filter(|n| *n == name).count()
+}
+
+fn completed(result: &StatefulExecResult) {
+    assert!(
+        matches!(result, StatefulExecResult::Completed { .. }),
+        "{result:?}"
+    );
+}
+
+/// One step of an instance: a relay to a wait, or a timer that comes due.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Answer(&'static str),
+    Fire(&'static str),
+}
+
+/// Starts `bpmn` and takes `steps`. The task `behind` must not have run before the last step and
+/// must have run once after it, and the instance is complete.
+async fn assert_runs_once_after_the_last(bpmn: &str, steps: &[Step], behind: &str) {
+    assert_runs_once_with(bpmn, steps, behind, false).await;
+}
+
+/// [`assert_runs_once_after_the_last`]; with `stored`, each resume is given what the park before
+/// it carried, else the default, which walks.
+async fn assert_runs_once_with(bpmn: &str, steps: &[Step], behind: &str, stored: bool) {
+    let harness = harness(bpmn);
+    let mut result = start(&harness.executor, bpmn).await;
+    for step in steps {
+        assert_eq!(times(&harness, behind), 0, "{steps:?}: before {step:?}");
+        let at = parked(result);
+        let carried = if stored {
+            at.carried.clone()
+        } else {
+            CarriedState::default()
+        };
+        result = match step {
+            Step::Answer(node) => {
+                answer_with(&harness.executor, bpmn, &at, node, vars(&[]), &carried)
+                    .await
+                    .expect("resume runs")
+            }
+            Step::Fire(node) => fire_with(&harness.executor, bpmn, &at, node, &carried).await,
+        };
+    }
+    completed(&result);
+    assert_eq!(times(&harness, behind), 1, "{steps:?}: {:?}", harness.ran());
+}
+
+/// A reminder on a waiting host whose path and the host's meet at the join `tag`, behind which
+/// `after` runs.
+fn reminder_and_host(tag: &str, recurring: bool) -> String {
+    p1(&[
+        start_event("S"),
+        user("U"),
+        timer("B", "U", false, recurring),
+        task("r"),
+        task("h"),
+        gateway(tag, "J"),
+        task("after"),
+        end("E"),
+        seq(&["S", "U", "h", "J", "after", "E"]),
+        seq(&["B", "r", "J"]),
+    ])
+}
+
+/// An inclusive fork of two waits with a reminder on one, and one inclusive join.
+fn reminder_in_an_inclusive_pair() -> String {
+    p1(&[
+        start_event("S"),
+        gateway("inclusiveGateway", "F"),
+        user("A"),
+        user("Bee"),
+        timer("R", "A", false, false),
+        task("r"),
+        gateway("inclusiveGateway", "J"),
+        task("after"),
+        end("E"),
+        seq(&["S", "F", "A", "J", "after", "E"]),
+        seq(&["F", "Bee", "J"]),
+        seq(&["R", "r", "J"]),
+    ])
+}
+
+/// Every reminder process with the steps that complete it.
+fn reminder_cases() -> Vec<(String, Vec<Step>)> {
+    let (b, u) = (Step::Fire("B"), Step::Answer("U"));
+    let (r, a, bee) = (Step::Fire("R"), Step::Answer("A"), Step::Answer("Bee"));
+    let pair = reminder_in_an_inclusive_pair();
+    vec![
+        (reminder_and_host("parallelGateway", false), vec![b, u]),
+        (reminder_and_host("parallelGateway", true), vec![b, b, u]),
+        (reminder_and_host("inclusiveGateway", false), vec![b, u]),
+        (
+            reminder_and_host("inclusiveGateway", true),
+            vec![b, b, b, u],
+        ),
+        (reminder_and_host("complexGateway", false), vec![b, u]),
+        (pair.clone(), vec![r, a, bee]),
+        (pair.clone(), vec![r, bee, a]),
+        (pair, vec![bee, r, a]),
+    ]
+}
+
+#[tokio::test]
+async fn a_join_behind_a_timer_boundary_survives_a_later_wait() {
+    let bpmn = p1(&[
+        start_event("S"),
+        user("U"),
+        timer("B", "U", true, false),
+        gateway("parallelGateway", "F"),
+        task("a"),
+        user("W"),
+        gateway("parallelGateway", "J"),
+        task("after"),
+        end("E"),
+        end("Answered"),
+        seq(&["S", "U", "Answered"]),
+        seq(&["B", "F", "a", "J", "after", "E"]),
+        seq(&["F", "W", "J"]),
+    ]);
+    assert_runs_once_after_the_last(&bpmn, &[Step::Fire("B"), Step::Answer("W")], "after").await;
+}
+
+#[tokio::test]
+async fn a_join_behind_a_reminder_survives_while_its_host_waits() {
+    let bpmn = p1(&[
+        start_event("S"),
+        user("U"),
+        timer("B", "U", false, false),
+        task("r"),
+        task("h"),
+        gateway("parallelGateway", "J"),
+        task("after"),
+        end("E"),
+        seq(&["S", "U", "h", "J", "after", "E"]),
+        seq(&["B", "r", "J"]),
+    ]);
+    assert_runs_once_after_the_last(&bpmn, &[Step::Fire("B"), Step::Answer("U")], "after").await;
+}
+
+#[tokio::test]
+async fn a_join_behind_a_cancelled_transaction_survives_a_later_wait() {
+    let cancelling = format!(
+        "{}{}{}",
+        start_event("TxS"),
+        element("endEvent", "Cancel", CANCEL),
+        seq(&["TxS", "Cancel"])
+    );
+    let bpmn = p1(&[
+        start_event("S"),
+        gateway("parallelGateway", "F"),
+        element("transaction", "Tx", &cancelling),
+        boundary("BX", "Tx", CANCEL),
+        user("W"),
+        task("z"),
+        task("h"),
+        gateway("parallelGateway", "J"),
+        gateway("parallelGateway", "N"),
+        task("after"),
+        task("normal"),
+        end("E"),
+        end("E2"),
+        seq(&["S", "F", "Tx", "N", "normal", "E2"]),
+        seq(&["F", "W", "J", "after", "E"]),
+        seq(&["F", "z", "N"]),
+        seq(&["BX", "h", "J"]),
+    ]);
+    let harness = harness(&bpmn);
+    let at = parked(start(&harness.executor, &bpmn).await);
+    completed(&relay(&harness.executor, &bpmn, &at, "W", vars(&[])).await);
+    assert_eq!(times(&harness, "after"), 1, "{:?}", harness.ran());
+    assert_eq!(times(&harness, "normal"), 0, "{:?}", harness.ran());
+}
+
+#[tokio::test]
+async fn a_recurring_reminder_does_not_open_the_join_for_its_host() {
+    let bpmn = p1(&[
+        start_event("S"),
+        user("U"),
+        timer("B", "U", false, true),
+        task("r"),
+        task("h"),
+        gateway("parallelGateway", "J"),
+        task("after"),
+        end("E"),
+        seq(&["S", "U", "h", "J", "after", "E"]),
+        seq(&["B", "r", "J"]),
+    ]);
+    let steps = [Step::Fire("B"), Step::Fire("B"), Step::Answer("U")];
+    assert_runs_once_after_the_last(&bpmn, &steps, "after").await;
+}
+
+#[tokio::test]
+async fn an_interrupting_escalation_does_not_leave_a_token_on_the_throws_path() {
+    // The join needs the throw's own flow and the flow behind the boundary's wait; the
+    // interrupting boundary took the token, so only the second one ever arrives.
+    let bpmn = p1(&[
+        start_event("S"),
+        task("t"),
+        format!(
+            r#"<bpmn:boundaryEvent id="B" attachedToRef="t" cancelActivity="true">{}</bpmn:boundaryEvent>"#,
+            escalation_def("esc")
+        ),
+        throw("Escalate", &escalation_def("esc")),
+        user("W"),
+        gateway("parallelGateway", "F"),
+        task("z"),
+        task("side"),
+        gateway("parallelGateway", "J"),
+        task("after"),
+        end("E"),
+        end("E2"),
+        seq(&["S", "t", "Escalate", "J", "after", "E"]),
+        seq(&["B", "W", "F", "z", "J"]),
+        seq(&["F", "side", "E2"]),
+    ]);
+    let harness = harness(&bpmn);
+    let at = parked(start(&harness.executor, &bpmn).await);
+    assert_eq!(at.waiting, ["W"]);
+    completed(&relay(&harness.executor, &bpmn, &at, "W", vars(&[])).await);
+    assert_eq!(times(&harness, "after"), 0, "{:?}", harness.ran());
+}
+
+#[tokio::test]
+async fn a_timed_out_host_that_waits_again_does_not_bring_its_old_path() {
+    let bpmn = p1(&[
+        start_event("S"),
+        gateway("parallelGateway", "F"),
+        user("U"),
+        timer("B", "U", true, false),
+        task("z"),
+        gateway("exclusiveGateway", "X"),
+        task("count"),
+        r#"<bpmn:exclusiveGateway id="G" default="f_G_J"/>"#.to_string(),
+        gateway("parallelGateway", "J"),
+        task("after"),
+        end("E"),
+        seq(&["S", "F", "U", "X", "count", "G", "J", "after", "E"]),
+        seq(&["F", "z", "J"]),
+        flow("B", "X"),
+        r#"<bpmn:sequenceFlow id="again" sourceRef="G" targetRef="U"><bpmn:conditionExpression>laps &lt; 2</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+            .to_string(),
+    ]);
+    let laps = Rc::new(Cell::new(0));
+    let after = Rc::new(Cell::new(0));
+    let executor = feel_executor(
+        TaskRegistry::new()
+            .register("z", |_, _| ok_map(&[]))
+            .register("count", counter_task(&laps, "laps"))
+            .register("after", counter_task(&after, "afters")),
+    );
+    let at = parked(start(&executor, &bpmn).await);
+    let at = parked(fire(&executor, &bpmn, &at, "B").await);
+    assert_eq!(at.waiting, ["U"]);
+    completed(&relay(&executor, &bpmn, &at, "U", vars(&[])).await);
+    assert_eq!((laps.get(), after.get()), (2, 1));
+}
+
+#[tokio::test]
+async fn a_reminder_does_not_open_an_inclusive_join_twice() {
+    let bpmn = p1(&[
+        start_event("S"),
+        gateway("inclusiveGateway", "F"),
+        user("A"),
+        user("Bee"),
+        timer("R", "A", false, false),
+        task("r"),
+        gateway("inclusiveGateway", "J"),
+        task("after"),
+        end("E"),
+        seq(&["S", "F", "A", "J", "after", "E"]),
+        seq(&["F", "Bee", "J"]),
+        seq(&["R", "r", "J"]),
+    ]);
+    let (r, a, b) = (Step::Fire("R"), Step::Answer("A"), Step::Answer("Bee"));
+    for steps in [[r, a, b], [r, b, a], [b, r, a]] {
+        assert_runs_once_after_the_last(&bpmn, &steps, "after").await;
+    }
+}
+
+#[tokio::test]
+async fn a_reminder_and_its_host_open_an_inclusive_join_once() {
+    for (recurring, fires) in [(false, 1), (true, 3)] {
+        let bpmn = p1(&[
+            start_event("S"),
+            user("A"),
+            timer("R", "A", false, recurring),
+            task("r"),
+            gateway("inclusiveGateway", "J"),
+            task("after"),
+            end("E"),
+            seq(&["S", "A", "J", "after", "E"]),
+            seq(&["R", "r", "J"]),
+        ]);
+        let mut steps = vec![Step::Fire("R"); fires];
+        steps.push(Step::Answer("A"));
+        assert_runs_once_after_the_last(&bpmn, &steps, "after").await;
+    }
+}
+
+#[tokio::test]
+async fn an_inclusive_join_waits_for_a_host_whose_boundary_leads_to_it() {
+    let bpmn = p1(&[
+        start_event("S"),
+        gateway("parallelGateway", "F"),
+        task("a"),
+        user("U"),
+        timer("B", "U", true, false),
+        task("t"),
+        task("o"),
+        gateway("inclusiveGateway", "J"),
+        task("c"),
+        end("E"),
+        end("E2"),
+        seq(&["S", "F", "a", "J", "c", "E"]),
+        seq(&["F", "U", "o", "E2"]),
+        seq(&["B", "t", "J"]),
+    ]);
+    for (step, ran) in [
+        (Step::Fire("B"), ["a", "t", "c"]),
+        (Step::Answer("U"), ["a", "o", "c"]),
+    ] {
+        assert_runs_once_after_the_last(&bpmn, &[step], "c").await;
+        let harness = harness(&bpmn);
+        let at = parked(start(&harness.executor, &bpmn).await);
+        completed(&match step {
+            Step::Answer(node) => relay(&harness.executor, &bpmn, &at, node, vars(&[])).await,
+            Step::Fire(node) => fire(&harness.executor, &bpmn, &at, node).await,
+        });
+        assert_eq!(harness.ran(), ran);
+    }
+}
+
+#[tokio::test]
+async fn an_inclusive_join_in_a_loop_opens_once_in_each_lap() {
+    // The second lap waits in one of the two branches.
+    let bpmn = p1(&[
+        start_event("S"),
+        gateway("exclusiveGateway", "M"),
+        gateway("parallelGateway", "F"),
+        task("a"),
+        r#"<bpmn:exclusiveGateway id="X" default="f_X_b"/>"#.to_string(),
+        task("b"),
+        user("W"),
+        gateway("inclusiveGateway", "J"),
+        task("count"),
+        r#"<bpmn:exclusiveGateway id="G" default="f_G_E"/>"#.to_string(),
+        end("E"),
+        seq(&["S", "M", "F", "a", "J", "count", "G", "E"]),
+        seq(&["F", "X", "b", "J"]),
+        r#"<bpmn:sequenceFlow id="second" sourceRef="X" targetRef="W"><bpmn:conditionExpression>laps = 1</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+            .to_string(),
+        flow("W", "J"),
+        r#"<bpmn:sequenceFlow id="again" sourceRef="G" targetRef="M"><bpmn:conditionExpression>laps &lt; 2</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+            .to_string(),
+    ]);
+    let laps = Rc::new(Cell::new(0));
+    let executor = feel_executor(
+        TaskRegistry::new()
+            .register("a", |_, _| ok_map(&[]))
+            .register("b", |_, _| ok_map(&[]))
+            .register("count", counter_task(&laps, "laps")),
+    );
+    let at = parked(start(&executor, &bpmn).await);
+    assert_eq!(
+        (at.waiting.as_slice(), laps.get()),
+        (&["W".to_string()][..], 1)
+    );
+    completed(&relay(&executor, &bpmn, &at, "W", vars(&[])).await);
+    assert_eq!(laps.get(), 2);
+
+    // A wait behind the join loops back to it: nothing is left held by the resume.
+    let bpmn = p1(&[
+        start_event("S"),
+        gateway("inclusiveGateway", "J"),
+        user("W"),
+        task("count"),
+        r#"<bpmn:exclusiveGateway id="G" default="f_G_E"/>"#.to_string(),
+        end("E"),
+        seq(&["S", "J", "W", "count", "G", "E"]),
+        r#"<bpmn:sequenceFlow id="again" sourceRef="G" targetRef="J"><bpmn:conditionExpression>laps &lt; 2</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+            .to_string(),
+    ]);
+    let laps = Rc::new(Cell::new(0));
+    let executor =
+        feel_executor(TaskRegistry::new().register("count", counter_task(&laps, "laps")));
+    let at = parked(start(&executor, &bpmn).await);
+    let at = parked(relay(&executor, &bpmn, &at, "W", vars(&[])).await);
+    assert_eq!(at.waiting, ["W"]);
+    completed(&relay(&executor, &bpmn, &at, "W", vars(&[])).await);
+    assert_eq!(laps.get(), 2);
+}
+
+#[tokio::test]
+async fn a_join_that_went_on_through_a_boundary_is_not_opened_again() {
+    // The task behind the join failed and was caught, so only its boundary is recorded. The
+    // wait on the handler's path loops back to the join.
+    let bpmn = p1(&[
+        start_event("S"),
+        gateway("inclusiveGateway", "J"),
+        task("raise"),
+        boundary("B", "raise", &error_def("boom")),
+        user("W"),
+        r#"<bpmn:exclusiveGateway id="G" default="f_G_E"/>"#.to_string(),
+        end("E"),
+        end("E2"),
+        seq(&["S", "J", "raise", "E2"]),
+        seq(&["B", "W", "G", "E"]),
+        never_flow("G", "J"),
+    ]);
+    let harness = harness(&bpmn);
+    let at = parked(start(&harness.executor, &bpmn).await);
+    completed(&relay(&harness.executor, &bpmn, &at, "W", vars(&[])).await);
+    assert_eq!(times(&harness, "raise"), 1, "{:?}", harness.ran());
+}
+
+#[tokio::test]
+async fn a_complex_join_takes_a_reminder_as_one_token_and_opens_once() {
+    let bpmn = p1(&[
+        start_event("S"),
+        user("A"),
+        timer("R", "A", false, false),
+        task("r"),
+        gateway("complexGateway", "J"),
+        task("after"),
+        end("E"),
+        seq(&["S", "A", "J", "after", "E"]),
+        seq(&["R", "r", "J"]),
+    ]);
+    let steps = [Step::Fire("R"), Step::Answer("A")];
+    assert_runs_once_after_the_last(&bpmn, &steps, "after").await;
+}
+
+#[tokio::test]
+async fn a_race_before_a_join_brings_one_token() {
+    let race = |join: &[String]| {
+        let mut body = vec![
+            start_event("S"),
+            gateway("parallelGateway", "F"),
+            gateway("eventBasedGateway", "EBG"),
+            r#"<bpmn:intermediateCatchEvent id="M"><bpmn:extensionElements><q:source channel="ping-in" name="ping"/></bpmn:extensionElements><bpmn:messageEventDefinition/></bpmn:intermediateCatchEvent>"#
+                .to_string(),
+            r#"<bpmn:intermediateCatchEvent id="T"><bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>"#
+                .to_string(),
+            task("z"),
+            task("after"),
+            end("E"),
+            seq(&["S", "F", "EBG", "M"]),
+            flow("EBG", "T"),
+            seq(&["F", "z", "J"]),
+            seq(&["J", "after", "E"]),
+        ];
+        body.extend_from_slice(join);
+        p1(&body)
+    };
+    let inclusive = race(&[
+        gateway("inclusiveGateway", "J"),
+        flow("M", "J"),
+        flow("T", "J"),
+    ]);
+    let parallel = race(&[
+        gateway("parallelGateway", "J"),
+        gateway("exclusiveGateway", "X"),
+        flow("M", "X"),
+        flow("T", "X"),
+        flow("X", "J"),
+    ]);
+    for bpmn in [inclusive, parallel] {
+        for step in [Step::Answer("M"), Step::Fire("T")] {
+            assert_runs_once_after_the_last(&bpmn, &[step], "after").await;
+        }
+    }
+}
+
+// ---- stored counts ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_join_survives_a_value_that_changed_at_the_wait() {
+    let bpmn = p1(&[
+        start_event("S"),
+        gateway("parallelGateway", "F"),
+        r#"<bpmn:exclusiveGateway id="X" default="f_X_E2"/>"#.to_string(),
+        user("W"),
+        gateway("parallelGateway", "J"),
+        task("after"),
+        end("E"),
+        end("E2"),
+        seq(&["S", "F", "X", "E2"]),
+        r#"<bpmn:sequenceFlow id="taken" sourceRef="X" targetRef="J"><bpmn:conditionExpression>x = "a"</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+            .to_string(),
+        seq(&["F", "W", "J", "after", "E"]),
+    ]);
+    let ran = Rc::new(Cell::new(0));
+    let executor =
+        feel_executor(TaskRegistry::new().register("after", counter_task(&ran, "afters")));
+    let at = parked(
+        executor
+            .execute_stateful_from(
+                &proc(&bpmn, "p1"),
+                vars(&[("x", string("a"))]),
+                dep(),
+                BTreeMap::new(),
+                None,
+            )
+            .await
+            .expect("first pass runs"),
+    );
+    let changed = || vars(&[("x", string("b"))]);
+    let result = answer_with(&executor, &bpmn, &at, "W", changed(), &at.carried)
+        .await
+        .expect("resume runs");
+    completed(&result);
+    assert_eq!(ran.get(), 1);
+    // Without the stored counts the gateway is asked again, with the value of now.
+    answer_with(
+        &executor,
+        &bpmn,
+        &at,
+        "W",
+        changed(),
+        &CarriedState::default(),
+    )
+    .await
+    .expect_err("the walk takes the path that was not taken");
+}
+
+#[tokio::test]
+async fn the_counts_of_every_kind_of_join_are_carried() {
+    // `a` reaches the join in the first pass; `W` waits.
+    let shape = |fork: &str, join: &str| {
+        p1(&[
+            start_event("S"),
+            gateway(fork, "F"),
+            task("a"),
+            user("W"),
+            join.to_string(),
+            task("after"),
+            gateway("parallelGateway", "G"),
+            end("E"),
+            end("E2"),
+            seq(&["S", "F", "a", "J", "after", "E"]),
+            seq(&["F", "W", "G", "J"]),
+            seq(&["G", "E2"]),
+        ])
+    };
+    let parallel = shape("parallelGateway", &gateway("parallelGateway", "J"));
+    let inclusive = shape("inclusiveGateway", &gateway("inclusiveGateway", "J"));
+    let complex = shape("parallelGateway", &gateway("complexGateway", "J"));
+    let opened = shape(
+        "parallelGateway",
+        r#"<bpmn:complexGateway id="J"><bpmn:activationCondition>arrivedCount >= 1</bpmn:activationCondition></bpmn:complexGateway>"#,
+    );
+    let j = || "J".to_string();
+    for (bpmn, expected, before) in [
+        (
+            parallel,
+            GatewayState {
+                parallel: BTreeMap::from([(j(), BTreeMap::from([("f_a_J".to_string(), 1)]))]),
+                ..Default::default()
+            },
+            0,
+        ),
+        (
+            inclusive,
+            GatewayState {
+                inclusive: [j()].into(),
+                ..Default::default()
+            },
+            0,
+        ),
+        (
+            complex,
+            GatewayState {
+                complex: BTreeMap::from([(j(), 1)]),
+                ..Default::default()
+            },
+            0,
+        ),
+        (
+            opened,
+            GatewayState {
+                complex_fired: [j()].into(),
+                ..Default::default()
+            },
+            1,
+        ),
+    ] {
+        let harness = harness(&bpmn);
+        let at = parked(start(&harness.executor, &bpmn).await);
+        assert_eq!(at.carried.gateways, Some(expected));
+        assert_eq!(times(&harness, "after"), before);
+        let result = answer_with(&harness.executor, &bpmn, &at, "W", vars(&[]), &at.carried)
+            .await
+            .expect("resume runs");
+        completed(&result);
+        assert_eq!(times(&harness, "after"), 1, "{:?}", harness.ran());
+    }
+}
+
+#[tokio::test]
+async fn a_reminders_token_is_carried_to_the_inclusive_join() {
+    for (bpmn, steps) in reminder_cases() {
+        assert_runs_once_with(&bpmn, &steps, "after", true).await;
+    }
+}
+
+#[tokio::test]
+async fn a_resume_without_stored_counts_walks() {
+    for (bpmn, steps) in reminder_cases() {
+        assert_runs_once_with(&bpmn, &steps, "after", false).await;
+    }
 }

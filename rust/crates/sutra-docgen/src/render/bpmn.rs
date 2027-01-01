@@ -291,7 +291,20 @@ fn label_and_detail(n: &Node) -> (&'static str, String) {
                 (true, None) => String::new(),
             },
         ),
-        Node::EndEvent { .. } => ("End event", String::new()),
+        Node::EndEvent { throws, .. } => (
+            "End event",
+            throws
+                .as_ref()
+                .map(|throw| {
+                    let target = throw.activity_ref.as_ref().or(throw.reference.as_ref());
+                    format!(
+                        "{:?}{}",
+                        throw.kind,
+                        target.map(|r| format!(" ref={r}")).unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default(),
+        ),
         Node::TerminateEndEvent { .. } => ("Terminate end event", String::new()),
         Node::ErrorEvent { error_code, .. } => (
             "Error end event",

@@ -80,7 +80,7 @@ lto = false
 codegen-units = 16
 
 [workspace.package]
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/startr-trade/sutra"
@@ -133,7 +133,9 @@ lapin = "2"
 # this is the one place in the tree that is not rustls. It is vendored, compiled from source and
 # linked statically, because the alternative is linking the base image's libssl3: the binary would
 # then load a library it has so far been able to say it never loads. The OpenSSL version is pinned
-# by the lockfile (`openssl-src`), so `cargo audit` sees it. The builder needs `perl` (and `make`).
+# by the lockfile (`openssl-src`), so `cargo audit` sees it. It is the OpenSSL 4 line
+# (`openssl-src` 400), which `openssl-sys` takes from 0.9.119 on: that crate carries no 3.6 release
+# after 3.6.3. The builder needs `perl` (and `make`).
 # See rust/Dockerfile.
 rdkafka = { version = "0.39", default-features = false, features = ["tokio", "ssl-vendored"] }
 # Dependency-free Stream polling for lapin's Consumer (no futures-util).

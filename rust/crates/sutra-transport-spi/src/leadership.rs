@@ -11,7 +11,9 @@
 //! without pre-listing in config.
 //!
 //! Fixed constants: `ttl = 30s`, `poll = 10s`, poll strictly less than ttl,
-//! first poll one full interval after registration. There is no listener callback
+//! first poll one full interval after registration. A leader's flag ends with its
+//! lease by the engine's own steady clock, a store call has `poll` to answer, and a
+//! follower polls when the lease it was refused ends. There is no listener callback
 //! surface — gate polling is the notification mechanism (the consumer
 //! re-checks `is_leading()` on every loop turn; singleton semantics preserved).
 //!
@@ -22,16 +24,19 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sutra_channels::{AlwaysLeading, BoxFuture, LeaderGate};
 use sutra_persistence::stores::{LeaseStore as _, PgLeaseStore};
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 /// Default lease TTL.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
 /// Default polling cadence — strictly less than TTL.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// How long after the end of another holder's lease a follower polls.
+const AFTER_LEASE_END: Duration = Duration::from_millis(250);
 
 /// The dynamic lease-role name gating one singleton channel consumer.
 pub fn channel_role(tenant: &str, channel: &str) -> String {
@@ -53,6 +58,12 @@ pub trait LeaseHandle: Send + Sync {
         -> BoxFuture<'a, Result<Option<String>, String>>;
     /// Release if held by `holder` (not holding is a no-op).
     fn release<'a>(&'a self, name: &'a str, holder: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    /// How long the lease has still to run, by the store's clock. `Ok(None)`, the default,
+    /// when the store cannot say or has no such lease.
+    fn remaining<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Duration>, String>> {
+        let _ = name;
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// [`LeaseHandle`] over the durable PostgreSQL lease store.
@@ -95,22 +106,46 @@ impl LeaseHandle for PgLeaseHandle {
                 .map_err(|e| e.to_string())
         })
     }
+
+    fn remaining<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Duration>, String>> {
+        Box::pin(async move { self.0.remaining(name).await.map_err(|e| e.to_string()) })
+    }
 }
 
-/// Per-role live state — the gate view reads `is_leader` lock-free.
+/// Per-role live state.
 struct RoleState {
-    is_leader: AtomicBool,
+    /// The end of the lease this engine holds, by its own steady clock; `None` while it
+    /// follows.
+    leads_until: Mutex<Option<Instant>>,
     current_holder: Mutex<Option<String>>,
+    /// When the lease another engine holds ends, set by a refused poll.
+    lease_end: Mutex<Option<tokio::time::Instant>>,
+    /// Tells the poll task that `lease_end` was set.
+    refused: Notify,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl RoleState {
     fn new() -> Arc<RoleState> {
         Arc::new(RoleState {
-            is_leader: AtomicBool::new(false),
+            leads_until: Mutex::new(None),
             current_holder: Mutex::new(None),
+            lease_end: Mutex::new(None),
+            refused: Notify::new(),
             task: Mutex::new(None),
         })
+    }
+
+    fn leads_at(&self, now: Instant) -> bool {
+        self.leads_until
+            .lock()
+            .expect("lease lock")
+            .is_some_and(|end| now < end)
+    }
+
+    /// Set the end of the held lease, or none. Answers whether one was set before.
+    fn set_leads_until(&self, end: Option<Instant>) -> bool {
+        std::mem::replace(&mut *self.leads_until.lock().expect("lease lock"), end).is_some()
     }
 }
 
@@ -137,7 +172,7 @@ pub struct RoleGate {
 
 impl LeaderGate for RoleGate {
     fn is_leading(&self) -> bool {
-        self.state.is_leader.load(Ordering::SeqCst)
+        self.state.leads_at(Instant::now())
     }
 }
 
@@ -218,13 +253,24 @@ impl DbLeaderElection {
                 "SUTRA.LEADERSHIP.DB.STARTING"
             );
             let task = self.inner.handle.spawn(async move {
+                // First poll one full interval after registration, so
+                // callers can install gates before the scheduler races.
+                let mut due = tokio::time::Instant::now() + inner.poll_interval;
                 loop {
-                    // First poll one full interval after registration, so
-                    // callers can install gates before the scheduler races.
-                    tokio::time::sleep(inner.poll_interval).await;
+                    tokio::select! {
+                        () = tokio::time::sleep_until(due) => {}
+                        () = task_state.refused.notified() => {
+                            // Poll at the end of the refused lease where that is sooner.
+                            if let Some(end) = *task_state.lease_end.lock().expect("end lock") {
+                                due = due.min(end + AFTER_LEASE_END);
+                            }
+                            continue;
+                        }
+                    }
                     if inner.closed.load(Ordering::SeqCst) {
                         return;
                     }
+                    due = tokio::time::Instant::now() + inner.poll_interval;
                     poll_once(&inner, &role_name, &task_state).await;
                 }
             });
@@ -239,9 +285,7 @@ impl DbLeaderElection {
             return false;
         }
         let states = self.inner.states.lock().expect("states lock");
-        states
-            .get(role)
-            .is_some_and(|s| s.is_leader.load(Ordering::SeqCst))
+        states.get(role).is_some_and(|s| s.leads_at(Instant::now()))
     }
 
     /// The last observed holder of `role`, if any.
@@ -287,7 +331,7 @@ impl DbLeaderElection {
         for (role, state) in &states {
             // Release even when not currently flagged leader — an in-flight poll may
             // have just acquired without flipping the flag yet.
-            let was_leader = state.is_leader.swap(false, Ordering::SeqCst);
+            let was_leader = state.set_leads_until(None);
             match self.inner.store.release(role, &self.inner.identity).await {
                 Ok(()) => {
                     if was_leader {
@@ -313,14 +357,18 @@ async fn poll_once(inner: &Inner, role: &str, state: &RoleState) {
     if inner.closed.load(Ordering::SeqCst) {
         return;
     }
-    match inner
-        .store
-        .try_acquire(role, &inner.identity, inner.ttl)
-        .await
-    {
+    // Noted before the statement is sent, so that this engine's end of the lease is never
+    // after the one the store writes.
+    let sent = Instant::now();
+    let acquired = answered(
+        inner.poll_interval,
+        inner.store.try_acquire(role, &inner.identity, inner.ttl),
+    )
+    .await;
+    match acquired {
         Ok(true) => {
             *state.current_holder.lock().expect("holder lock") = Some(inner.identity.clone());
-            let was_leader = state.is_leader.swap(true, Ordering::SeqCst);
+            let was_leader = state.set_leads_until(Some(sent + inner.ttl));
             if !was_leader {
                 info!(
                     role = %role,
@@ -330,11 +378,14 @@ async fn poll_once(inner: &Inner, role: &str, state: &RoleState) {
             }
         }
         Ok(false) => {
-            let holder: Option<String> = inner.store.current_holder(role).await.unwrap_or_default();
+            let was_leader = state.set_leads_until(None);
+            let holder: Option<String> =
+                answered(inner.poll_interval, inner.store.current_holder(role))
+                    .await
+                    .unwrap_or_default();
             if let Some(h) = &holder {
                 *state.current_holder.lock().expect("holder lock") = Some(h.clone());
             }
-            let was_leader = state.is_leader.swap(false, Ordering::SeqCst);
             if was_leader {
                 warn!(
                     role = %role,
@@ -343,10 +394,18 @@ async fn poll_once(inner: &Inner, role: &str, state: &RoleState) {
                     "SUTRA.LEADERSHIP.DB.LOST"
                 );
             }
+            let left = answered(inner.poll_interval, inner.store.remaining(role))
+                .await
+                .unwrap_or_default();
+            if let Some(left) = left.filter(|left| *left < inner.poll_interval) {
+                *state.lease_end.lock().expect("end lock") =
+                    Some(tokio::time::Instant::now() + left);
+                state.refused.notify_one();
+            }
         }
         Err(e) => {
             // Transient store failure — treat as non-leader for safety; next poll retries.
-            state.is_leader.store(false, Ordering::SeqCst);
+            state.set_leads_until(None);
             warn!(
                 role = %role,
                 identity = %inner.identity,
@@ -357,8 +416,17 @@ async fn poll_once(inner: &Inner, role: &str, state: &RoleState) {
     }
 }
 
-/// Identity precedence: explicit override → `HOSTNAME` env →
-/// random fallback.
+/// The answer of a store call, or an error when none comes within `limit`. The call is
+/// dropped then.
+async fn answered<T>(limit: Duration, call: BoxFuture<'_, Result<T, String>>) -> Result<T, String> {
+    tokio::time::timeout(limit, call)
+        .await
+        .unwrap_or_else(|_| Err(format!("no answer within {limit:?}")))
+}
+
+/// Identity precedence: explicit override → the process's [`sutra_channels::replica_id`].
+/// Never the host name alone, which two processes can share: the lease table would take them
+/// for one holder. An engine of a process that runs several passes its own replica id.
 fn resolve_identity(overridden: Option<String>) -> String {
     if let Some(id) = overridden {
         let trimmed = id.trim().to_string();
@@ -366,12 +434,7 @@ fn resolve_identity(overridden: Option<String>) -> String {
             return trimmed;
         }
     }
-    if let Ok(host) = std::env::var("HOSTNAME") {
-        if !host.trim().is_empty() {
-            return host;
-        }
-    }
-    format!("db-{}", uuid::Uuid::new_v4())
+    sutra_channels::replica_id().to_string()
 }
 
 /// The channel-consumer gating posture the wiring hands to broker sources: DB-lease
@@ -397,7 +460,8 @@ impl ChannelLeadership {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicU32;
-    use std::time::Instant;
+
+    use sutra_channels::EngineScope;
 
     use super::*;
 
@@ -583,6 +647,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_engines_of_one_host_do_not_both_lead() {
+        let store = Arc::new(InMemoryLeases::default());
+        // Both engines run on one host and share the lease table.
+        let scopes = [EngineScope::start(), EngineScope::start()];
+        let [first, second] = scopes
+            .each_ref()
+            .map(|scope| elector(Arc::clone(&store), scope.replica_id()));
+        let (a, b) = (first.gate("timer-leader"), second.gate("timer-leader"));
+        first.poll_now("timer-leader").await;
+        second.poll_now("timer-leader").await;
+
+        assert_eq!(
+            [a.is_leading(), b.is_leading()],
+            [true, false],
+            "exactly one of two engines over one lease table leads"
+        );
+        first.release_all().await;
+        second.release_all().await;
+    }
+
+    #[test]
+    fn a_lease_ends_by_itself() {
+        let state = RoleState::new();
+        let end = Instant::now() + Duration::from_secs(30);
+        assert!(!state.leads_at(end), "a follower does not lead");
+        state.set_leads_until(Some(end));
+        assert!(state.leads_at(end - Duration::from_nanos(1)));
+        assert!(!state.leads_at(end));
+    }
+
+    /// A lease another engine holds for a short while yet.
+    struct EndingLease {
+        end: Instant,
+    }
+
+    impl LeaseHandle for EndingLease {
+        fn try_acquire<'a>(
+            &'a self,
+            _name: &'a str,
+            _holder: &'a str,
+            _ttl: Duration,
+        ) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async move { Ok(Instant::now() >= self.end) })
+        }
+
+        fn current_holder<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> BoxFuture<'a, Result<Option<String>, String>> {
+            Box::pin(async { Ok(Some("replica-B".to_string())) })
+        }
+
+        fn release<'a>(
+            &'a self,
+            _name: &'a str,
+            _holder: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn remaining<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> BoxFuture<'a, Result<Option<Duration>, String>> {
+            Box::pin(async move { Ok(Some(self.end.saturating_duration_since(Instant::now()))) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follower_polls_when_the_lease_ends() {
+        let store = Arc::new(EndingLease {
+            end: Instant::now() + Duration::from_millis(200),
+        });
+        let election = DbLeaderElection::new(
+            store,
+            Some("replica-A".to_string()),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("valid timings");
+        let gate = election.gate("timer-leader");
+        election.poll_now("timer-leader").await;
+        assert!(!gate.is_leading(), "refused while the other lease runs");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !gate.is_leading() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gate.is_leading(), "polled at the end of the lease");
+        election.release_all().await;
+    }
+
+    #[tokio::test]
     async fn multiple_roles_are_elected_independently() {
         let store = Arc::new(InMemoryLeases::default());
         store.seed("stuck-scanner", "replica-B", Duration::from_secs(300));
@@ -698,6 +856,86 @@ mod tests {
             handle,
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_default_identity_is_the_replica_id() {
+        let election = DbLeaderElection::with_defaults(
+            Arc::new(InMemoryLeases::default()),
+            None,
+            tokio::runtime::Handle::current(),
+        );
+        assert_eq!(election.identity(), sutra_channels::replica_id());
+        election.release_all().await;
+    }
+
+    /// Grants the first acquire, then leaves every further one unanswered until `answers`.
+    #[derive(Default)]
+    struct HangingLeases {
+        granted: AtomicBool,
+        answers: AtomicBool,
+    }
+
+    impl LeaseHandle for HangingLeases {
+        fn try_acquire<'a>(
+            &'a self,
+            _name: &'a str,
+            _holder: &'a str,
+            _ttl: Duration,
+        ) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async move {
+                if self.granted.swap(true, Ordering::SeqCst) && !self.answers.load(Ordering::SeqCst)
+                {
+                    std::future::pending::<()>().await;
+                }
+                Ok(true)
+            })
+        }
+
+        fn current_holder<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> BoxFuture<'a, Result<Option<String>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn release<'a>(
+            &'a self,
+            _name: &'a str,
+            _holder: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leader_whose_renewal_hangs_stops_leading() {
+        let store = Arc::new(HangingLeases::default());
+        let election = DbLeaderElection::new(
+            Arc::clone(&store) as Arc<dyn LeaseHandle>,
+            Some("replica-A".to_string()),
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("valid timings");
+        let gate = election.gate("timer-leader");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(gate.is_leading(), "the first poll is granted");
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            !gate.is_leading(),
+            "the lease has ended while its renewal hangs"
+        );
+
+        store.answers.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !gate.is_leading() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gate.is_leading(), "leads again once the store answers");
+        election.release_all().await;
     }
 
     #[tokio::test]

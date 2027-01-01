@@ -45,7 +45,14 @@
 #                store, a database of its own on the same cluster (`<q:audit capture="$AUDIT"/>` +
 #                SUTRA_AUDIT_SQL_URL, spool under the work dir); the block then also reports
 #                the audit rows written and how long the journal took to catch up after the last
-#                settle (the SQL sink writes behind execution, so a slow sink shows up as lag)
+#                settle (the SQL sink writes behind execution, so a slow sink shows up as lag).
+#                It also reports the rows waiting in the engine database's hand-over table 2 s
+#                after the last settle (any row fails the run) and how many records of the
+#                journal were handed over by that table and how many came by the spool
+#   AUDIT_STORE_DIR  put the audit database on a PostgreSQL server of its own whose data lies in a new
+#                folder under this one (another disk, or memory), instead of the engine's server
+#   AUDIT_HELD=1 hold the lock of the store over the measured run, so that steps insert into the
+#                hand-over table and nothing is shipped (the run then ends with 1: rows wait)
 #   KEEP=1       leave the cluster and engine running after the run (prints how to stop them)
 #   OUT          write the markdown block to this file as well as stdout
 #   PG_EXTRA_CONF  extra postgresql.conf lines (e.g. "session_preload_libraries = 'auto_explain'")
@@ -124,6 +131,8 @@ cleanup() {
     [ -n "$SINK_PID" ] && kill "$SINK_PID" 2>/dev/null && wait "$SINK_PID" 2>/dev/null
     [ -n "${SLOW_SINK_PID:-}" ] && kill "$SLOW_SINK_PID" 2>/dev/null && wait "$SLOW_SINK_PID" 2>/dev/null
     [ -f "$PGDATA/postmaster.pid" ] && "$PG_BIN_DIR/pg_ctl" -D "$PGDATA" -m fast stop >/dev/null 2>&1
+    [ -n "${HELD_PID:-}" ] && kill "$HELD_PID" 2>/dev/null
+    [ -n "${A_DATA:-}" ] && { "$PG_BIN_DIR/pg_ctl" -D "$A_DATA" -m fast stop >/dev/null 2>&1; rm -rf "$A_DATA"; }
     [ -n "${PG_LOG_OUT:-}" ] && [ -f "$WORK/pg.log" ] && cp "$WORK/pg.log" "$PG_LOG_OUT"
     rm -rf "$WORK"
 }
@@ -163,6 +172,17 @@ EOF
 PSQL=(psql -h 127.0.0.1 -p "$PG_PORT" -U sutra -X -q -t -A)
 "${PSQL[@]}" -d postgres -c "CREATE DATABASE sutra" -c "CREATE DATABASE relaydata" -c "CREATE DATABASE sutra_audit" || die "createdb failed"
 "${PSQL[@]}" -d sutra -c "CREATE EXTENSION pg_stat_statements" || die "pg_stat_statements unavailable"
+
+A_PORT="$PG_PORT"
+if [ -n "${AUDIT_STORE_DIR:-}" ]; then
+    A_DATA="$(mktemp -d "$AUDIT_STORE_DIR/relay-audit-pg.XXXXXX")"
+    A_PORT="$(free_port)"
+    "$PG_BIN_DIR/initdb" -D "$A_DATA" -U sutra --auth=trust >"$WORK/initdb-audit.log" 2>&1 || die "initdb of the audit server failed"
+    sed "s/^port = .*/port = $A_PORT/" "$PGDATA/postgresql.conf" >"$A_DATA/postgresql.conf"
+    "$PG_BIN_DIR/pg_ctl" -D "$A_DATA" -l "$WORK/pg-audit.log" -w start >/dev/null || die "the audit server did not start"
+    psql -h 127.0.0.1 -p "$A_PORT" -U sutra -X -q -d postgres -c "CREATE DATABASE sutra_audit" || die "createdb failed"
+fi
+A_PSQL=(psql -h 127.0.0.1 -p "$A_PORT" -U sutra -X -q -t -A -d sutra_audit)
 
 # ---- 2. the sink --------------------------------------------------------------------------------
 SINK_BIN="$SCRIPT_DIR/sink/target/release/sutra-load-sink"
@@ -216,7 +236,7 @@ open(path, "w").write(out)
 PY
     done
     # Audit goes to its own database (never the engine's), through the spool in the work dir.
-    ENGINE_ENV="SUTRA_AUDIT_SQL_URL=postgres://sutra:sutra@127.0.0.1:$PG_PORT/sutra_audit SUTRA_AUDIT_SPOOL_DIR=$WORK/audit-spool $ENGINE_ENV"
+    ENGINE_ENV="SUTRA_AUDIT_SQL_URL=postgres://sutra:sutra@127.0.0.1:$A_PORT/sutra_audit SUTRA_AUDIT_SPOOL_DIR=$WORK/audit-spool $ENGINE_ENV"
 fi
 "$SUTRA_CLI" package "$PKG_SRC" --out "$WORK/deployments" >"$WORK/package.log" 2>&1 \
     || die "packaging failed ($WORK/package.log)"
@@ -359,7 +379,15 @@ if [ -n "${PERF_DIR:-}" ]; then
     perf record -F 499 -g -p "$PG_PIDS" -o "$PERF_DIR/postgres.perf.data" >"$PERF_DIR/postgres.perf.log" 2>&1 &
     PERF_PIDS+=($!)
 fi
-[ -n "${AUDIT:-}" ] && A_BASE="$("${PSQL[@]}" -d sutra_audit -c "SELECT count(*) FROM audit_event")"
+[ -n "${AUDIT:-}" ] && A_BASE="$("${A_PSQL[@]}" -c "SELECT count(*) FROM audit_event")"
+if [ -n "${AUDIT_HELD:-}" ]; then
+    # The session waits between its statements: one long statement would hold a snapshot, and with
+    # it the dead rows of every table.
+    { echo "SELECT pg_advisory_lock(hashtextextended('audit_hand_over:sql', 0));"; while sleep 1; do echo; done; } \
+        | psql -h 127.0.0.1 -p "$PG_PORT" -U sutra -X -q -d sutra >/dev/null 2>&1 &
+    HELD_PID=$!
+    sleep 1
+fi
 log "measured run ${RATE}/s x $DURATION"
 run_k6 "$RATE" "$DURATION" run "$K6DIR/run.json"
 SENT="$(jq -r '.metrics.iterations.count // 0' "$K6DIR/run.json")"
@@ -368,8 +396,14 @@ AUDIT_LINE=""
 if [ -n "${AUDIT:-}" ]; then
     # The SQL sink writes behind execution: count the journal at the last settle, then wait until
     # it stops growing (3 s without a new row) to see how far behind it ran.
-    audit_rows() { "${PSQL[@]}" -d sutra_audit -c "SELECT count(*) FROM audit_event"; }
+    audit_rows() { "${A_PSQL[@]}" -c "SELECT count(*) FROM audit_event"; }
     A_SETTLED="$(audit_rows)"; A_T0="$(date +%s.%N)"; a_last="$A_SETTLED"; a_idle=0; a_lastgrow="$A_T0"
+    # Rows of the hand-over table that still wait 2 s after the last settle.
+    sleep 2
+    H_ROWS=""
+    if [ "$("${PSQL[@]}" -d sutra -c "SELECT to_regclass('audit_hand_over') IS NOT NULL")" = t ]; then
+        H_ROWS="$("${PSQL[@]}" -d sutra -c "SELECT count(*) FROM audit_hand_over")"
+    fi
     while [ "$a_idle" -lt 3 ]; do
         sleep 1
         a_now="$(audit_rows)"
@@ -383,6 +417,17 @@ behind = int(final) - int(at_settle)
 print(f"Audit (capture={level}): {rows} rows over the run ({rows / max(int(sent), 1):.1f} per order), "
       f"{behind} still unwritten at the last settle, journal caught up {float(t1) - float(t0):.1f} s after it")
 ' "$AUDIT" "$A_BASE" "$A_SETTLED" "$a_last" "$A_T0" "$a_lastgrow" "$SENT")"
+    if [ -n "$H_ROWS" ]; then
+        # A handed-over record is named by its attempt and number, a spooled one otherwise.
+        read -r H_HANDED H_SPOOLED < <("${A_PSQL[@]}" -F ' ' -c "SELECT
+            count(*) FILTER (WHERE spool_ref = attempt_id || ':' || seq),
+            count(*) FILTER (WHERE spool_ref IS DISTINCT FROM attempt_id || ':' || seq)
+            FROM audit_event WHERE attempt_id IS NOT NULL")
+        HAND_OVER_LINE="Hand-over: $H_ROWS rows waiting 2 s after the last settle; $H_HANDED records handed over, $H_SPOOLED spooled"
+    else
+        HAND_OVER_LINE="Hand-over: the engine database has no hand-over table"
+    fi
+    AUDIT_LINE="$AUDIT_LINE"$'\n'"$HAND_OVER_LINE"
 fi
 
 for pid in "${PERF_PIDS[@]}"; do kill -INT "$pid" 2>/dev/null; done
@@ -457,6 +502,10 @@ fi
 
 if [ "$SETTLED" -lt "$SENT" ] || [ "$DUPS" -ne 0 ]; then
     log "settled $SETTLED of $SENT, $DUPS duplicates"
+    exit 1
+fi
+if [ -n "${H_ROWS:-}" ] && [ "$H_ROWS" -gt 0 ]; then
+    log "$H_ROWS rows waiting in the hand-over table 2 s after the last settle"
     exit 1
 fi
 exit 0

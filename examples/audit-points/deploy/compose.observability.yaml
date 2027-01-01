@@ -1,0 +1,12 @@
+# An observability environment as the only audit store: the stack of deploy/observability, started
+# before this one. The engine joins its network.
+services:
+  engine:
+    environment:
+      SUTRA_AUDIT_OTEL_ENDPOINT: http://observability:4317
+    networks: [default, observability]
+
+networks:
+  observability:
+    external: true
+    name: ${OBSERVABILITY_NETWORK:-sutra-observability_default}

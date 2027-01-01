@@ -1,7 +1,10 @@
 //! Named object stores: the stores the engine configuration declares
-//! (`sutra.object-stores.<name>.*`), installed once at boot and looked up by name (an `llm`
-//! channel's `llm.media-store`) or by the URI a media reference carries (erasure and retention
-//! deleting a recording).
+//! (`sutra.object-stores.<name>.*`), looked up by name (an `llm` channel's `llm.media-store`) or
+//! by the URI a media reference carries (erasure and retention deleting a recording).
+//!
+//! Each engine owns an [`ObjectStores`] of its configuration. The process also has one set, the
+//! stores of the engine that started last, for code built outside this workspace; an engine and
+//! the transports of this workspace use the engine's set.
 //!
 //! A [`NamedStore`] holds the store, its location, and — for sealed objects — the
 //! key-encryption key the objects were sealed under, so a reader gets the plaintext back after
@@ -271,58 +274,106 @@ impl NamedStore {
 
 type Stores = BTreeMap<String, Arc<NamedStore>>;
 
-fn installed() -> &'static RwLock<Arc<Stores>> {
-    static STORES: std::sync::OnceLock<RwLock<Arc<Stores>>> = std::sync::OnceLock::new();
-    STORES.get_or_init(|| RwLock::new(Arc::new(BTreeMap::new())))
+/// A set of named stores. A clone shares the set: a store registered through one is found
+/// through the other.
+#[derive(Clone, Default)]
+pub struct ObjectStores {
+    stores: Arc<RwLock<Arc<Stores>>>,
+}
+
+impl fmt::Debug for ObjectStores {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ObjectStores").field(&self.names()).finish()
+    }
+}
+
+impl ObjectStores {
+    pub fn new(stores: Vec<NamedStore>) -> ObjectStores {
+        let map: Stores = stores
+            .into_iter()
+            .map(|s| (s.name.clone(), Arc::new(s)))
+            .collect();
+        ObjectStores {
+            stores: Arc::new(RwLock::new(Arc::new(map))),
+        }
+    }
+
+    /// The stores held at this moment.
+    fn held(&self) -> Arc<Stores> {
+        Arc::clone(&self.stores.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn hold(&self, stores: Arc<Stores>) {
+        *self.stores.write().unwrap_or_else(|e| e.into_inner()) = stores;
+    }
+
+    /// Add (or replace) one store, keeping the others.
+    pub fn register(&self, store: NamedStore) {
+        let mut guard = self.stores.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = (**guard).clone();
+        map.insert(store.name.clone(), Arc::new(store));
+        *guard = Arc::new(map);
+    }
+
+    /// The store configured under `name`.
+    pub fn named(&self, name: &str) -> Option<Arc<NamedStore>> {
+        self.held().get(name).cloned()
+    }
+
+    /// The configured store names.
+    pub fn names(&self) -> Vec<String> {
+        self.held().keys().cloned().collect()
+    }
+
+    /// The configured store `uri` lies in — the one with the longest matching prefix — and the
+    /// parsed reference.
+    pub fn for_uri(&self, uri: &str) -> Option<(Arc<NamedStore>, ObjectRef)> {
+        let reference = ObjectRef::parse(uri).ok()?;
+        self.held()
+            .values()
+            .filter(|s| s.relative_key(&reference).is_some())
+            .max_by_key(|s| s.location.prefix.len())
+            .cloned()
+            .map(|s| (s, reference))
+    }
+}
+
+/// The process's set: the stores of the engine that started last, for code built outside this
+/// workspace; an engine and the transports of this workspace use the engine's set.
+fn installed() -> &'static ObjectStores {
+    static STORES: std::sync::OnceLock<ObjectStores> = std::sync::OnceLock::new();
+    STORES.get_or_init(ObjectStores::default)
 }
 
 /// Install the configured stores (boot), replacing any earlier set.
 pub fn install(stores: Vec<NamedStore>) {
-    let map = stores
-        .into_iter()
-        .map(|s| (s.name.clone(), Arc::new(s)))
-        .collect();
-    *installed().write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
+    install_set(&ObjectStores::new(stores));
+}
+
+/// Make the process's set hold the stores that `stores` holds at this moment.
+pub fn install_set(stores: &ObjectStores) {
+    installed().hold(stores.held());
 }
 
 /// Add (or replace) one store, keeping the others.
 pub fn register(store: NamedStore) {
-    let mut guard = installed().write().unwrap_or_else(|e| e.into_inner());
-    let mut map = (**guard).clone();
-    map.insert(store.name.clone(), Arc::new(store));
-    *guard = Arc::new(map);
+    installed().register(store);
 }
 
 /// The store configured under `name`.
 pub fn named(name: &str) -> Option<Arc<NamedStore>> {
-    installed()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(name)
-        .cloned()
+    installed().named(name)
 }
 
 /// The configured store names.
 pub fn names() -> Vec<String> {
-    installed()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .keys()
-        .cloned()
-        .collect()
+    installed().names()
 }
 
 /// The configured store `uri` lies in — the one with the longest matching prefix — and the
 /// parsed reference.
 pub fn for_uri(uri: &str) -> Option<(Arc<NamedStore>, ObjectRef)> {
-    let reference = ObjectRef::parse(uri).ok()?;
-    let stores = Arc::clone(&installed().read().unwrap_or_else(|e| e.into_inner()));
-    stores
-        .values()
-        .filter(|s| s.relative_key(&reference).is_some())
-        .max_by_key(|s| s.location.prefix.len())
-        .cloned()
-        .map(|s| (s, reference))
+    installed().for_uri(uri)
 }
 
 #[cfg(test)]
@@ -417,5 +468,21 @@ mod tests {
             "registry-outer"
         );
         assert!(for_uri("memory://registry-unknown/x.wav").is_none());
+    }
+
+    #[test]
+    fn two_sets_share_nothing() {
+        let (store, _) = memory("rec", "memory://registry-set/calls", None);
+        let (first, second) = (ObjectStores::default(), ObjectStores::default());
+        let clone = first.clone();
+        first.register(store);
+        let uri = "memory://registry-set/calls/x.wav";
+        for set in [&first, &clone] {
+            assert!(set.named("rec").is_some());
+            assert!(set.for_uri(uri).is_some());
+        }
+        assert!(second.named("rec").is_none());
+        assert!(second.for_uri(uri).is_none());
+        assert!(named("rec").is_none(), "nor in the process's set");
     }
 }

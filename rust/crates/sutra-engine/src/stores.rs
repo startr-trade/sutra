@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use sutra_datastore::{
@@ -22,10 +23,12 @@ use sutra_datastore::{
 };
 use sutra_executor::variables::{feel_to_json, json_to_feel};
 use sutra_executor::{
-    CoverageFragment, CoverageMetricStore, CoverageMetrics, DataStore, DataStoreTx,
+    CoverageCycle, CoverageFragment, CoverageMetricStore, CoverageMetrics, DataStore, DataStoreTx,
     StoreAggregateCell, StoreAggregateValue, StoreError, StoreKeyQuery, StoreQueryResult,
 };
 use sutra_feel::FeelValue;
+
+use crate::assembly::StoreBackend;
 
 /// Map a durable-store backend failure to the executor SPI's typed error (fail-closed).
 /// A coded backend failure keeps its code, so the instance (or the dead letter) is attributed to
@@ -286,6 +289,27 @@ macro_rules! async_dialect_store {
                 r.map_err(to_store_err)
             }
 
+            async fn savepoint(&self, level: u32) -> Result<(), StoreError> {
+                let mut tx = self.tx.borrow_mut().take().ok_or_else(|| self.released())?;
+                let r = tx.savepoint(level).await;
+                *self.tx.borrow_mut() = Some(tx);
+                r.map_err(to_store_err)
+            }
+
+            async fn rollback_to_savepoint(&self, level: u32) -> Result<(), StoreError> {
+                let mut tx = self.tx.borrow_mut().take().ok_or_else(|| self.released())?;
+                let r = tx.rollback_to_savepoint(level).await;
+                *self.tx.borrow_mut() = Some(tx);
+                r.map_err(to_store_err)
+            }
+
+            async fn release_savepoint(&self, level: u32) -> Result<(), StoreError> {
+                let mut tx = self.tx.borrow_mut().take().ok_or_else(|| self.released())?;
+                let r = tx.release_savepoint(level).await;
+                *self.tx.borrow_mut() = Some(tx);
+                r.map_err(to_store_err)
+            }
+
             async fn commit(&self) -> Result<(), StoreError> {
                 let tx = self.tx.borrow_mut().take().ok_or_else(|| self.released())?;
                 tx.commit().await.map_err(to_store_err)
@@ -384,6 +408,30 @@ impl DeclaredCoverageStores {
             .map_err(to_metric_err)?;
         Ok(store.in_cycle(cycle.as_deref()))
     }
+
+    /// The store addressing the rows an instance of `cycle` marks, whether or not that cycle is
+    /// still the active one.
+    async fn instance_scope(
+        &self,
+        deployment_id: &str,
+        cycle: &CoverageCycle,
+    ) -> Result<CoverageStore, StoreError> {
+        Ok(match cycle {
+            CoverageCycle::Unknown => self.active_scope(deployment_id).await?,
+            CoverageCycle::None => self.resolve(deployment_id)?.in_cycle(None),
+            CoverageCycle::Label(label) => self.resolve(deployment_id)?.in_cycle(Some(label)),
+        })
+    }
+}
+
+fn to_fragment_row(fragment: &CoverageFragment) -> CoverageFragmentRow {
+    CoverageFragmentRow {
+        route_urn: fragment.route_urn.clone(),
+        segment_process: fragment.segment_process.clone(),
+        instance_id: fragment.instance_id.clone(),
+        business_key: fragment.business_key.clone(),
+        trace_id: fragment.trace_id.clone(),
+    }
 }
 
 impl Default for DeclaredCoverageStores {
@@ -448,16 +496,54 @@ impl CoverageMetricStore for DeclaredCoverageStores {
         deployment_id: &str,
         fragment: &CoverageFragment,
     ) -> Result<(), StoreError> {
-        let row = CoverageFragmentRow {
-            route_urn: fragment.route_urn.clone(),
-            segment_process: fragment.segment_process.clone(),
-            instance_id: fragment.instance_id.clone(),
-            business_key: fragment.business_key.clone(),
-            trace_id: fragment.trace_id.clone(),
-        };
-        self.active_scope(deployment_id)
+        self.write_fragment_in(deployment_id, &CoverageCycle::Unknown, fragment)
+            .await
+    }
+
+    fn keeps_coverage(&self, deployment_id: &str) -> bool {
+        self.by_deployment.contains_key(deployment_id)
+    }
+
+    async fn active_cycle(&self, deployment_id: &str) -> Result<Option<String>, StoreError> {
+        self.resolve(deployment_id)?
+            .active_cycle(deployment_id)
+            .await
+            .map_err(to_metric_err)
+    }
+
+    async fn cycle_is_declared(
+        &self,
+        deployment_id: &str,
+        label: &str,
+    ) -> Result<bool, StoreError> {
+        self.resolve(deployment_id)?
+            .cycle_is_declared(deployment_id, label)
+            .await
+            .map_err(to_metric_err)
+    }
+
+    async fn mark_path_covered_in(
+        &self,
+        deployment_id: &str,
+        cycle: &CoverageCycle,
+        path_urn: &str,
+    ) -> Result<bool, StoreError> {
+        self.instance_scope(deployment_id, cycle)
             .await?
-            .write_fragment(deployment_id, &row)
+            .mark_path_covered(deployment_id, path_urn)
+            .await
+            .map_err(to_metric_err)
+    }
+
+    async fn write_fragment_in(
+        &self,
+        deployment_id: &str,
+        cycle: &CoverageCycle,
+        fragment: &CoverageFragment,
+    ) -> Result<(), StoreError> {
+        self.instance_scope(deployment_id, cycle)
+            .await?
+            .write_fragment(deployment_id, &to_fragment_row(fragment))
             .await
             .map_err(to_metric_err)
     }
@@ -509,8 +595,8 @@ impl CoverageMetricStore for DeclaredCoverageStores {
 
 // ---- the opt-in read cache (`datastores.yaml` `cache:`, 0.6.5) ------------------------------
 
-/// One store's cache, shared by every lane of the process (keyed by deployment + store name in
-/// [`shared_cache`]), so a write through any lane invalidates the key for all of them.
+/// One store's cache, shared by every lane of one engine (keyed by deployment + store name in
+/// [`StoreCaches`]), so a write through any lane invalidates the key for all of them.
 pub struct StoreCache {
     config: sutra_datastore::CacheConfig,
     /// key → (revision, value as JSON, when it was last read or revalidated).
@@ -596,26 +682,39 @@ impl StoreCache {
     }
 }
 
-/// The process-wide cache of one deployment's store — every lane's [`CachedStore`] for the
-/// same `(deployment, store)` shares it, so an invalidation is seen by all of them.
-pub fn shared_cache(
-    deployment: &str,
-    store: &str,
-    config: sutra_datastore::CacheConfig,
-) -> std::sync::Arc<StoreCache> {
-    type Registry = std::sync::Mutex<HashMap<String, std::sync::Arc<StoreCache>>>;
-    static CACHES: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
-    let mut caches = CACHES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let entry = caches
-        .entry(format!("{deployment}/{store}"))
-        .or_insert_with(|| std::sync::Arc::new(StoreCache::new(config)));
-    if entry.config != config {
-        *entry = std::sync::Arc::new(StoreCache::new(config));
+/// The read caches of one engine, by deployment and store name.
+#[derive(Default)]
+pub struct StoreCaches {
+    caches: std::sync::Mutex<HashMap<(String, String), std::sync::Arc<StoreCache>>>,
+}
+
+impl StoreCaches {
+    /// The cache of one deployment's store — every lane's [`CachedStore`] for the same
+    /// `(deployment, store)` shares it, so an invalidation is seen by all of them. A changed
+    /// `config` starts an empty cache.
+    pub fn cache(
+        &self,
+        deployment: &str,
+        store: &str,
+        config: sutra_datastore::CacheConfig,
+    ) -> std::sync::Arc<StoreCache> {
+        let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = caches
+            .entry((deployment.to_string(), store.to_string()))
+            .or_insert_with(|| std::sync::Arc::new(StoreCache::new(config)));
+        if entry.config != config {
+            *entry = std::sync::Arc::new(StoreCache::new(config));
+        }
+        std::sync::Arc::clone(entry)
     }
-    std::sync::Arc::clone(entry)
+
+    /// Drop the caches of every deployment `keep` refuses.
+    pub fn retain(&self, keep: impl Fn(&str) -> bool) {
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(deployment, _), _| keep(deployment));
+    }
 }
 
 /// A [`DataStore`] with the opt-in read cache in front of it.
@@ -784,6 +883,19 @@ impl DataStoreTx for CachedTx {
         self.inner.delete_if_revision(key, expected_rev).await
     }
 
+    async fn savepoint(&self, level: u32) -> Result<(), StoreError> {
+        self.inner.savepoint(level).await
+    }
+
+    /// The keys written since the savepoint stay listed, so they are invalidated at the end.
+    async fn rollback_to_savepoint(&self, level: u32) -> Result<(), StoreError> {
+        self.inner.rollback_to_savepoint(level).await
+    }
+
+    async fn release_savepoint(&self, level: u32) -> Result<(), StoreError> {
+        self.inner.release_savepoint(level).await
+    }
+
     async fn commit(&self) -> Result<(), StoreError> {
         let result = self.inner.commit().await;
         self.end();
@@ -794,6 +906,52 @@ impl DataStoreTx for CachedTx {
         let result = self.inner.rollback().await;
         self.end();
         result
+    }
+}
+
+// ---- the pools of the served stores --------------------------------------------------------
+
+#[derive(Default)]
+struct ServedStores {
+    stores: Vec<StoreBackend>,
+    coverage: Vec<CoverageStore>,
+}
+
+/// The data stores and coverage stores the engine's lanes are built over, so that the stop can
+/// close their connections.
+#[derive(Default)]
+pub(crate) struct ServedStorePools(Mutex<ServedStores>);
+
+impl ServedStorePools {
+    fn served(&self) -> std::sync::MutexGuard<'_, ServedStores> {
+        // The content is replaced whole, so a poisoned lock holds a whole one.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The stores the latest build serves, in place of those of the builds before it.
+    pub(crate) fn serve(&self, stores: Vec<StoreBackend>, coverage: Vec<CoverageStore>) {
+        *self.served() = ServedStores { stores, coverage };
+    }
+
+    /// Close every served store, all at once.
+    pub(crate) async fn close(&self) {
+        let served = std::mem::take(&mut *self.served());
+        let mut closing = tokio::task::JoinSet::new();
+        for store in served.stores {
+            closing.spawn(async move {
+                match store {
+                    StoreBackend::Pg(s) => s.close().await,
+                    StoreBackend::Mysql(s) => s.close().await,
+                    StoreBackend::Mssql(s) => s.close().await,
+                }
+            });
+        }
+        for store in served.coverage {
+            closing.spawn(async move { store.close().await });
+        }
+        while closing.join_next().await.is_some() {}
     }
 }
 
@@ -867,13 +1025,50 @@ mod cache_tests {
         };
         let store = CachedStore::new(
             Rc::clone(&counting) as Rc<dyn DataStore>,
-            shared_cache("dep-cache-test", name, config),
+            StoreCaches::default().cache("dep-cache-test", name, config),
         );
         (counting, store, backing)
     }
 
     fn s(v: &str) -> FeelValue {
         FeelValue::String(v.to_string())
+    }
+
+    /// Two engines of one process hold a cache each for the same deployment and store.
+    #[test]
+    fn two_engines_keep_their_own_read_caches() {
+        let config = sutra_datastore::CacheConfig {
+            enabled: true,
+            max_entries: 2,
+            ttl: std::time::Duration::ZERO,
+        };
+        let (a, b) = (StoreCaches::default(), StoreCaches::default());
+        let first = a.cache("dep-two-engines", "ref", config);
+        let second = b.cache("dep-two-engines", "ref", config);
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &a.cache("dep-two-engines", "ref", config)
+        ));
+    }
+
+    /// The cache of a retired deployment is let go; the others stay as they are.
+    #[test]
+    fn a_flip_drops_the_caches_of_retired_deployments() {
+        let config = sutra_datastore::CacheConfig {
+            enabled: true,
+            max_entries: 2,
+            ttl: std::time::Duration::ZERO,
+        };
+        let caches = StoreCaches::default();
+        let kept = caches.cache("dep-kept", "ref", config);
+        let retired = std::sync::Arc::downgrade(&caches.cache("dep-retired", "ref", config));
+        caches.retain(|deployment| deployment == "dep-kept");
+        assert!(std::sync::Arc::ptr_eq(
+            &kept,
+            &caches.cache("dep-kept", "ref", config)
+        ));
+        assert!(retired.upgrade().is_none(), "the retired cache is freed");
     }
 
     /// Default ttl 0: a cached key costs one revision check, and a write made behind the

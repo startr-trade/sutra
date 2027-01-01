@@ -529,7 +529,7 @@ async fn sink_publishes_with_the_frozen_wire_projection() {
 // source hands its per-delivery DeleteMessage callbacks through
 // `InboundIntake::deliver_deferred`, and the settle fires only when the instance's terminal
 // event settles the `DeferredAckRegistry` entry (the engine-side half — dispatch parks →
-// registry → listener bus — is `sutra-channels/tests/all/deferred_ack_test.rs`).
+// registry → dispatcher — is `sutra-channels/tests/all/deferred_ack_test.rs`).
 //
 // SQS-SPECIFIC: both held callbacks are a DeleteMessage. That is not a shortcut — it is
 // exactly what the settle-at-return path already does for `Ack` and `NackDrop` alike (SQS

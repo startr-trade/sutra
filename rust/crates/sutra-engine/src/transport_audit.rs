@@ -14,8 +14,9 @@ use std::sync::Arc;
 use sutra_bpmn::model::ProcessAudit;
 use sutra_bpmn::qbindings::AuditCapture;
 use sutra_channels::{
-    transport_audit_payload, AuditEvent, AuditSpoolSender, TransportAuditEvent,
-    TransportAuditJournal, TransportAuditOutcome, TransportAuditScope,
+    transport_audit_masked, transport_audit_payload, transport_audit_payload_clear, AuditEvent,
+    AuditSpoolSender, TransportAuditEvent, TransportAuditJournal, TransportAuditOutcome,
+    TransportAuditScope,
 };
 
 /// Where a deployment's deployment-level transport events go, and at what level.
@@ -145,7 +146,15 @@ impl EngineTransportAuditJournal {
         if capture == AuditCapture::None {
             return Err(TransportAuditOutcome::Suppressed);
         }
+        // While redaction is off the fields are recorded as the transport gave them.
+        let redaction_off = self.spool.redaction_off_for(&deployment_id);
+        let payload_json = if redaction_off {
+            transport_audit_payload_clear(capture, event)
+        } else {
+            transport_audit_payload(capture, event)
+        };
         Ok(AuditEvent {
+            redaction_off: redaction_off || event.clear_values,
             sink,
             deployment_id,
             tenant,
@@ -158,10 +167,12 @@ impl EngineTransportAuditJournal {
             node_id: event.node_id.clone(),
             diagnostic_code: event.diagnostic_code.clone(),
             diagnostic_json: event.diagnostic_json.clone(),
-            payload_json: transport_audit_payload(capture, event),
+            payload_json,
+            masked: transport_audit_masked(capture, event),
             // A transport event is about a delivery, not an instance pass: no alias keys.
             correlation: Default::default(),
             attempt: None,
+            ..Default::default()
         })
     }
 }
@@ -205,7 +216,7 @@ mod tests {
         spool.sender().barrier().await.unwrap();
         spool
             .reader(0)
-            .next_batch(1000, spool.durable_through())
+            .next_batch(1000, spool.durable_through(), usize::MAX)
             .unwrap()
             .into_iter()
             .map(|r| r.event)

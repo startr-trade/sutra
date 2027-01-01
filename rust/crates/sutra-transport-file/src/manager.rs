@@ -343,7 +343,7 @@ pub fn spawn_file_channels_with_intake(
         Some(pool) if inbound.iter().any(|d| singleton_of(d)) => {
             Some(Arc::new(DbLeaderElection::with_defaults(
                 Arc::new(PgLeaseHandle(PgLeaseStore::new(pool.clone()))),
-                None,
+                intake.lease_identity(),
                 handle.clone(),
             )))
         }

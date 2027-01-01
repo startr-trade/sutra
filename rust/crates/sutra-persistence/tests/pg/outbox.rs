@@ -721,3 +721,20 @@ async fn a_renewal_skips_a_locked_row_without_waiting_and_renews_the_rest() {
         .collect();
     assert!(due.is_empty(), "every row still leased at +45s: {due:?}");
 }
+
+/// The id the first row of a send step answers with is the transaction's own.
+#[ignore = "docker"]
+#[tokio::test]
+async fn the_first_row_answers_with_its_transaction() {
+    let pool = fresh_pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    let answered = PgOutboxStore::enqueue_answering_in(&mut tx, &entry(Uuid::new_v4()))
+        .await
+        .unwrap();
+    let current: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(answered, current);
+    tx.commit().await.unwrap();
+}

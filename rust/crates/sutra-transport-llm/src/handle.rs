@@ -1,5 +1,6 @@
-//! The channel handles this transport publishes to the provider SPI's channel registry
-//! ([`sutra_llm_spi::llm_channels`]), so another transport calls a model THROUGH an `llm`
+//! The channel handles this transport publishes to its engine's channel registry (the
+//! [`sutra_llm_spi::LlmChannelRegistry`] part of the engine's scope, and the process-wide
+//! [`sutra_llm_spi::llm_channels`]), so another transport calls a model THROUGH an `llm`
 //! channel of its deployment: the same candidate routing, fallback, `require:` filtering,
 //! concurrency limit and `sutra.llm.call` span as a process's channel call, with the media going
 //! from that transport to the provider directly.

@@ -316,6 +316,52 @@ mod tests {
         );
     }
 
+    /// Windows keeps these base names for devices, whatever the extension or case.
+    fn is_windows_reserved(name: &str) -> bool {
+        let base = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+        matches!(base.as_str(), "con" | "prn" | "aux" | "nul")
+            || matches!(
+                base.strip_prefix("com")
+                    .or_else(|| base.strip_prefix("lpt")),
+                Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+            )
+    }
+
+    /// A file or folder with a reserved name cannot be created on Windows, so a checkout or a test
+    /// fails there and nowhere else. Build output and nested checkouts are not walked.
+    #[test]
+    fn no_tracked_file_has_a_windows_reserved_name() {
+        fn walk(dir: &Path, seen: &mut usize, found: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).expect("read repository folder") {
+                let entry = entry.expect("dir entry");
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if matches!(
+                    name.as_str(),
+                    ".git" | ".claude" | "target" | "node_modules"
+                ) {
+                    continue;
+                }
+                *seen += 1;
+                if is_windows_reserved(&name) {
+                    found.push(entry.path());
+                }
+                if entry.file_type().expect("file type").is_dir() {
+                    walk(&entry.path(), seen, found);
+                }
+            }
+        }
+        for name in ["aux.bpmn", "NUL", "Com1.tar.gz", "lpt9.txt"] {
+            assert!(is_windows_reserved(name), "{name}");
+        }
+        for name in ["auxiliary.rs", "console.log", "com10", "lpt0", ".aux"] {
+            assert!(!is_windows_reserved(name), "{name}");
+        }
+        let (mut seen, mut found) = (0, Vec::new());
+        walk(&repo_root(), &mut seen, &mut found);
+        assert!(seen > 100, "the repository was walked");
+        assert!(found.is_empty(), "names Windows reserves: {found:?}");
+    }
+
     /// Guard: the gate is not silently a no-op — each gated crate's `src/` is present + scanned.
     /// `bpmn-svg` is published for other projects to use without the rest of this workspace: it
     /// has one third-party dependency, none from here, and nothing in its folder names the project.

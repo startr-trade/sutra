@@ -269,6 +269,7 @@ async fn boot(deployments_dir: PathBuf, datasource_url: String) -> RunningEngine
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: Default::default(),
     })
     .await
     .expect("engine boots")

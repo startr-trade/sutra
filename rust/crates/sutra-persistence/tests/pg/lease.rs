@@ -188,6 +188,31 @@ async fn current_on_unknown_is_empty() {
 
 #[ignore = "docker"]
 #[tokio::test]
+async fn what_remains_of_a_lease_is_told() {
+    let pool = fresh_pool().await;
+    let store = PgLeaseStore::new(pool.clone());
+    assert!(store
+        .try_acquire("timer-leader", "replica-1", TTL)
+        .await
+        .unwrap()
+        .is_some());
+
+    let fresh = store.remaining("timer-leader").await.unwrap().unwrap();
+    assert!(
+        fresh <= TTL && fresh > TTL - Duration::from_secs(5),
+        "{fresh:?}"
+    );
+
+    backdate_expiry(&pool, "timer-leader", 5.0).await;
+    assert_eq!(
+        store.remaining("timer-leader").await.unwrap(),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(store.remaining("never-acquired").await.unwrap(), None);
+}
+
+#[ignore = "docker"]
+#[tokio::test]
 async fn zero_ttl_rejected() {
     let pool = fresh_pool().await;
     let store = PgLeaseStore::new(pool);

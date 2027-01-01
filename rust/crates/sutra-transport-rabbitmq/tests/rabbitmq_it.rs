@@ -875,7 +875,7 @@ async fn inbound_apikey_drops_unauthorised_and_delivers_authorised() {
 // hands its per-delivery basic.ack / basic.nack(requeue=false) callbacks through
 // `InboundIntake::deliver_deferred`, and the settle fires only when the instance's
 // terminal event settles the `DeferredAckRegistry` entry (the engine-side half —
-// dispatch parks → registry → listener bus — is `sutra-channels/tests/all/deferred_ack_test.rs`).
+// dispatch parks → registry → dispatcher — is `sutra-channels/tests/all/deferred_ack_test.rs`).
 
 /// The engine-actor stand-in for the on-complete seam: registers each delivery's settle
 /// callbacks on a REAL [`DeferredAckRegistry`] under a synthetic instance id (exactly

@@ -8,8 +8,8 @@ use std::io::Read;
 use std::path::Path;
 
 use sutra_loader::{
-    assemble_dir, lint_dir, read_archive, read_archive_expecting, write_archive, PackageError,
-    PackageOptions,
+    assemble_dir, deployment_send_faults, lint_dir, read_archive, read_archive_expecting,
+    write_archive, ArchiveManifest, PackageError, PackageOptions,
 };
 
 /// The `package.yaml` every synthetic package directory carries (labels are opaque).
@@ -360,4 +360,73 @@ fn missing_manifest_rejects() {
 fn garbage_bytes_reject_as_format_invalid() {
     let err = read_archive(b"definitely not a zip").expect_err("must reject");
     assert_eq!(err.code, "SUTRA.DEPLOY.ARCHIVE.FORMAT_INVALID", "{err}");
+}
+
+// ---- stored packages ---------------------------------------------------------------------------
+
+/// A package sealed by an engine that accepted a NOT NULL column with a DEFAULT under an optional
+/// member keeps loading; only a new deploy refuses it.
+#[test]
+fn a_stored_package_with_such_a_column_still_loads() {
+    const SCHEMA: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns="urn:sutra:demo:accounts"
+           targetNamespace="urn:sutra:demo:accounts" elementFormDefault="qualified">
+  <xs:element name="AccountRecord">
+    <xs:complexType>
+      <xs:sequence><xs:element name="note" type="xs:string" minOccurs="0"/></xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>
+"#;
+    const STORES: &str = "datastores:\n  - name: accounts\n    type: sql\n    structure:\n      \
+         schema: urn:accounts\n      type: AccountRecord\n    sql:\n      \
+         url-ref: env:ACCOUNTS_DB_URL\n      migrations: migrations/accounts\n";
+    const SCRIPT: &str = "migrations/accounts/V001__accounts.sql";
+    let table = |note: &str| {
+        format!(
+            "CREATE TABLE accounts (\n  store_key VARCHAR(512) NOT NULL,\n  note {note},\n  \
+             rev BIGINT NOT NULL DEFAULT 1,\n  \
+             updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,\n  \
+             PRIMARY KEY (store_key)\n);\n"
+        )
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    TreeBuilder::new(dir.path())
+        .minimal()
+        .file("schemas/accounts/accounts.xsd", SCHEMA)
+        .file(
+            "schemas/accounts/codec-manifest.yaml",
+            "schemaKind: xsd\nformats: [xml, json]\n",
+        )
+        .file("datastores.yaml", STORES)
+        .file(SCRIPT, &table("VARCHAR(140)"));
+    let out = tempfile::tempdir().unwrap();
+    let sealed =
+        assemble_dir(dir.path(), out.path(), &PackageOptions::default()).expect("packages");
+    let mut entries = entries_of(&std::fs::read(&sealed.archives[0].file_path).unwrap());
+
+    // Sealing refuses the shape now, so the archive is put back together by hand.
+    let faulty = table("VARCHAR(140) NOT NULL DEFAULT ''").into_bytes();
+    let manifest_name = sutra_loader::archive::MANIFEST_FILE_NAME;
+    let mut manifest =
+        ArchiveManifest::parse(std::str::from_utf8(&entries[manifest_name]).unwrap()).unwrap();
+    let artifact = manifest
+        .artifacts
+        .iter_mut()
+        .find(|artifact| artifact.path == SCRIPT)
+        .expect("listed");
+    artifact.sha256 = sutra_loader::archive::sha256_hex(&faulty);
+    entries.insert(SCRIPT.to_string(), faulty);
+    entries.insert(manifest_name.to_string(), manifest.to_yaml().into_bytes());
+
+    let stored = read_archive(&write_archive(&entries).expect("re-zip")).expect("still loads");
+    let codes: Vec<String> = deployment_send_faults(&stored.deployment)
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["SUTRA.CONFIG.DATASTORE.COLUMN_NOT_NULLABLE".to_string()]
+    );
 }

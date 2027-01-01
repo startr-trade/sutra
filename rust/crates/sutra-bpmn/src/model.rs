@@ -50,6 +50,17 @@ pub enum ThrowKind {
     Link,
 }
 
+/// What an end event throws before it ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndThrow {
+    /// Compensate, message, signal or escalation.
+    pub kind: ThrowKind,
+    /// The activity to compensate, for a compensation throw.
+    pub activity_ref: Option<String>,
+    /// The escalation code or the signal name.
+    pub reference: Option<String>,
+}
+
 /// Boundary-event flavour (Timer is Rust-only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundaryKind {
@@ -304,15 +315,6 @@ pub struct SequenceFlow {
     pub condition: Option<String>,
 }
 
-/// The coverage-path **contiguity relation**: sequence flow `a` is immediately followed by `b`
-/// exactly when `a`'s target node is `b`'s source node (`a.target_ref == b.source_ref`). The
-/// single source of truth for "a coverage route is contiguous", shared by the intra-process
-/// `<q:coverage>` validator ([`crate::loader`]) and the cross-process coverage linter
-/// (`FLOW_UNKNOWN` in `sutra-loader`) so the two never drift.
-pub fn flows_contiguous(a: &SequenceFlow, b: &SequenceFlow) -> bool {
-    a.target_ref == b.source_ref
-}
-
 /// One `<bpmn:import>` declaration on a `<bpmn:definitions>` element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BpmnImport {
@@ -341,12 +343,11 @@ pub enum Node {
     EndEvent {
         id: String,
         name: Option<String>,
+        /// The compensation, message, signal or escalation definition of the event.
+        throws: Option<EndThrow>,
     },
     /// End event carrying a `<bpmn:terminateEventDefinition>` — ends the whole instance.
-    TerminateEndEvent {
-        id: String,
-        name: Option<String>,
-    },
+    TerminateEndEvent { id: String, name: Option<String> },
     /// End event with an `<bpmn:errorEventDefinition>` — throws a BPMN error (empty code =
     /// "any error").
     ErrorEvent {
@@ -388,10 +389,7 @@ pub enum Node {
     ///
     /// `Exclusive`, non-instantiating only. BPMN's `Parallel` flavour is meaningful only with
     /// `instantiate="true"`, and both are rejected at load.
-    EventBasedGateway {
-        id: String,
-        name: Option<String>,
-    },
+    EventBasedGateway { id: String, name: Option<String> },
     /// Receive task — parks until a correlated inbound arrives, exactly as
     /// [`Node::MessageCatchEvent`] does.
     ///
@@ -470,10 +468,7 @@ pub enum Node {
         untyped: bool,
     },
     /// Send task — emit-and-continue; its `<q:send>` is required (enforced at load).
-    SendTask {
-        id: String,
-        name: Option<String>,
-    },
+    SendTask { id: String, name: Option<String> },
     /// Business rule task — evaluates a decision file and merges the result.
     BusinessRuleTask {
         id: String,
@@ -524,10 +519,7 @@ pub enum Node {
         interrupting: bool,
     },
     /// End event with a `<bpmn:cancelEventDefinition>` — valid only inside a transaction.
-    CancelEndEvent {
-        id: String,
-        name: Option<String>,
-    },
+    CancelEndEvent { id: String, name: Option<String> },
     /// Diverging XOR gate — at most one outgoing flow fires, chosen by condition order.
     ExclusiveGateway {
         id: String,
@@ -541,10 +533,7 @@ pub enum Node {
         default_flow_id: Option<String>,
     },
     /// AND-fork / AND-join.
-    ParallelGateway {
-        id: String,
-        name: Option<String>,
-    },
+    ParallelGateway { id: String, name: Option<String> },
     /// Complex gateway: inclusive-style fork + FEEL-driven N-of-M join.
     ComplexGateway {
         id: String,
@@ -688,6 +677,9 @@ pub struct ProcessDefinition {
     /// Elements whose loop marker the loader did not apply. For `sutra lint` and the deploy check
     /// only: the runtime runs each such element once.
     pub ignored_loop_markers: Vec<String>,
+    /// The activities marked `isForCompensation`: they run as handlers only, so a scope that
+    /// starts what has no incoming flow does not start them.
+    pub compensation_activities: Vec<String>,
     /// Path-coverage metric — the tracked routes declared by `<q:coverage>` on this process.
     pub coverage_paths: Vec<CoveragePath>,
     /// Process-level `<q:audit>` declaration. `None` = the process declares no `<q:audit>` and is
@@ -810,6 +802,7 @@ impl ProcessDefinition {
             declared_variables,
             shadowed_bpmn_variables: Vec::new(),
             ignored_loop_markers: Vec::new(),
+            compensation_activities: Vec::new(),
             coverage_paths: Vec::new(),
             audit: None,
             audit_plan,
@@ -836,6 +829,14 @@ impl ProcessDefinition {
     #[must_use]
     pub fn with_ignored_loop_markers(mut self, node_ids: Vec<String>) -> ProcessDefinition {
         self.ignored_loop_markers = node_ids;
+        self
+    }
+
+    /// A copy of this process with the activities marked `isForCompensation` recorded (set by the
+    /// parser after assembly).
+    #[must_use]
+    pub fn with_compensation_activities(mut self, node_ids: Vec<String>) -> ProcessDefinition {
+        self.compensation_activities = node_ids;
         self
     }
 
@@ -929,6 +930,60 @@ impl ProcessDefinition {
             .get(node_id)
             .map(|idx| idx.iter().map(|&i| &self.flows[i]).collect())
             .unwrap_or_default()
+    }
+
+    /// The flows a token can take next after `flow`: those of its target; those of the boundary
+    /// events attached to the target, except compensation boundaries; and, when the target is a
+    /// link throw, those of the link catch it names.
+    ///
+    /// The one definition of "comes next": the `<q:coverage>` validator, the cross-process
+    /// coverage linter and the route enumeration of the CLI all ask it.
+    pub fn next_flows(&self, flow: &SequenceFlow) -> Vec<&SequenceFlow> {
+        self.next_flows_of(&flow.target_ref)
+    }
+
+    /// The same from a node (a start event, for the enumeration). Own flows first, then those of
+    /// the boundary events in document order, then those of the link catch.
+    pub fn next_flows_of(&self, node_id: &str) -> Vec<&SequenceFlow> {
+        let mut out = self.outgoing(node_id);
+        for node in &self.nodes {
+            if let Node::BoundaryEvent {
+                id,
+                attached_to_ref,
+                kind,
+                ..
+            } = node
+            {
+                // A compensation boundary is no way out of its activity.
+                if attached_to_ref == node_id && *kind != BoundaryKind::Compensation {
+                    out.extend(self.outgoing(id));
+                }
+            }
+        }
+        let thrown = self.nodes.iter().find_map(|node| match node {
+            Node::IntermediateThrowEvent {
+                id,
+                kind: ThrowKind::Link,
+                reference,
+                ..
+            } if id == node_id => Some(reference.as_deref().unwrap_or("")),
+            _ => None,
+        });
+        if let Some(thrown) = thrown {
+            let catch = self.nodes.iter().find_map(|node| match node {
+                Node::LinkCatchEvent { id, link_name, .. } if link_name == thrown => Some(id),
+                _ => None,
+            });
+            if let Some(catch) = catch {
+                out.extend(self.outgoing(catch));
+            }
+        }
+        out
+    }
+
+    /// Whether `b` can come next after `a`.
+    pub fn flow_follows(&self, a: &SequenceFlow, b: &SequenceFlow) -> bool {
+        self.next_flows(a).iter().any(|flow| flow.id == b.id)
     }
 
     /// Incoming flows of a node, in declaration order.

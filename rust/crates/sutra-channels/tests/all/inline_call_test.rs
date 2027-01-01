@@ -19,14 +19,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sutra_bpmn::BpmnModelLoader;
+use sutra_channels::audit::AuditListener;
+use sutra_channels::audit_attempts::unsettled_attempts;
+use sutra_channels::engine_scope::EngineScope;
 use sutra_channels::{
-    spawn_engine, AliasRecord, BoxFuture, ChannelBinding, ChannelEngine, CodecRegistry, Diagnostic,
-    DispatchOutcome, DrainingSink, EngineHandle, InMemoryConcurrencyStore, InMemoryInboxStore,
-    InboundChain, InboundMessage, InlineCaller, InlineCallerRegistry, InlineFailure,
-    InlineResponse, InstanceBridge, InstanceClaimOutcome, Namespace, OutboundMessage,
-    OutboxEmission, ScheduledStartFire, ScheduledStartOutcome, SuspendedInstance, TimerWaitRecord,
-    ValidatorRegistry,
+    spawn_audit_shipper, AuditAttemptTracker, AuditFilesConfig, AuditSpool, AuditSpoolSender,
+    HandOverSwitch, HeldRecords, JsonlFileStore, ShipperConfig,
 };
+use sutra_channels::{
+    spawn_engine, AliasRecord, BoxFuture, ChannelBinding, ChannelEngine, ClaimHold, ClaimKey,
+    CodecRegistry, Diagnostic, DispatchOutcome, DrainingSink, EngineHandle, HeldClaims, HoldState,
+    InMemoryConcurrencyStore, InMemoryInboxStore, InboundChain, InboundMessage, InlineCaller,
+    InlineCallerRegistry, InlineFailure, InlineResponse, InstanceBridge, InstanceClaimOutcome,
+    Namespace, OutboundMessage, OutboxEmission, ScheduledStartFire, ScheduledStartOutcome,
+    SuspendedInstance, TimerWaitRecord, ValidatorRegistry,
+};
+use sutra_executor::listener::ExecutionListener;
 use sutra_executor::{
     DeploymentId, OutboundChannelRegistry, ResolvedOutboundChannel, TaskRegistry, TokenExecutor,
 };
@@ -429,11 +437,23 @@ struct Observed {
     scripted_check: Option<sutra_channels::DedupCheckOutcome>,
     /// `begin_inline_chain` finds this delivery's key already recorded by another.
     key_already_recorded: bool,
+    /// The instance ends while the chain runs: its completion is refused.
+    ended_at_completion: bool,
+    /// Every instance whose channel slot was freed.
+    freed: Vec<String>,
+    /// The claims the engine holds through the bridge.
+    claims: Arc<HeldClaims>,
     /// `begin_inline_chain` hands the chain no keys, as when it wrote none of them itself.
     chain_owns_no_keys: bool,
     /// Every `forget`, and whether the store answers it.
     forgets: Vec<String>,
     forget_fails: bool,
+    /// The audit of the lane, when the rig records one: each commit settles the open attempts.
+    audit: Option<TestAudit>,
+    /// Every park, completion and message commit is refused.
+    commit_fails: bool,
+    /// The text of each FAILED step.
+    failed_details: Vec<String>,
 }
 
 /// The in-memory store, observable and scriptable through [`Observed`].
@@ -469,9 +489,39 @@ impl sutra_channels::InboxStore for RecordingInbox {
 
 struct RecordingBridge(Arc<Mutex<Observed>>);
 
+fn claim_key(deployment: &DeploymentId, instance_id: &str) -> ClaimKey {
+    ClaimKey {
+        owner: "test-owner".to_string(),
+        deployment: deployment.clone(),
+        instance_id: instance_id.to_string(),
+    }
+}
+
 impl RecordingBridge {
     fn note(&self, call: &str) {
         self.0.lock().unwrap().trace.push(call.to_string());
+    }
+
+    /// What the durable bridge does around a step: the lane's open attempts are settled as the
+    /// commit went.
+    fn audited_commit(&self) -> Result<(), Diagnostic> {
+        let observed = self.0.lock().unwrap();
+        let committed = !observed.commit_fails;
+        if let Some(audit) = &observed.audit {
+            if committed {
+                audit.rows.lock().unwrap().extend(audit.tracker.held());
+                audit.tracker.handed_over();
+            }
+            audit.tracker.settle(&audit.sender, committed);
+        }
+        if committed {
+            Ok(())
+        } else {
+            Err(Diagnostic::error(
+                "TEST.STORE.UNAVAILABLE",
+                "the instance store is unavailable",
+            ))
+        }
     }
 }
 
@@ -487,6 +537,7 @@ impl InstanceBridge for RecordingBridge {
         emissions: &[OutboxEmission],
     ) -> Result<(), Diagnostic> {
         self.note("commit_park");
+        self.audited_commit()?;
         self.0.lock().unwrap().stored = Some(snapshot.clone());
         self.0.lock().unwrap().parks.push((
             snapshot.clone(),
@@ -532,6 +583,16 @@ impl InstanceBridge for RecordingBridge {
         Ok(InstanceClaimOutcome::Granted)
     }
 
+    fn hold_claim(
+        &self,
+        deployment: &DeploymentId,
+        instance_id: &str,
+        node: &str,
+    ) -> Option<ClaimHold> {
+        let claims = Arc::clone(&self.0.lock().unwrap().claims);
+        Some(claims.hold(claim_key(deployment, instance_id), node))
+    }
+
     async fn release_instance(
         &self,
         _deployment: &DeploymentId,
@@ -573,7 +634,15 @@ impl InstanceBridge for RecordingBridge {
         _emissions: &[OutboxEmission],
     ) -> Result<(), Diagnostic> {
         self.note("commit_complete");
-        self.0.lock().unwrap().stored = None;
+        self.audited_commit()?;
+        let mut observed = self.0.lock().unwrap();
+        observed.stored = None;
+        if observed.ended_at_completion {
+            return Err(Diagnostic::error(
+                "SUTRA.RUNTIME.RESUME.NOT_SUSPENDED",
+                "the instance has ended",
+            ));
+        }
         Ok(())
     }
 
@@ -588,6 +657,7 @@ impl InstanceBridge for RecordingBridge {
         _emissions: &[OutboxEmission],
     ) -> Result<(), Diagnostic> {
         self.note("commit_repark");
+        self.audited_commit()?;
         let mut observed = self.0.lock().unwrap();
         observed
             .reparks
@@ -602,6 +672,7 @@ impl InstanceBridge for RecordingBridge {
         emissions: &[OutboxEmission],
     ) -> Result<(), Diagnostic> {
         self.note("commit_emissions");
+        self.audited_commit()?;
         self.0
             .lock()
             .unwrap()
@@ -615,9 +686,15 @@ impl InstanceBridge for RecordingBridge {
         _deployment: &DeploymentId,
         _instance_id: &str,
         _failure_code: &str,
-        _detail: &str,
+        detail: &str,
     ) -> Result<(), Diagnostic> {
+        self.0
+            .lock()
+            .unwrap()
+            .failed_details
+            .push(detail.to_string());
         self.note("commit_failed");
+        self.audited_commit()?;
         Ok(())
     }
 }
@@ -631,6 +708,50 @@ fn said(what: &str) -> FeelValue {
             FeelValue::String(what.to_string()),
         )])),
     )]))
+}
+
+// ---- the channel cap's gauge, noting every slot freed --------------------------------------
+
+struct RecordingSlots {
+    inner: InMemoryConcurrencyStore,
+    observed: Arc<Mutex<Observed>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl sutra_channels::ConcurrencyStore for RecordingSlots {
+    async fn count_active(
+        &self,
+        deployment: &DeploymentId,
+        channel: &str,
+        include_waiting: bool,
+    ) -> u64 {
+        self.inner
+            .count_active(deployment, channel, include_waiting)
+            .await
+    }
+
+    async fn record_started(&self, deployment: &DeploymentId, instance_id: &str, channel: &str) {
+        self.inner
+            .record_started(deployment, instance_id, channel)
+            .await;
+    }
+
+    async fn record_suspended(&self, deployment: &DeploymentId, instance_id: &str) {
+        self.inner.record_suspended(deployment, instance_id).await;
+    }
+
+    async fn record_resumed(&self, deployment: &DeploymentId, instance_id: &str) {
+        self.inner.record_resumed(deployment, instance_id).await;
+    }
+
+    async fn record_terminal(&self, deployment: &DeploymentId, instance_id: &str) {
+        self.observed
+            .lock()
+            .unwrap()
+            .freed
+            .push(instance_id.to_string());
+        self.inner.record_terminal(deployment, instance_id).await;
+    }
 }
 
 // ---- the engine ---------------------------------------------------------------------------
@@ -957,9 +1078,16 @@ fn build_engine(
     defs: Option<Vec<sutra_channels::ChannelDefinition>>,
     pools: Option<Arc<sutra_channels::InMemoryCapacityPools>>,
 ) -> ChannelEngine {
-    let module = BpmnModelLoader::new()
+    let audit = bridge_state.lock().unwrap().audit.clone();
+    let mut module = BpmnModelLoader::new()
         .load(bpmn.as_bytes())
         .expect("BPMN loads");
+    if audit.is_some() {
+        module = module.with_audit_destinations(&sutra_bpmn::AuditDestinations {
+            default: Some("jsonl".to_string()),
+            per_process: Default::default(),
+        });
+    }
     let mut outbound = OutboundChannelRegistry::new();
     outbound.register(
         &deployment(),
@@ -986,11 +1114,20 @@ fn build_engine(
         .register("say-first", |_, _| Ok(said("first")))
         .register("say-second", |_, _| Ok(said("second")));
     let sink = Rc::new(DrainingSink::new());
-    let executor = TokenExecutor::builder(tasks)
+    let listener = audit.map(|audit| {
+        Rc::new(
+            AuditListener::new(audit.sender, || "2026-10-24T10:00:00Z".to_string())
+                .with_attempt_tracker(audit.tracker),
+        )
+    });
+    let mut executor = TokenExecutor::builder(tasks)
         .with_feel()
         .with_outbound_channels(outbound)
-        .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>)
-        .build();
+        .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>);
+    if let Some(listener) = &listener {
+        executor = executor.with_listener(Rc::clone(listener) as Rc<dyn ExecutionListener>);
+    }
+    let executor = executor.build();
     let mut callers = InlineCallerRegistry::new();
     callers.register(caller as Arc<dyn InlineCaller>);
     let mut start = ChannelBinding::new("start-in", namespace(), deployment(), "json");
@@ -1025,6 +1162,10 @@ fn build_engine(
         }
         None => builder,
     };
+    let builder = match listener {
+        Some(listener) => builder.with_audit_listener(listener),
+        None => builder,
+    };
     builder
         .with_module(&deployment(), &module)
         .with_instance_bridge(
@@ -1032,10 +1173,13 @@ fn build_engine(
         )
         .with_inbox(Rc::new(RecordingInbox {
             seen: InMemoryInboxStore::new(),
-            observed: bridge_state,
+            observed: Arc::clone(&bridge_state),
         }))
         .with_alias_store(Rc::new(sutra_channels::InMemoryAliasStore::new()))
-        .with_concurrency_store(Rc::new(InMemoryConcurrencyStore::new()))
+        .with_concurrency_store(Rc::new(RecordingSlots {
+            inner: InMemoryConcurrencyStore::new(),
+            observed: bridge_state,
+        }))
         .with_inline_callers(callers)
         .build()
 }
@@ -3036,4 +3180,703 @@ async fn the_request_never_reaches_the_reason_a_flow_reads() {
         .expect("the recovery path completes");
     let reply = reply_json(&outcome).to_string();
     assert!(!reply.contains("o-1"), "the order in the request: {reply}");
+}
+
+// ---- a chain whose instance ends under it --------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_of_an_ended_instance_releases_what_it_held() {
+    let caller = FakeCaller::new(|_| Box::pin(async { json(r#"{"answer":"hi"}"#) }));
+    let rig = rig_over(
+        RELAY_THEN_CALL,
+        Arc::clone(&caller),
+        None,
+        Some(parked("turns", "U")),
+    );
+    rig.observed.lock().unwrap().ended_at_completion = true;
+
+    let refused = rig
+        .handle
+        .dispatch(turn("t-1"))
+        .await
+        .expect_err("the instance has ended");
+    assert_eq!(refused.code, "SUTRA.RUNTIME.RESUME.NOT_SUSPENDED");
+    let observed = rig.observed.lock().unwrap();
+    assert_eq!(observed.freed, [INSTANCE], "the slot is free");
+    assert_eq!(observed.forgets, ["t-1"], "the delivery's key is forgotten");
+    assert!(!observed.trace.iter().any(|c| c == "commit_failed"));
+}
+
+/// A conversation turn with two calls, one after the other.
+const RELAY_THEN_TWO_CALLS: &str = r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0">
+  <bpmn:process id="turns">
+    <bpmn:startEvent id="S">
+      <bpmn:extensionElements>
+        <q:source channel="start-in" name="req"/>
+        <q:alias name="conv" expression="header.conv" onConflict="correlate"/>
+      </bpmn:extensionElements>
+    </bpmn:startEvent>
+    <bpmn:userTask id="U">
+      <bpmn:extensionElements><q:source channel="relay-in" name="turn"/></bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:serviceTask id="A" implementation="channel:svc">
+      <bpmn:extensionElements>
+        <q:source channel="svc-answers" name="a"/>
+        <q:timeout duration="PT5S"/>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="B" implementation="channel:svc">
+      <bpmn:extensionElements>
+        <q:source channel="svc-answers" name="b"/>
+        <q:timeout duration="PT5S"/>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="U"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="U" targetRef="A"/>
+    <bpmn:sequenceFlow id="f3" sourceRef="A" targetRef="B"/>
+    <bpmn:sequenceFlow id="f4" sourceRef="B" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_that_lost_its_instance_makes_no_more_calls() {
+    for (state, code) in [
+        (HoldState::Lost, "SUTRA.RUNTIME.RESUME.CLAIM_HELD"),
+        (HoldState::Ended, "SUTRA.RUNTIME.RESUME.NOT_SUSPENDED"),
+    ] {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let opened = Arc::clone(&gate);
+        let caller = FakeCaller::new(move |_| {
+            let gate = Arc::clone(&opened);
+            Box::pin(async move {
+                gate.notified().await;
+                json(r#"{"v":1}"#)
+            })
+        });
+        let rig = rig_over(
+            RELAY_THEN_TWO_CALLS,
+            Arc::clone(&caller),
+            None,
+            Some(parked("turns", "U")),
+        );
+        let turn = {
+            let handle = rig.handle.clone();
+            tokio::spawn(async move { handle.dispatch(turn("t-1")).await })
+        };
+        for _ in 0..200 {
+            if caller.calls() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(caller.calls(), 1, "{state:?}");
+        let claims = Arc::clone(&rig.observed.lock().unwrap().claims);
+        claims.set_state(&claim_key(&deployment(), INSTANCE), state);
+        gate.notify_one();
+
+        let refused = turn.await.unwrap().expect_err("the chain stops");
+        assert_eq!(refused.code, code, "{state:?}");
+        assert_eq!(caller.calls(), 1, "{state:?}: no call after the loss");
+        assert!(
+            !trace(&rig).iter().any(|c| c.starts_with("commit")),
+            "{state:?}: {:?}",
+            trace(&rig)
+        );
+    }
+}
+
+// ---- the audit trail of a chain -----------------------------------------------------------
+
+const INTERRUPTED: &str = "SUTRA.INSTANCE_INTERRUPTED";
+
+/// What a rig records its audit with: the lane's spool sender and attempt tracker.
+#[derive(Clone)]
+struct TestAudit {
+    sender: AuditSpoolSender,
+    tracker: AuditAttemptTracker,
+    /// The rows the lane's commits handed over; none without a hand-over switch.
+    rows: Arc<Mutex<Vec<HeldRecords>>>,
+}
+
+/// `bpmn` with every process audited.
+fn audited(bpmn: &str) -> &'static str {
+    let start = bpmn.find("<bpmn:process id=").expect("a process");
+    let end = start + bpmn[start..].find('>').expect("the tag ends") + 1;
+    let mut out = bpmn.to_string();
+    out.insert_str(
+        end,
+        r#"<bpmn:extensionElements><q:audit events="all"/></bpmn:extensionElements>"#,
+    );
+    Box::leak(out.into_boxed_str())
+}
+
+/// start \u{2192} sync call `A` \u{2192} sync call `B` \u{2192} end.
+fn two_calls() -> String {
+    let call = |id: &str| {
+        format!(
+            r#"<bpmn:serviceTask id="{id}" implementation="channel:svc">
+      <bpmn:extensionElements>
+        <q:source channel="svc-answers" name="{id}"/>
+        <q:timeout duration="PT30S"/>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>"#
+        )
+    };
+    format!(
+        r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0">
+  <bpmn:process id="two">
+    <bpmn:startEvent id="S">
+      <bpmn:extensionElements><q:source channel="start-in" name="req"/></bpmn:extensionElements>
+    </bpmn:startEvent>
+    {}
+    {}
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="B"/>
+    <bpmn:sequenceFlow id="f3" sourceRef="B" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#,
+        call("A"),
+        call("B")
+    )
+}
+
+/// Answers the first `n` calls and no later one.
+fn answers_first(n: usize) -> Arc<FakeCaller> {
+    FakeCaller::new(move |call| {
+        Box::pin(async move {
+            if call >= n {
+                std::future::pending::<()>().await;
+            }
+            json(r#"{"v":1}"#)
+        })
+    })
+}
+
+struct AuditedRig {
+    spool: AuditSpool,
+    dir: std::path::PathBuf,
+    observed: Arc<Mutex<Observed>>,
+}
+
+fn audit_state(stored: Option<SuspendedInstance>) -> AuditedRig {
+    let dir = crate::audit_spool::temp_dir("chain-audit");
+    let spool = AuditSpool::open(crate::audit_spool::config(&dir)).expect("the spool opens");
+    let observed = Arc::new(Mutex::new(Observed {
+        stored,
+        audit: Some(TestAudit {
+            sender: spool.sender(),
+            tracker: AuditAttemptTracker::new(),
+            rows: Arc::default(),
+        }),
+        ..Observed::default()
+    }));
+    AuditedRig {
+        spool,
+        dir,
+        observed,
+    }
+}
+
+impl AuditedRig {
+    fn engine(&self, bpmn: &'static str, caller: Arc<FakeCaller>) -> EngineHandle {
+        let state = Arc::clone(&self.observed);
+        spawn_engine(tokio::runtime::Handle::current(), move || {
+            build_engine(bpmn, caller, None, state, None, None)
+        })
+    }
+
+    /// Wait until the lane has settled its last request, then until the spool is on disk.
+    async fn synced(&self) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.spool
+            .sender()
+            .barrier()
+            .await
+            .expect("the spool syncs");
+    }
+
+    /// Kill the spool as a crash would, open it again and decide what was left open, as
+    /// recovery does: an interruption record is prepared under no transaction and is kept,
+    /// an attempt that was never prepared did not commit.
+    async fn crash_and_recover(self) -> Vec<String> {
+        self.synced().await;
+        let AuditedRig { spool, dir, .. } = self;
+        spool.crash();
+        let spool = AuditSpool::open(crate::audit_spool::config(&dir)).expect("reopens");
+        let sender = spool.sender();
+        for attempt in unsettled_attempts(&spool).expect("reads") {
+            let committed = attempt.prepared.iter().any(|s| s.xid == "none");
+            sender.append(attempt.marker(committed));
+        }
+        sender.barrier().await.expect("syncs");
+        shipped(&spool).await
+    }
+
+    async fn shipped(&self) -> Vec<String> {
+        self.synced().await;
+        shipped(&self.spool).await
+    }
+}
+
+/// The event types the file store gets from `spool`, in order.
+async fn shipped(spool: &AuditSpool) -> Vec<String> {
+    shipped_records(spool)
+        .await
+        .iter()
+        .map(|r| r["eventType"].as_str().expect("a type").to_string())
+        .collect()
+}
+
+/// The records the file store gets from `spool`, in order.
+async fn shipped_records(spool: &AuditSpool) -> Vec<serde_json::Value> {
+    let files = crate::audit_spool::temp_dir("chain-audit-files");
+    let store = Arc::new(
+        JsonlFileStore::open(AuditFilesConfig::new(&files), spool.spool_id()).expect("opens"),
+    );
+    let shipper = spawn_audit_shipper(
+        &tokio::runtime::Handle::current(),
+        spool,
+        store,
+        ShipperConfig::default(),
+    );
+    shipper
+        .ship_through(spool.durable_through(), Duration::from_secs(5))
+        .await
+        .expect("every record is settled");
+    shipper.shutdown(Duration::from_secs(1)).await;
+    let mut names: Vec<_> = std::fs::read_dir(&files)
+        .expect("the store folder")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .flat_map(|p| {
+            std::fs::read_to_string(p)
+                .expect("reads")
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("json"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+async fn until_calls(caller: &FakeCaller, n: usize) {
+    for _ in 0..400 {
+        if caller.calls() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the chain made {} of {n} calls", caller.calls());
+}
+
+fn count(events: &[String], wanted: &str) -> usize {
+    events.iter().filter(|e| *e == wanted).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_chain_of_a_start_has_an_end() {
+    let rig = audit_state(None);
+    let caller = answers_first(1);
+    let handle = rig.engine(audited(&two_calls()), Arc::clone(&caller));
+    let running = tokio::spawn(async move { handle.dispatch(start("k-1")).await });
+    until_calls(&caller, 2).await;
+
+    let events = rig.crash_and_recover().await;
+    running.abort();
+    assert_eq!(count(&events, "INSTANCE_STARTED"), 1, "{events:?}");
+    assert_eq!(
+        count(&events, "INSTANCE_RESUMED"),
+        1,
+        "the second turn shipped: {events:?}"
+    );
+    assert_eq!(
+        events.last().map(String::as_str),
+        Some(INTERRUPTED),
+        "the trail has an end: {events:?}"
+    );
+    assert_eq!(count(&events, INTERRUPTED), 1, "one end: {events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_chain_of_a_stored_instance_leaves_only_the_rerun() {
+    let rig = audit_state(Some(parked("turns", "U")));
+    let caller = answers_first(0);
+    let handle = rig.engine(audited(RELAY_THEN_CALL), Arc::clone(&caller));
+    let running = tokio::spawn(async move { handle.dispatch(turn("t-1")).await });
+    until_calls(&caller, 1).await;
+
+    let events = rig.crash_and_recover().await;
+    running.abort();
+    assert!(
+        events.is_empty(),
+        "no record of the run that did not commit is shipped: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_that_ends_has_no_interruption_record() {
+    // A call with a retry policy fails through the flow, which records the failure.
+    let retried_later: &'static str = Box::leak(
+        audited(RETRIED)
+            .replace(
+                r#"<q:audit events="all"/>"#,
+                r#"<q:audit events="all"/><q:process idempotent="true"/>"#,
+            )
+            .into_boxed_str(),
+    );
+    for (bpmn, caller, ends_with, offered_again) in [
+        (
+            audited(SINGLE),
+            answering_upstream(),
+            "INSTANCE_COMPLETED",
+            false,
+        ),
+        (
+            audited(THEN_PARK),
+            answering_upstream(),
+            "INSTANCE_SUSPENDED",
+            false,
+        ),
+        (
+            audited(RETRIED),
+            rejecting_upstream(),
+            "INSTANCE_FAILED",
+            false,
+        ),
+        (retried_later, rejecting_upstream(), "INSTANCE_FAILED", true),
+    ] {
+        let rig = audit_state(None);
+        let handle = rig.engine(bpmn, caller);
+        let answer = handle.dispatch(start("k-1")).await;
+        assert_eq!(answer.is_err(), offered_again, "{ends_with}: {answer:?}");
+        let events = rig.shipped().await;
+        assert_eq!(count(&events, INTERRUPTED), 0, "{ends_with}: {events:?}");
+        // A turn that waits for a call records a suspension of its own.
+        assert!(count(&events, ends_with) >= 1, "{ends_with}: {events:?}");
+        assert_eq!(count(&events, "INSTANCE_STARTED"), 1, "{events:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_over_a_stored_instance_ships_its_turns_with_its_last_commit() {
+    let rig = audit_state(Some(parked("turns", "U")));
+    let handle = rig.engine(audited(RELAY_THEN_CALL), answering_upstream());
+    handle.dispatch(turn("t-1")).await.expect("completes");
+    let events = rig.shipped().await;
+    assert_eq!(count(&events, INTERRUPTED), 0, "{events:?}");
+    assert_eq!(count(&events, "INSTANCE_RESUMED"), 2, "{events:?}");
+    assert_eq!(count(&events, "INSTANCE_COMPLETED"), 1, "{events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_whose_last_commit_fails_is_interrupted() {
+    let rig = audit_state(None);
+    rig.observed.lock().unwrap().commit_fails = true;
+    let handle = rig.engine(audited(THEN_PARK), answering_upstream());
+    handle
+        .dispatch(start("k-1"))
+        .await
+        .expect_err("the park is refused");
+    let events = rig.shipped().await;
+    assert_eq!(count(&events, "INSTANCE_STARTED"), 1, "{events:?}");
+    assert_eq!(
+        events.last().map(String::as_str),
+        Some(INTERRUPTED),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_chain_dropped_between_turns_settles_its_audit() {
+    for (stored, message, bpmn) in [
+        (None, start("k-1"), SINGLE),
+        (Some(parked("turns", "U")), turn("t-1"), RELAY_THEN_CALL),
+    ] {
+        let resumed = stored.is_some();
+        let rig = audit_state(stored);
+        let engine = build_engine(
+            audited(bpmn),
+            answering_upstream(),
+            None,
+            Arc::clone(&rig.observed),
+            None,
+            None,
+        );
+        let outcome = engine.dispatch(&message).await.expect("the chain begins");
+        assert!(
+            matches!(outcome, DispatchOutcome::InlineCalls(_)),
+            "{outcome:?}"
+        );
+        engine.settle_unfinished_audit_attempts(true);
+        drop(outcome);
+        let events = rig.shipped().await;
+        if resumed {
+            assert!(events.is_empty(), "the rerun writes the trail: {events:?}");
+        } else {
+            assert_eq!(count(&events, "INSTANCE_STARTED"), 1, "{events:?}");
+            assert_eq!(
+                events.last().map(String::as_str),
+                Some(INTERRUPTED),
+                "{events:?}"
+            );
+        }
+    }
+}
+
+// ---- a call failure nothing catches ------------------------------------------------------------
+
+/// [`SINGLE`] with an error boundary on the call that leads to an end of its own.
+fn caught_call() -> &'static str {
+    Box::leak(
+        SINGLE
+            .replace(
+                r#"<bpmn:endEvent id="E"/>"#,
+                r#"<bpmn:endEvent id="E"/>
+    <bpmn:boundaryEvent id="Refused" attachedToRef="A"><bpmn:errorEventDefinition/></bpmn:boundaryEvent>
+    <bpmn:endEvent id="Dropped"/>
+    <bpmn:sequenceFlow id="f4" sourceRef="Refused" targetRef="Dropped"/>"#,
+            )
+            .into_boxed_str(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncaught_call_failure_of_a_start_ends_its_trail() {
+    let rig = audit_state(None);
+    let handle = rig.engine(audited(SINGLE), rejecting_upstream());
+    handle.dispatch(start("k-1")).await.expect("handled");
+    rig.synced().await;
+    // Only the records of a committed attempt reach the store.
+    let records = shipped_records(&rig.spool).await;
+    let events: Vec<&str> = records
+        .iter()
+        .map(|r| r["eventType"].as_str().expect("a type"))
+        .collect();
+    assert_eq!(events.last(), Some(&"INSTANCE_FAILED"), "{events:?}");
+    assert!(!events.contains(&INTERRUPTED), "{events:?}");
+    let seq: Vec<u64> = records
+        .iter()
+        .map(|r| r["seq"].as_u64().expect("a seq"))
+        .collect();
+    let (failed, before) = seq.split_last().expect("records");
+    assert!(before.iter().all(|s| s < failed), "{seq:?}");
+    assert!(records.iter().all(|r| r.get("undecided").is_none()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncaught_call_failure_of_a_stored_instance_is_recorded() {
+    // The record goes with the FAILED step: shipped when it commits, dropped when it does not.
+    for refused in [false, true] {
+        let rig = audit_state(Some(parked("turns", "U")));
+        rig.observed.lock().unwrap().commit_fails = refused;
+        let handle = rig.engine(audited(RELAY_THEN_CALL), rejecting_upstream());
+        handle.dispatch(turn("t-1")).await.expect_err("it failed");
+        let events = rig.shipped().await;
+        assert_eq!(
+            count(&events, "INSTANCE_FAILED"),
+            usize::from(!refused),
+            "refused {refused}: {events:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_text_of_an_uncaught_call_failure_is_masked() {
+    const HELD: &str = "held-value-4711";
+    // The call's output mapping cannot be evaluated: its answer is refused.
+    let protecting: &'static str = Box::leak(
+        audited(RELAY_THEN_CALL)
+            .replace(
+                r#"<q:timeout duration="PT2S"/>
+      </bpmn:extensionElements>"#,
+                r#"<q:timeout duration="PT2S"/>
+      </bpmn:extensionElements>
+      <bpmn:dataOutputAssociation>
+        <bpmn:assignment><bpmn:from>noSuchFunction(a)</bpmn:from><bpmn:to>b</bpmn:to></bpmn:assignment>
+      </bpmn:dataOutputAssociation>"#,
+            )
+            .replace(
+                r#"<q:audit events="all"/>"#,
+                r#"<q:audit events="all"/><q:variables><q:variable name="secret" type="string" sensitive="true"/></q:variables>"#,
+            )
+            .into_boxed_str(),
+    );
+    let caller = FakeCaller::new(|_| Box::pin(async { json(&format!(r#"{{"text":"{HELD}"}}"#)) }));
+    let rig = audit_state(Some(parked("turns", "U")));
+    let handle = rig.engine(protecting, caller);
+    let failed = handle.dispatch(turn("t-1")).await.expect_err("it failed");
+    assert_eq!(failed.message, sutra_bpmn::REDACTED_PLACEHOLDER);
+    rig.synced().await;
+    let records = shipped_records(&rig.spool).await;
+    assert!(
+        records.iter().any(|r| r["eventType"] == "INSTANCE_FAILED"),
+        "{records:?}"
+    );
+    assert!(records.iter().all(|r| !r.to_string().contains(HELD)));
+    let observed = rig.observed.lock().unwrap();
+    assert_eq!(
+        observed.failed_details,
+        [sutra_bpmn::REDACTED_PLACEHOLDER.to_string()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_call_failure_is_reported_once() {
+    // Through the retry policy the pass reports the failure; through a boundary nothing failed.
+    for (bpmn, failures) in [(audited(RETRIED), 1), (audited(caught_call()), 0)] {
+        let rig = audit_state(None);
+        let handle = rig.engine(bpmn, rejecting_upstream());
+        handle.dispatch(start("k-1")).await.expect("handled");
+        let events = rig.shipped().await;
+        assert_eq!(count(&events, "INSTANCE_FAILED"), failures, "{events:?}");
+    }
+}
+
+// ---- a lane that hands over --------------------------------------------------------------------
+
+/// An audited rig whose lane hands over to the file store, and the rows its commits wrote.
+fn hand_over_rig(stored: Option<SuspendedInstance>) -> (AuditedRig, Arc<Mutex<Vec<HeldRecords>>>) {
+    let rig = audit_state(stored);
+    let switch = HandOverSwitch::new(["jsonl".to_string()]);
+    switch.set("jsonl", true);
+    let rows = {
+        let mut observed = rig.observed.lock().unwrap();
+        let audit = observed.audit.as_mut().expect("audited");
+        audit.tracker = AuditAttemptTracker::with_hand_over(switch);
+        Arc::clone(&audit.rows)
+    };
+    (rig, rows)
+}
+
+/// A caller whose call number `held` is answered once the returned sender says so.
+fn answers_when_told(held: usize) -> (Arc<FakeCaller>, Arc<tokio::sync::watch::Sender<bool>>) {
+    let (release, released) = tokio::sync::watch::channel(false);
+    let caller = FakeCaller::new(move |call| {
+        let mut released = released.clone();
+        Box::pin(async move {
+            if call == held {
+                let _ = released.wait_for(|go| *go).await;
+            }
+            json(r#"{"v":1}"#)
+        })
+    });
+    (caller, Arc::new(release))
+}
+
+/// Every record in the spool, once it is synced.
+async fn in_spool(rig: &AuditedRig) -> Vec<sutra_channels::AuditEvent> {
+    rig.synced().await;
+    rig.spool
+        .reader(0)
+        .next_batch(10_000, rig.spool.durable_through(), usize::MAX)
+        .expect("reads")
+        .into_iter()
+        .map(|r| r.event)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_chain_holds_its_turns_until_the_last_commit() {
+    let (rig, rows) = hand_over_rig(Some(parked("turns", "U")));
+    let (caller, release) = answers_when_told(0);
+    let handle = rig.engine(audited(RELAY_THEN_CALL), Arc::clone(&caller));
+    let running = tokio::spawn(async move { handle.dispatch(turn("t-1")).await });
+    until_calls(&caller, 1).await;
+    assert!(
+        in_spool(&rig).await.is_empty(),
+        "the first turn is in memory"
+    );
+    assert!(rows.lock().unwrap().is_empty(), "and not handed over yet");
+
+    release.send(true).expect("the call waits");
+    running.await.expect("joins").expect("completes");
+    assert!(in_spool(&rig).await.is_empty(), "nothing took the spool");
+    let rows = rows.lock().unwrap();
+    assert_eq!(rows.len(), 2, "a row a turn: {rows:?}");
+    let lines: String = rows.iter().map(|r| r.lines.as_str()).collect();
+    assert_eq!(lines.matches("INSTANCE_RESUMED").count(), 2, "{lines}");
+    assert_eq!(lines.matches("INSTANCE_COMPLETED").count(), 1, "{lines}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_chain_spools_each_turn() {
+    let (rig, rows) = hand_over_rig(None);
+    let (caller, release) = answers_when_told(1);
+    let handle = rig.engine(audited(&two_calls()), Arc::clone(&caller));
+    let running = tokio::spawn(async move { handle.dispatch(start("k-1")).await });
+    until_calls(&caller, 2).await;
+    let types = |events: &[sutra_channels::AuditEvent]| -> Vec<String> {
+        events.iter().map(|e| e.event_type.clone()).collect()
+    };
+    let so_far = types(&in_spool(&rig).await);
+    assert_eq!(count(&so_far, "INSTANCE_STARTED"), 1, "{so_far:?}");
+    assert_eq!(count(&so_far, "INSTANCE_RESUMED"), 1, "{so_far:?}");
+    assert!(count(&so_far, INTERRUPTED) >= 1, "{so_far:?}");
+
+    release.send(true).expect("the call waits");
+    running.await.expect("joins").expect("completes");
+    let all = types(&in_spool(&rig).await);
+    assert_eq!(count(&all, "INSTANCE_RESUMED"), 2, "{all:?}");
+    assert_eq!(count(&all, "INSTANCE_COMPLETED"), 1, "{all:?}");
+    assert!(rows.lock().unwrap().is_empty(), "no pass was held");
+}
+
+/// A caller that keeps state of an engine, and so gives each engine its own.
+struct EngineBoundCaller(u32);
+
+impl InlineCaller for EngineBoundCaller {
+    fn schemes(&self) -> Vec<String> {
+        vec!["bound".to_string()]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _request: &'a OutboundMessage,
+    ) -> BoxFuture<'a, Result<InlineResponse, InlineFailure>> {
+        let engine = self.0;
+        Box::pin(async move { json(&engine.to_string()) })
+    }
+
+    fn for_engine(&self, scope: &EngineScope) -> Option<Arc<dyn InlineCaller>> {
+        Some(Arc::new(EngineBoundCaller(scope.number() + 1)))
+    }
+}
+
+#[tokio::test]
+async fn a_caller_is_asked_for_its_engines() {
+    let scope = EngineScope::start();
+    let shared = answering_upstream();
+    let callers: [Arc<dyn InlineCaller>; 2] = [
+        Arc::new(EngineBoundCaller(0)),
+        Arc::clone(&shared) as Arc<dyn InlineCaller>,
+    ];
+    let mut registry = InlineCallerRegistry::new();
+    for caller in callers {
+        let own = caller.for_engine(&scope);
+        registry.register(own.unwrap_or(caller));
+    }
+    let request = OutboundMessage {
+        destination: "bound://any".to_string(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        content_type: None,
+        outbox_key: "k".to_string(),
+        traceparent: None,
+    };
+
+    let bound = registry.resolve("bound://any").expect("bound caller");
+    let answer = bound.call(&request).await.expect("answer");
+    assert_eq!(answer.body, (scope.number() + 1).to_string().into_bytes());
+    // A caller that does not answer is used as it is.
+    let kept = registry.resolve("fake://any").expect("shared caller");
+    assert!(std::ptr::addr_eq(Arc::as_ptr(&kept), Arc::as_ptr(&shared)));
 }

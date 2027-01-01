@@ -32,8 +32,9 @@ fn check_outbox_ownership(step: &StepWrite) -> Result<()> {
 
 /// Commits one logical step in a single transaction — or nothing.
 ///
-/// Write order inside the transaction: resolved waits → snapshot upsert → new wait rows →
-/// alias rows → outbox enqueues. Any failure (including a unique-live alias collision,
+/// Write order inside the transaction: instance row → resolved waits → new wait rows → alias
+/// rows → outbox enqueues. A step writes only while its instance's row is there and its owner
+/// holds the claim ([`crate::step::StepInstanceRow`]). Any failure (including a unique-live alias collision,
 /// surfaced as [`PersistenceError::AliasCollision`]) abandons the transaction: zero rows
 /// land in ANY table.
 pub async fn commit_step(pool: &MssqlPool, step: &StepWrite) -> Result<()> {
@@ -47,6 +48,17 @@ pub async fn commit_step(pool: &MssqlPool, step: &StepWrite) -> Result<()> {
 /// prove atomicity by dropping the transaction before commit; production callers use
 /// [`commit_step`].
 pub async fn write_step_in(client: &mut MssqlClient, step: &StepWrite) -> Result<()> {
+    // The instance row first: its conditions decide whether the step may be written at all, and
+    // its lock keeps a cancel or another replica off what the step writes next.
+    MssqlInstanceStore::write_step_snapshot_in(
+        client,
+        &step.deployment,
+        step.instance_id,
+        &step.snapshot,
+        &step.instance_row,
+    )
+    .await?;
+
     for node_id in &step.resolved_waits {
         client
             .execute(
@@ -80,16 +92,6 @@ pub async fn write_step_in(client: &mut MssqlClient, step: &StepWrite) -> Result
             .await
             .map_err(PersistenceError::mssql("step withdraw call outbox"))?;
     }
-
-    MssqlInstanceStore::persist_in(
-        client,
-        &step.deployment,
-        &crate::stores::InstanceState {
-            instance_id: step.instance_id,
-            serialised: step.snapshot.clone(),
-        },
-    )
-    .await?;
 
     for wait in &step.waits {
         // A node this same step resolved and re-parks is a NEW incarnation — reset its timer

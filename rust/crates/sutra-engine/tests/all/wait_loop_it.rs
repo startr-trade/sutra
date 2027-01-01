@@ -22,12 +22,14 @@ use sutra_bpmn::BpmnModelLoader;
 use sutra_channels::bridge::InstanceBridge;
 use sutra_channels::{
     ChannelBinding, ChannelEngine, CodecRegistry, DrainingSink, InboundChain, InboundMessage,
-    Namespace, ValidatorRegistry,
+    Namespace, TimerFireOutcome, ValidatorRegistry,
 };
 use sutra_engine::bridge::PersistenceBridge;
-use sutra_executor::{TaskRegistry, TokenExecutor};
+use sutra_executor::{TaskRegistry, TimerFire, TokenExecutor};
 use sutra_feel::FeelValue;
 use sutra_persistence::migrate::{apply_migrations, collect_migrations};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 const DEP: &str = "dep-0000000000000000000000e1";
 const TENANT: &str = "acme";
@@ -146,8 +148,12 @@ const TURNS: &str = r#"<?xml version="1.0"?>
 </bpmn:definitions>"#;
 
 fn engine(pool: PgPool, prompts: Rc<Cell<i64>>) -> ChannelEngine {
+    engine_of(TURNS, &["start-in", "turn-in"], pool, prompts)
+}
+
+fn engine_of(bpmn: &str, channels: &[&str], pool: PgPool, prompts: Rc<Cell<i64>>) -> ChannelEngine {
     let module = BpmnModelLoader::new()
-        .load(TURNS.as_bytes())
+        .load(bpmn.as_bytes())
         .expect("BPMN loads");
     let tasks = TaskRegistry::new().register("prompt", move |_, _| {
         prompts.set(prompts.get() + 1);
@@ -174,7 +180,7 @@ fn engine(pool: PgPool, prompts: Rc<Cell<i64>>) -> ChannelEngine {
             ValidatorRegistry::new(),
         ),
     );
-    for channel in ["start-in", "turn-in"] {
+    for channel in channels {
         builder = builder.with_binding(ChannelBinding::new(
             channel,
             namespace(),
@@ -279,4 +285,85 @@ fn a_message_catch_loop_parks_each_turn_fresh_and_retires_the_answered_key() {
         rt.block_on(waits(&pool)),
         [("W".to_string(), "RESOLVED".to_string())]
     );
+}
+
+/// [`TURNS`] with a timer of an hour in the place of the message catch.
+const TIMED_TURNS: &str = r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0">
+  <bpmn:process id="turns">
+    <bpmn:startEvent id="S">
+      <bpmn:extensionElements><q:source channel="start-in" name="req"/></bpmn:extensionElements>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="Prompt" implementation="${prompt}"/>
+    <bpmn:intermediateCatchEvent id="W">
+      <bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:exclusiveGateway id="G" default="toEnd"/>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Prompt"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="Prompt" targetRef="W"/>
+    <bpmn:sequenceFlow id="f3" sourceRef="W" targetRef="G"/>
+    <bpmn:sequenceFlow id="again" sourceRef="G" targetRef="Prompt">
+      <bpmn:conditionExpression>turn &lt; 3</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="toEnd" sourceRef="G" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+
+/// The instance and due time of the one waiting timer.
+async fn timer_wait(pool: &PgPool) -> (uuid::Uuid, OffsetDateTime) {
+    sqlx::query_as(
+        "SELECT instance_id, timer_due_at FROM waiting_event \
+         WHERE node_id = 'W' AND status = 'WAITING'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("one waiting timer")
+}
+
+/// A fire claimed for the first round arrives again after the loop has come back to the timer:
+/// it is stale, and the second round keeps its wait.
+#[ignore = "docker"]
+#[test]
+fn a_late_fire_does_not_end_a_newer_wait() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pool = rt.block_on(fresh_pool());
+    let prompts = Rc::new(Cell::new(0));
+    let engine = engine_of(
+        TIMED_TURNS,
+        &["start-in"],
+        pool.clone(),
+        Rc::clone(&prompts),
+    );
+    rt.block_on(engine.dispatch(&inbound("start-in", "hello", "s-1")))
+        .expect("the instance parks at turn 1");
+
+    let (instance, first_due) = rt.block_on(timer_wait(&pool));
+    let fire = TimerFire {
+        deployment: deployment(),
+        instance_id: instance.to_string(),
+        node_id: "W".to_string(),
+        due_at: first_due.format(&Rfc3339).expect("due time"),
+        fired_at: "2026-10-25T11:00:00Z".to_string(),
+    };
+    let first = rt
+        .block_on(engine.fire_timer(&fire))
+        .expect("the timer fires");
+    assert!(
+        matches!(first, TimerFireOutcome::Resumed { .. }),
+        "{first:?}"
+    );
+    let second_round = rt.block_on(timer_wait(&pool));
+    assert_ne!(second_round.1, first_due);
+
+    let late = rt
+        .block_on(engine.fire_timer(&fire))
+        .expect("the late fire");
+    assert!(matches!(late, TimerFireOutcome::Stale), "{late:?}");
+    assert_eq!(prompts.get(), 2, "the late fire ran nothing");
+    assert_eq!(rt.block_on(timer_wait(&pool)), second_round);
 }

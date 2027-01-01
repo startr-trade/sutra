@@ -25,10 +25,16 @@ const SQL_BEGIN: &str = "INSERT INTO inflight_sync_chain \
 const SQL_CLEAR: &str =
     "DELETE FROM inflight_sync_chain WHERE deployment_id = $1 AND instance_id = $2";
 
-/// Stranded markers of one deployment: held by a previous process on this host
-/// (`holder LIKE '<host>-%'` but not this process), or older than the bound.
-const SQL_STRANDED: &str = "SELECT instance_id, dedup_keys FROM inflight_sync_chain \
-     WHERE deployment_id = $1 AND ((holder LIKE $2 AND holder <> $3) OR started_at < $4)";
+/// Stranded markers of one deployment: older than the bound, or held by another process of this
+/// host (`holder LIKE '<host>-%'` but not this one) that holds no running lease
+/// `engine:<holder>`. Marker and lease are read in one statement, and an engine's lease is
+/// committed before its first marker, so an engine that is just starting is never taken for
+/// dead. With `$2` and `$3` null the age alone counts.
+const SQL_STRANDED: &str = "SELECT instance_id, dedup_keys FROM inflight_sync_chain m \
+     WHERE deployment_id = $1 AND ((holder LIKE $2 AND holder <> $3 \
+       AND NOT EXISTS (SELECT 1 FROM lease l \
+                        WHERE l.name = 'engine:' || m.holder AND l.expires_at > now())) \
+       OR started_at < $4)";
 
 const SQL_FORGET_DEDUP: &str =
     "DELETE FROM inbox_seen WHERE deployment_id = $1 AND channel = $2 AND event_id = $3";
@@ -172,10 +178,11 @@ impl PgInflightChainStore {
             .map_err(PersistenceError::db("inflight clear commit"))
     }
 
-    /// Release `deployment`'s stranded markers: one held by a previous process on `host` (any
-    /// holder starting `<host>-` other than `current_holder`), or older than `max_age`. For
-    /// each, in one deployment-scoped transaction: delete its dedup rows, its RUNNING admission
-    /// row when the instance has no stored row, and the marker. Returns how many were released.
+    /// Release `deployment`'s stranded markers: one held by another process of `host` (any
+    /// holder starting `<host>-` other than `current_holder`) that holds no running lease, or
+    /// older than `max_age`. For each, in one deployment-scoped transaction: delete its dedup
+    /// rows, its RUNNING admission row when the instance has no stored row, and the marker.
+    /// Returns how many were released.
     pub async fn sweep(
         &self,
         deployment: &DeploymentId,
@@ -183,8 +190,34 @@ impl PgInflightChainStore {
         current_holder: &str,
         max_age: std::time::Duration,
     ) -> Result<u64> {
-        let cutoff = OffsetDateTime::now_utc() - max_age;
         let host_pattern = format!("{}-%", escape_like(host));
+        self.release_stranded(
+            deployment,
+            Some(host_pattern),
+            Some(current_holder),
+            max_age,
+        )
+        .await
+    }
+
+    /// [`Self::sweep`] by age alone: releases the markers older than `max_age`, whoever holds
+    /// them. For a caller that cannot yet tell a dead holder from a running one.
+    pub async fn sweep_aged(
+        &self,
+        deployment: &DeploymentId,
+        max_age: std::time::Duration,
+    ) -> Result<u64> {
+        self.release_stranded(deployment, None, None, max_age).await
+    }
+
+    async fn release_stranded(
+        &self,
+        deployment: &DeploymentId,
+        host_pattern: Option<String>,
+        current_holder: Option<&str>,
+        max_age: std::time::Duration,
+    ) -> Result<u64> {
+        let cutoff = OffsetDateTime::now_utc() - max_age;
         let rows = {
             let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
             let rows = sqlx::query(SQL_STRANDED)

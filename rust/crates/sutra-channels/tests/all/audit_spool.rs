@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sutra_channels::audit_attempts::unsettled_attempts;
 use sutra_channels::audit_spool::{segment_name, write_checkpoint, SpoolFaultInjector};
-use sutra_channels::{AuditEvent, AuditSpool, AuditSpoolConfig, SpoolError};
+use sutra_channels::{AuditAttempt, AuditEvent, AuditSpool, AuditSpoolConfig, SpoolError};
 
 pub(crate) fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sutra-{name}-{}", uuid::Uuid::new_v4()));
@@ -40,6 +41,7 @@ pub(crate) fn event(sink: &str, seq: u32) -> AuditEvent {
         payload_json: "{}".into(),
         correlation: Default::default(),
         attempt: None,
+        ..Default::default()
     }
 }
 
@@ -56,7 +58,7 @@ fn segments(dir: &Path) -> Vec<String> {
 fn read_all(spool: &AuditSpool) -> Vec<(u64, u32)> {
     spool
         .reader(0)
-        .next_batch(100_000, spool.durable_through())
+        .next_batch(100_000, spool.durable_through(), usize::MAX)
         .unwrap()
         .into_iter()
         .map(|r| (r.n, r.event.seq))
@@ -468,6 +470,459 @@ async fn lone_barrier_does_not_wait_out_the_linger() {
         started.elapsed()
     );
     assert_eq!(spool.durable_through(), 1);
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_step_on_an_unhealthy_spool_gets_its_answer_at_once() {
+    let dir = temp_dir("spool-once");
+    let faults = Arc::new(SpoolFaultInjector::default());
+    let spool = AuditSpool::open_with_faults(config(&dir), Some(Arc::clone(&faults))).unwrap();
+    let sender = spool.sender();
+    faults.fail_next_syncs(u64::MAX);
+    sender.append(event("jsonl", 1));
+    // The first question writes a new segment before its sync fails, so it takes as long as the
+    // disk does. What it must get is the writer's own answer, not the end of its limit.
+    let answer = sender.barrier_once(Duration::from_secs(5)).await;
+    assert!(
+        matches!(&answer, Err(SpoolError::Io(e)) if e.kind() != std::io::ErrorKind::TimedOut),
+        "{answer:?}"
+    );
+    // The second meets an unhealthy spool, which answers without touching the disk.
+    let started = Instant::now();
+    let answer = sender.barrier_once(Duration::from_secs(5)).await;
+    assert!(matches!(answer, Err(SpoolError::Io(_))), "{answer:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "one question, one answer: {:?}",
+        started.elapsed()
+    );
+    assert!(!sender.ready_for_step());
+    faults.fail_next_syncs(0);
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_sync_is_not_ready_for_a_step() {
+    let dir = temp_dir("spool-stall");
+    let faults = Arc::new(SpoolFaultInjector::default());
+    let spool = AuditSpool::open_with_faults(config(&dir), Some(Arc::clone(&faults))).unwrap();
+    let sender = spool.sender();
+    assert!(sender.ready_for_step());
+    faults.stall_next_sync(Duration::from_millis(2500));
+    sender.append(event("jsonl", 1));
+    let limited = sender.barrier_once(Duration::from_millis(100)).await;
+    assert!(matches!(limited, Err(SpoolError::Io(_))), "{limited:?}");
+    assert!(sender.ready_for_step(), "a sync may take a moment");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!sender.ready_for_step(), "the sync has stalled");
+    sender.barrier().await.unwrap();
+    assert!(sender.ready_for_step(), "and is over");
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_stopped_writer_and_a_full_spool_are_not_ready() {
+    let dir = temp_dir("spool-stopped");
+    let spool = AuditSpool::open(config(&dir)).unwrap();
+    let sender = spool.sender();
+    assert!(sender.ready_for_step() && sender.accepting());
+    spool.crash();
+    assert!(!sender.accepting(), "nothing writes the spool");
+    assert!(!sender.ready_for_step());
+    let answer = sender.barrier_once(Duration::from_secs(1)).await;
+    assert!(matches!(answer, Err(SpoolError::Closed)), "{answer:?}");
+
+    let spool = AuditSpool::open(AuditSpoolConfig {
+        max_bytes: 1,
+        ..config(&dir)
+    })
+    .unwrap();
+    let sender = spool.sender();
+    sender.append(event("jsonl", 1));
+    let _ = sender.barrier_once(Duration::from_secs(5)).await;
+    let full = sender.barrier_once(Duration::from_secs(5)).await;
+    assert!(matches!(full, Err(SpoolError::Full { .. })), "{full:?}");
+    assert!(!sender.ready_for_step());
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_spool_notices_its_store_without_a_barrier() {
+    let dir = temp_dir("spool-caught-up");
+    let spool = AuditSpool::open(AuditSpoolConfig {
+        max_bytes: 1,
+        sinks: ["jsonl".to_string()].into_iter().collect(),
+        ..config(&dir)
+    })
+    .unwrap();
+    let sender = spool.sender();
+    sender.append(event("jsonl", 1));
+    let _ = sender.barrier_once(Duration::from_secs(5)).await;
+    let full = sender.barrier_once(Duration::from_secs(5)).await;
+    assert!(matches!(full, Err(SpoolError::Full { .. })), "{full:?}");
+    let store = crate::audit_shipper::RecordingStore::named("jsonl");
+    let shipper = sutra_channels::spawn_audit_shipper(
+        &tokio::runtime::Handle::current(),
+        &spool,
+        store,
+        sutra_channels::ShipperConfig::default(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sender.accepting() {
+        assert!(
+            Instant::now() < deadline,
+            "the writer counts again although nothing asks it"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shipper.shutdown(Duration::from_secs(1)).await;
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The removal of clear records deletes every shipped segment whatever its age, keeps one that
+/// some store has not shipped, and carries the numbering on.
+#[tokio::test]
+async fn drop_shipped_segments_keeps_only_what_is_not_shipped() {
+    let dir = temp_dir("spool-drop");
+    let id = three_segments(&dir).await;
+    write_checkpoint(&dir, "jsonl", &id, 1).unwrap();
+    let open = || AuditSpoolConfig {
+        sinks: ["jsonl".to_string()].into_iter().collect(),
+        ..config(&dir)
+    };
+    let spool = AuditSpool::open(open()).unwrap();
+    let dropped = spool.sender().drop_shipped_segments().await.unwrap();
+    assert_eq!(dropped.deleted, 1);
+    assert_eq!(dropped.kept, vec![segment_name(2)]);
+    spool.shutdown().unwrap();
+
+    write_checkpoint(&dir, "jsonl", &id, 2).unwrap();
+    let spool = AuditSpool::open(open()).unwrap();
+    let sender = spool.sender();
+    let dropped = sender.drop_shipped_segments().await.unwrap();
+    assert!(dropped.kept.is_empty(), "{dropped:?}");
+    assert_eq!(segments(&dir), vec![segment_name(3)]);
+    sender.append(event("jsonl", 3));
+    sender.barrier().await.unwrap();
+    assert_eq!(read_all(&spool), vec![(3, 3)]);
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A record written while redaction was off, with a value in the payload and in a correlation key.
+fn clear_event(instance: &str, seq: u32) -> AuditEvent {
+    AuditEvent {
+        instance_id: instance.into(),
+        payload_json: format!("{{\"secret\":\"V-{instance}-{seq}\"}}"),
+        correlation: [("orderRef".to_string(), format!("R-{instance}-{seq}"))]
+            .into_iter()
+            .collect(),
+        redaction_off: true,
+        ..event("jsonl", seq)
+    }
+}
+
+fn instances(ids: &[&str]) -> Arc<std::collections::HashSet<String>> {
+    Arc::new(ids.iter().map(|id| id.to_string()).collect())
+}
+
+/// One store, so that a marker and the records are all that is spooled.
+fn one_store(dir: &Path) -> AuditSpoolConfig {
+    AuditSpoolConfig {
+        sinks: ["jsonl".to_string()].into_iter().collect(),
+        ..config(dir)
+    }
+}
+
+/// `(content, modification time)` of every segment that holds something.
+fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
+    segments(dir)
+        .into_iter()
+        .map(|name| {
+            let path = dir.join(&name);
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            (name, std::fs::read(path).unwrap(), modified)
+        })
+        .filter(|(_, body, _)| !body.is_empty())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_erasure_empties_its_records_in_segments_that_stay() {
+    let dir = temp_dir("spool-erase");
+    // Every sync rotates; the linger leaves each sync to its barrier, so a group is a segment.
+    let spool = AuditSpool::open(AuditSpoolConfig {
+        segment_bytes: 1,
+        sync_linger: Duration::from_secs(5),
+        ..one_store(&dir)
+    })
+    .unwrap();
+    let sender = spool.sender();
+    let media = AuditEvent {
+        payload_json: "{\"media\":[{\"ref\":\"m-1\"}]}".into(),
+        ..clear_event("i-a", 5)
+    };
+    let marker = sutra_channels::OpenAttempt {
+        attempt: sutra_channels::AuditAttempt {
+            id: "a-1".into(),
+            base: 0,
+            at: "2026-11-24T12:00:00Z".into(),
+        },
+        deployment_id: media.deployment_id.clone(),
+        instance_id: "i-a".into(),
+        last_seq: 1,
+        terminal: false,
+        prepared: Vec::new(),
+        interruption: false,
+        records: sutra_channels::AttemptRecords::Spooled,
+    }
+    .marker(true);
+    let unmarked = AuditEvent {
+        redaction_off: false,
+        ..clear_event("i-a", 3)
+    };
+    let groups = [
+        vec![clear_event("i-a", 1), clear_event("i-b", 2)],
+        vec![unmarked, marker],
+        vec![media, clear_event("i-b", 6), clear_event("i-a", 7)],
+    ];
+    for group in groups {
+        for event in group {
+            sender.append(event);
+        }
+        sender.barrier().await.unwrap();
+    }
+    let before = snapshot(&dir);
+    assert_eq!(before.len(), 3);
+
+    let erased = sender.erase_clear_of(instances(&["i-a"])).await.unwrap();
+    assert_eq!(erased.dropped.deleted, 0);
+    assert_eq!((erased.records, erased.segments_rewritten), (3, 2));
+
+    let after = snapshot(&dir);
+    assert_eq!(after.len(), 3);
+    let mut changed = Vec::new();
+    for ((name, old, was), (same, new, is)) in before.iter().zip(&after) {
+        assert_eq!((name, old.len(), was), (same, new.len(), is));
+        let lines = |body: &[u8]| -> Vec<Vec<u8>> {
+            body.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect()
+        };
+        for (old, new) in lines(old).iter().zip(&lines(new)) {
+            if old != new {
+                let line: serde_json::Value = serde_json::from_slice(new).unwrap();
+                assert_eq!(line["instanceId"], "i-a");
+                assert_eq!(line["redactionOff"], true);
+                assert_eq!(line["correlation"], serde_json::json!({}));
+                changed.push((
+                    line["seq"].as_u64().unwrap(),
+                    line["payloadJson"].as_str().unwrap().to_string(),
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        changed,
+        vec![
+            (1, "{}".to_string()),
+            (5, "{\"media\":[{\"ref\":\"m-1\"}]}".to_string()),
+            (7, "{}".to_string()),
+        ]
+    );
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_reader_goes_on_over_a_rewritten_segment() {
+    let dir = temp_dir("spool-erase-reader");
+    let spool = AuditSpool::open(one_store(&dir)).unwrap();
+    let sender = spool.sender();
+    for seq in 1..=4 {
+        sender.append(clear_event("i-a", seq));
+    }
+    sender.barrier().await.unwrap();
+    let mut reader = spool.reader(0);
+    let first = reader.next_batch(2, 4, usize::MAX).unwrap();
+    let erased = sender.erase_clear_of(instances(&["i-a"])).await.unwrap();
+    assert_eq!((erased.records, erased.segments_rewritten), (4, 1));
+    let rest = reader.next_batch(10, 4, usize::MAX).unwrap();
+    let ns: Vec<u64> = first.iter().chain(&rest).map(|r| r.n).collect();
+    assert_eq!(ns, vec![1, 2, 3, 4]);
+    assert!(
+        rest.iter().all(|r| r.event.payload_json == "{}"),
+        "{rest:?}"
+    );
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn what_an_unfinished_rewrite_left_is_removed_at_open() {
+    let dir = temp_dir("spool-erase-left");
+    three_segments(&dir).await;
+    let left = dir.join(format!("{}.erase", segment_name(1)));
+    std::fs::write(&left, b"half of a segment").unwrap();
+    let spool = AuditSpool::open(one_store(&dir)).unwrap();
+    assert!(!left.exists());
+    assert_eq!(read_all(&spool), vec![(1, 1), (2, 2)]);
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_erasures_at_once_both_hold() {
+    let dir = temp_dir("spool-erase-twice");
+    let spool = AuditSpool::open(one_store(&dir)).unwrap();
+    let sender = spool.sender();
+    for seq in 1..=200 {
+        sender.append(clear_event(if seq % 2 == 0 { "i-a" } else { "i-b" }, seq));
+    }
+    sender.barrier().await.unwrap();
+    let (a, b) = tokio::join!(
+        sender.erase_clear_of(instances(&["i-a"])),
+        sender.erase_clear_of(instances(&["i-b"]))
+    );
+    assert_eq!(a.unwrap().records + b.unwrap().records, 200);
+    let records = spool.reader(0).next_batch(1000, 200, usize::MAX).unwrap();
+    assert_eq!(records.len(), 200);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.event.payload_json == "{}" && r.event.correlation.is_empty()),
+        "neither instance has a value left"
+    );
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_nobody_waits_for_are_synced_after_the_idle_time() {
+    let dir = temp_dir("spool-idle");
+    let spool = AuditSpool::open(AuditSpoolConfig {
+        sync_linger: Duration::from_millis(5),
+        idle_sync: Duration::from_millis(600),
+        ..config(&dir)
+    })
+    .unwrap();
+    let start = Instant::now();
+    spool.sender().append(event("jsonl", 1));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(spool.durable_through(), 0, "the linger does not sync it");
+    while spool.durable_through() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "never synced");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(start.elapsed() >= Duration::from_millis(600));
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_barrier_does_not_wait_for_the_idle_time() {
+    let dir = temp_dir("spool-idle-barrier");
+    let spool = AuditSpool::open(AuditSpoolConfig {
+        idle_sync: Duration::from_secs(600),
+        ..config(&dir)
+    })
+    .unwrap();
+    let sender = spool.sender();
+    sender.append(event("jsonl", 1));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(spool.durable_through(), 0);
+    let start = Instant::now();
+    sender.barrier().await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(spool.durable_through(), 1);
+    spool.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A closed spool that holds `events` in one segment, with the line at `damaged` (from 0)
+/// overwritten. With `closed`, an empty segment follows it, so it is no longer the one the
+/// writer appends to.
+pub(crate) async fn damaged_spool(
+    name: &str,
+    events: Vec<AuditEvent>,
+    damaged: usize,
+    closed: bool,
+) -> PathBuf {
+    let dir = temp_dir(name);
+    let spool = AuditSpool::open(config(&dir)).unwrap();
+    let sender = spool.sender();
+    let count = events.len() as u64;
+    for event in events {
+        sender.append(event);
+    }
+    sender.barrier().await.unwrap();
+    spool.shutdown().unwrap();
+    let segment = dir.join(segment_name(1));
+    damage_line(&segment, damaged);
+    if closed {
+        std::fs::write(dir.join(segment_name(count + 1)), b"").unwrap();
+    }
+    dir
+}
+
+/// Overwrite the line at `index` (from 0) of `segment`, keeping its length.
+pub(crate) fn damage_line(segment: &Path, index: usize) {
+    let mut body = std::fs::read(segment).unwrap();
+    let start = body
+        .split_inclusive(|b| *b == b'\n')
+        .take(index)
+        .map(<[u8]>::len)
+        .sum::<usize>();
+    let length = body[start..].iter().position(|b| *b == b'\n').unwrap();
+    body[start..start + length].fill(b'#');
+    std::fs::write(segment, body).unwrap();
+}
+
+#[tokio::test]
+async fn records_before_a_corrupt_line_are_handed_out() {
+    for closed in [false, true] {
+        let events = (1..=3).map(|seq| event("jsonl", seq)).collect();
+        let dir = damaged_spool("spool-corrupt", events, 1, closed).await;
+        let spool = AuditSpool::open(config(&dir)).unwrap();
+        let upto = spool.durable_through();
+        let mut reader = spool.reader(0);
+        let numbers = |reader: &mut sutra_channels::SpoolReader| {
+            reader
+                .next_batch(10, upto, usize::MAX)
+                .map(|batch| batch.iter().map(|r| r.n).collect::<Vec<_>>())
+        };
+        assert_eq!(numbers(&mut reader).unwrap(), vec![1], "closed: {closed}");
+        match numbers(&mut reader) {
+            Err(SpoolError::Corrupt { line, .. }) => assert_eq!(line, 2),
+            other => panic!("closed: {closed}: {other:?}"),
+        }
+        reader.skip_line().unwrap();
+        assert_eq!(numbers(&mut reader).unwrap(), vec![3], "closed: {closed}");
+        spool.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn recovery_reads_past_a_corrupt_line() {
+    let attempted = AuditEvent {
+        attempt: Some(AuditAttempt {
+            id: "a-1".into(),
+            base: 0,
+            at: "2026-11-24T12:00:00Z".into(),
+        }),
+        ..event("jsonl", 3)
+    };
+    let events = vec![event("jsonl", 1), event("jsonl", 2), attempted];
+    let dir = damaged_spool("spool-corrupt-recovery", events, 1, false).await;
+    let spool = AuditSpool::open(config(&dir)).unwrap();
+    let open = unsettled_attempts(&spool).expect("reads past the line");
+    let ids: Vec<&str> = open.iter().map(|o| o.attempt.id.as_str()).collect();
+    assert_eq!(ids, ["a-1"]);
     spool.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -72,6 +72,8 @@
 - [Deploy, hot-deploy, and rollback](operating/deploy-rollback.md)
 - [Instance migration](operating/instance-migration.md)
 - [Logging and audit](operating/logging.md)
+- [Several engines on one audit database](operating/several-engines-one-audit-database.md)
+- [Several engines in one process](operating/several-engines-one-process.md)
 - [Troubleshooting BPMN solutions](operating/troubleshooting.md)
 - [Upgrading](operating/upgrading.md)
   - [Upgrading to 0.9](operating/upgrading-0-9.md)

@@ -56,6 +56,23 @@ pub struct SourceFile {
     pub uses: Vec<UseLeaf>,
     /// `mod` declarations at the file's top level (name, inline?), for module-tree building.
     pub child_mods: Vec<ModDecl>,
+    /// The content redactors the file implements, with what each declares.
+    pub redactors: Vec<DeclaredRedactor>,
+}
+
+/// An `impl ContentRedactor for Type`, as its `classes()` is written.
+pub struct DeclaredRedactor {
+    pub type_name: String,
+    /// The `RedactionClass` values of `classes()`; empty when it declares none.
+    pub classes: Vec<DeclaredRedactorClass>,
+}
+
+/// One `RedactionClass` literal. A value the source computes is shown as its expression.
+pub struct DeclaredRedactorClass {
+    pub code: String,
+    pub description: String,
+    /// `None` when the paths are computed at run time.
+    pub paths: Option<Vec<String>>,
 }
 
 /// One flattened `use` leaf, tagged with the inline-module path it appears under so that

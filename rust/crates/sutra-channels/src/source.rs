@@ -16,8 +16,7 @@ use crate::diag::Diagnostic;
 use crate::dispatch::InboundMessage;
 use crate::sink::BoxFuture;
 use crate::transport_audit::{
-    transport_audit, TransportAuditEvent, TransportAuditOutcome, TransportAuditRegistry,
-    TransportAuditScope,
+    TransportAuditEvent, TransportAuditOutcome, TransportAuditRegistry, TransportAuditScope,
 };
 
 /// The leadership token gating a singleton consumer — the minimal view of the
@@ -125,7 +124,7 @@ impl DeliveryDropRecord {
     /// A permanent refusal: a WARN carrying [`codes::INBOUND_DELIVERY_DROPPED`] and the refusal's
     /// own code, and the deployment's audit record. Every delivery the engine refuses for good
     /// passes through here, whichever transport carried it.
-    pub fn report(&self, cause: &Diagnostic) {
+    pub fn report(&self, registry: &TransportAuditRegistry, cause: &Diagnostic) {
         tracing::warn!(
             code = codes::INBOUND_DELIVERY_DROPPED,
             cause_code = %cause.code,
@@ -135,18 +134,17 @@ impl DeliveryDropRecord {
             dedup_key = %self.dedup_key,
             content_type = self.content_type.as_deref().unwrap_or(""),
             body_bytes = self.body_bytes,
-            detail = %cause.message,
+            detail = %cause.log_text(),
+            sutra.redaction_off = cause.clear_until(),
+            sutra.redaction_off.codes = cause.clear_codes(),
             "inbound delivery refused and dropped: the transport settles it and it will not run"
         );
-        self.audit(cause);
+        self.audit(registry, cause);
     }
 
-    /// The audit record alone, for a refusal the transport has already logged under its own code.
-    pub fn audit(&self, cause: &Diagnostic) -> TransportAuditOutcome {
-        self.audit_into(transport_audit(), cause)
-    }
-
-    fn audit_into(
+    /// The audit record alone, into `registry`, for a refusal the transport has already logged
+    /// under its own code.
+    pub fn audit(
         &self,
         registry: &TransportAuditRegistry,
         cause: &Diagnostic,
@@ -214,6 +212,19 @@ pub trait InboundIntake: Send + Sync {
     /// back). The default reports nowhere; the engine's intake answers the engine's reporter.
     fn connectivity(&self) -> crate::connectivity::ConnectivityReporter {
         crate::connectivity::ConnectivityReporter::default()
+    }
+
+    /// Where the source appends its audit events: the registry of the engine behind this
+    /// intake. The default is a registry with no journal, so nothing is written.
+    fn transport_audit(&self) -> Arc<TransportAuditRegistry> {
+        Arc::default()
+    }
+
+    /// The identity a source that elects a leader takes its lease under: the engine's replica
+    /// id ([`crate::engine_scope::EngineScope::replica_id`]), which the engine's intake
+    /// answers. `None`, the default, leaves the election to take the process's.
+    fn lease_identity(&self) -> Option<String> {
+        None
     }
 }
 
@@ -441,7 +452,7 @@ mod tests {
         message.body = b"BODY-MUST-NOT-BE-LOGGED".to_vec().into();
         let record = DeliveryDropRecord::of(&message);
         let cause = Diagnostic::error(codes::INBOUND_VALIDATION_REJECT, "refused by the codec");
-        let log = logged(|| record.report(&cause));
+        let log = logged(|| record.report(&TransportAuditRegistry::new(), &cause));
         assert!(log.contains(" WARN "), "{log}");
         assert!(log.contains("SUTRA.INBOUND.DELIVERY_DROPPED"), "{log}");
         assert!(log.contains(codes::INBOUND_VALIDATION_REJECT), "{log}");
@@ -464,7 +475,7 @@ mod tests {
         let journal = Arc::new(crate::transport_audit::CapturingTransportAuditJournal::new());
         let registry = TransportAuditRegistry::new();
         registry.install(journal.clone());
-        let outcome = DeliveryDropRecord::of(&inbound("m-1")).audit_into(
+        let outcome = DeliveryDropRecord::of(&inbound("m-1")).audit(
             &registry,
             &Diagnostic::error(codes::INBOUND_VALIDATION_REJECT, "refused"),
         );

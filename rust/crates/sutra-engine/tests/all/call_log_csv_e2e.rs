@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use sutra_engine::{serve, DeploymentSourceKind, EngineConfig};
 
-const API_KEY: &str = "call-log-e2e-key";
+use crate::call_log_load_it::API_KEY;
 
 fn call_log_deployments_dir() -> PathBuf {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -74,6 +74,7 @@ fn config_for(deployments_dir: PathBuf) -> EngineConfig {
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: Default::default(),
     }
 }
 
@@ -121,6 +122,7 @@ fn http_post(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_engine_accepts_both_wire_forms_and_rejects_a_bad_batch_in_kind() {
+    // Read through a reference in the package; the load test sets the same value.
     std::env::set_var("CDR_UPLOAD_API_KEY", API_KEY);
     let deployments_dir = call_log_deployments_dir();
     let engine = serve(config_for(deployments_dir.clone()))

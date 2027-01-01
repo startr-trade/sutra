@@ -90,8 +90,14 @@ fn free_port() -> u16 {
 }
 
 fn make_public(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+    // A file has no mode to set here.
+    #[cfg(not(unix))]
+    let _ = (path, mode);
 }
 
 /// The queue manager's key repository: a PKCS#12 file holding the server certificate (label `qm`)

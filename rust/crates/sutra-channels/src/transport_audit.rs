@@ -5,15 +5,18 @@
 //! transport refused on a policy of its own, a session it recovered after a restart. Logging
 //! them is not enough — a log line is not the journal an operator reads back for an instance.
 //!
-//! A transport appends such an event through the process-wide [`transport_audit`] registry:
+//! A transport appends such an event through the registry of the engine it serves, which it takes
+//! from its intake (`InboundIntake::transport_audit`):
 //!
 //! - to an INSTANCE's journal, when it holds the [`TransportAuditContext`] the engine stamped on
 //!   the outbound message it is serving (a transport asks for that context by answering `true`
 //!   from `MessageSink::writes_audit_events` / `InlineCaller::writes_audit_events`);
 //! - otherwise to the DEPLOYMENT's journal, named by the module key of the channel it serves.
 //!
-//! The engine installs the journal at boot (and again on every activation, with the new
-//! deployment set); until it does — a transport's own tests, a process with no audit sink — an
+//! Each engine owns its registry and installs the journal into it at boot (and again on every
+//! activation, with the new deployment set). It installs the same journal in the process-wide
+//! [`transport_audit`] registry too, which holds that of the engine that started or activated
+//! last: it serves a process with one engine only. Until a journal is installed — a transport's own tests, a process with no audit sink — an
 //! append is a no-op answering [`TransportAuditOutcome::NotInstalled`]. The transport depends on
 //! this crate only, never on the engine.
 //!
@@ -33,6 +36,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use sutra_bpmn::qbindings::AuditCapture;
+use sutra_executor::listener::{
+    bounded_masked_list, MaskedItem, MaskedPart, REDACT_TRANSPORT_FIELD,
+};
 
 /// Reserved header the engine stamps on every request of an audited instance: the instance's
 /// audit routing (`capture=<level>[;sink=<name>]`). Kept on the message only for a transport
@@ -183,6 +189,9 @@ pub struct TransportAuditEvent {
     /// The names of the fields whose values are sensitive: recorded as the redaction
     /// placeholder, never as their value.
     pub sensitive: BTreeSet<String>,
+    /// The event holds values taken while redaction was off: its record is marked, however late
+    /// it is appended.
+    pub clear_values: bool,
 }
 
 impl TransportAuditEvent {
@@ -195,6 +204,7 @@ impl TransportAuditEvent {
             diagnostic_json: None,
             fields: serde_json::Map::new(),
             sensitive: BTreeSet::new(),
+            clear_values: false,
         }
     }
 
@@ -207,6 +217,12 @@ impl TransportAuditEvent {
     pub fn with_sensitive_field(mut self, name: &str, value: impl Into<serde_json::Value>) -> Self {
         self.sensitive.insert(name.to_string());
         self.with_field(name, value)
+    }
+
+    /// Say that the event holds values taken while redaction was off.
+    pub fn written_in_clear(mut self) -> Self {
+        self.clear_values = true;
+        self
     }
 
     pub fn with_node(mut self, node_id: &str) -> Self {
@@ -280,6 +296,37 @@ pub fn transport_audit_payload(capture: AuditCapture, event: &TransportAuditEven
         }
     }
     serde_json::Value::Object(fields).to_string()
+}
+
+/// [`transport_audit_payload`] with nothing masked, for the records written while redaction is
+/// off.
+pub fn transport_audit_payload_clear(capture: AuditCapture, event: &TransportAuditEvent) -> String {
+    if capture != AuditCapture::Payload {
+        return "{}".to_string();
+    }
+    serde_json::Value::Object(event.fields.clone()).to_string()
+}
+
+/// What [`transport_audit_payload`] masked in the record of `event`.
+pub fn transport_audit_masked(
+    capture: AuditCapture,
+    event: &TransportAuditEvent,
+) -> Vec<MaskedItem> {
+    if capture != AuditCapture::Payload {
+        return Vec::new();
+    }
+    bounded_masked_list(
+        event
+            .sensitive
+            .iter()
+            .filter(|name| event.fields.contains_key(name.as_str()))
+            .map(|name| {
+                let mut item = MaskedItem::new(MaskedPart::Payload, REDACT_TRANSPORT_FIELD);
+                item.name = Some(name.clone());
+                item
+            })
+            .collect(),
+    )
 }
 
 /// What became of an append.
@@ -367,7 +414,9 @@ impl TransportAuditRegistry {
 
 static REGISTRY: LazyLock<TransportAuditRegistry> = LazyLock::new(TransportAuditRegistry::new);
 
-/// The process-wide registry the engine installs its journal into and transports append to.
+/// The process-wide registry. It holds the journal of the engine that started or activated last,
+/// so it serves a process with one engine; a transport takes the registry of its own engine from
+/// its intake.
 pub fn transport_audit() -> &'static TransportAuditRegistry {
     &REGISTRY
 }

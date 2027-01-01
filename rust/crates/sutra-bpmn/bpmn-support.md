@@ -23,7 +23,7 @@ parks iff its inner/wrapped flow does.
 | BPMN 2.0 XML | `Node` variant | Wait state | Notes |
 |---|---|---|---|
 | `<startEvent>` (± `<timerEventDefinition>`) | `StartEvent` | no | The process entry point. Triggered EITHER by an inbound message on one of its `<q:source channel>` channels OR by a timer schedule — never both; a start declaring both trigger contracts is rejected at load. A timer start arms a durable schedule row at activation and fires with EMPTY variables; its timer may be a FEEL expression over `config.<key>` only, resolved then. |
-| `<endEvent>` | `EndEvent` | no | Ends this token's path; other live tokens keep running. |
+| `<endEvent>` | `EndEvent` | no | Ends this token's path; other live tokens keep running. With a compensation, message, signal or escalation definition it throws first (the rows below the table). |
 | `<endEvent>` + `<terminateEventDefinition>` | `TerminateEndEvent` | no | Ends the whole instance, not just this token. |
 | `<endEvent>` + `<errorEventDefinition>` | `ErrorEvent` | no | Throws a BPMN error for a boundary / event sub-process to catch. An empty code means "any error". |
 | `<endEvent>` + `<cancelEventDefinition>` | `CancelEndEvent` | no | Valid only inside a `<transaction>` — rolls its store transaction back. |
@@ -31,7 +31,7 @@ parks iff its inner/wrapped flow does.
 | `<intermediateCatchEvent>` + `<linkEventDefinition>` | `LinkCatchEvent` | no | The synchronous goto target of a link throw — a jump, not a park. Each link name must have exactly one catch. |
 | `<intermediateCatchEvent>` + `<messageEventDefinition>` | `MessageCatchEvent` | **yes** | Parks until a correlated inbound arrives on one of its channels. Correlation is by `<q:alias>`. |
 | `<intermediateCatchEvent>` + `<timerEventDefinition>` | `TimerCatchEvent` | **yes** | Parks a durable TIMER `waiting_event` row due at the resolved instant. `<timeDuration>` and `<timeDate>` only — `<timeCycle>` is rejected here (a token cannot park at a node that fires repeatedly). Either may be a FEEL expression instead of a literal, evaluated when the token arrives. |
-| `<boundaryEvent>` | `BoundaryEvent` | no | Attached to an activity. An error boundary with no code catches any error; on a channel-call task it catches the call's permanent failure under the failure's own diagnostic code. `BoundaryKind`: Error, Compensation, Escalation, Cancel, Timer. A timer boundary needs a wait-capable host (channel-call serviceTask / userTask) — it fires when the host's park outlives the duration. `@cancelActivity="false"` makes it non-interrupting. A `<timeDuration>` / `<timeDate>` may be a FEEL expression, evaluated when the host parks. |
+| `<boundaryEvent>` | `BoundaryEvent` | no | Attached to an activity. An error boundary with no code catches any error; on a channel-call task it catches the call's permanent failure under the failure's own diagnostic code. `BoundaryKind`: Error, Compensation, Escalation, Cancel, Timer. A timer boundary needs a wait-capable host (channel-call serviceTask / userTask) — it fires when the host's park outlives the duration. `@cancelActivity="false"` makes it non-interrupting. A `<timeDuration>` / `<timeDate>` may be a FEEL expression, evaluated when the host parks. An error boundary on a sub-process of any kind or on a call activity catches an error that leaves it. A compensation handler runs like any other path. A compensation throw runs the handlers of all completed activities of its scope that are not compensated yet, the latest first, once for each completion. A handler is drawn with an association or a sequence flow. It reads the variables as they are when it runs, so several runs for the laps of a loop all see the last lap's values. A loop through an activity with a compensation boundary adds an entry to the stored history for each lap; keep such loops below some thousand laps. An escalation boundary on a sub-process of any kind or on a call activity catches what is thrown inside, at any depth; the innermost match catches. One on an activity without an inner scope catches what is thrown beside it in the same scope. |
 | `<serviceTask implementation="…">` | `ServiceTask` | **when** `@implementation` starts with `channel:` | Routed on `@implementation` by task-kind precedence. A `channel:`-prefixed implementation is a channel call: it parks until the correlated response (or its `<q:timeout>` boundary). Anything else is a registered task or a template, and runs inline. |
 | `<serviceTask>` with data associations or `<q:decode>`, no `@implementation` | `DataTask` | no | Declarative: its store reads, `<q:decode>` steps, FEEL assignments and store writes ARE its behaviour. No registered task is resolved. |
 | `<scriptTask>` + `<script>` | `ScriptTask` | no | `<bpmn:script>` names a file in the module's `scripts/` folder (SRL). |
@@ -40,18 +40,29 @@ parks iff its inner/wrapped flow does.
 | `<sendTask>` | `SendTask` | no | Emit-and-continue; its `<q:send>` is required (enforced at load). Binds `sent`, the view of what it put on the wire, for the steps after it. |
 | `<businessRuleTask>` | `BusinessRuleTask` | no | Evaluates a DMN decision file and merges the result into the variables. |
 | `<userTask>` | `UserTask` | **yes** | Parks until an external relay resumes the instance on one of its channels. The engine holds the wait only; assignment, forms and task lists belong to a service beside it. |
-| `<callActivity>` | `CallActivity` | no | Invokes another process by `@calledElement` (optionally cross-module via a namespace). Data associations on the call itself are rejected — pass data through the called process's declared variables. The called process runs within the caller's step, so it must not wait. |
+| `<callActivity>` | `CallActivity` | no | Invokes another process by `@calledElement` (optionally cross-module via a namespace). Data associations on the call itself are rejected — pass data through the called process's declared variables. The called process runs within the caller's step, so it must not wait. Inside a transaction the called process joins it. |
 | `<subProcess>` | `SubProcess` | inherited | Embedded: expanded inline and run synchronously by the inline runner. See "Scope constraints" — the inline runners cannot park mid-scope. |
-| `<transaction>` | `TransactionSubProcess` | inherited | One store transaction around the inner flow; a `<cancelEventDefinition>` end rolls it back. |
-| `<adHocSubProcess>` | `AdHocSubProcess` | no | Activities with no enforced sequence flow, run in document order until a FEEL `<completionCondition>` holds. |
+| `<transaction>` | `TransactionSubProcess` | inherited | One store transaction around the inner flow; a `<cancelEventDefinition>` end rolls it back. Scopes and called processes inside join it; a transaction inside it can be cancelled on its own, and its commit counts only when the outer one commits. Store writes of the compensation handlers of a cancelled transaction are rolled back with it. |
+| `<adHocSubProcess>` | `AdHocSubProcess` | no | Activities without an incoming flow start one after another in document order; flows drawn inside are followed. Every kind of activity runs, a sub-process or a looped activity included. Ends early when a FEEL `<completionCondition>` holds, tested after each activity. `ordering` makes no difference: activities always run one after another. An activity that two others lead to runs once for each. |
 | `<subProcess triggeredByEvent="true">` | `EventSubProcess` | no | ERROR-TRIGGERED ONLY. Fires when an error escapes an activity in its enclosing scope and no boundary event catches it. Message/timer/signal triggers are rejected — those are wait states, so model them on the stateful surface instead. |
 | `<eventBasedGateway>` | `EventBasedGateway` | no | Races its outgoing arms: the FIRST to fire wins and the losing arms are retired in the same transaction that advances the winner. The gateway itself does not park — it arms its TARGETS, which are already wait states, so one token enters and one leaves. Every arm must be a catch event or a `<receiveTask>` (an arm that does not wait would resolve instantly and make the others unreachable), and at least two are required. `Exclusive` and non-instantiating only: `eventGatewayType="Parallel"` and `@instantiate="true"` are rejected. |
 | `<exclusiveGateway>` | `ExclusiveGateway` | no | XOR. At most one outgoing flow fires, chosen by FEEL condition in document order, with `@default` as the fallback. |
 | `<inclusiveGateway>` | `InclusiveGateway` | no | OR-fork / OR-join. |
 | `<parallelGateway>` | `ParallelGateway` | no | AND-fork / AND-join. |
 | `<complexGateway>` | `ComplexGateway` | no | Inclusive-style fork plus a FEEL `<activationCondition>` N-of-M join. |
-| `<multiInstanceLoopCharacteristics>` (marker on an activity) | `MultiInstance` | inherited | Wraps the inner activity. Iterations run one after another within one durable step, also when marked parallel, driven by `<loopCardinality>` or a `loopDataInputRef` collection, with an optional FEEL `<completionCondition>`. A null element binds null. Wait activities, transactions and event sub-processes cannot be looped: see "Scope constraints". |
-| `<standardLoopCharacteristics>` (marker on an activity) | `StandardLoop` | inherited | Wraps the inner activity. Test-before (while) or test-after (repeat) on a FEEL `<loopCondition>`, bounded by `@loopMaximum`. Wait activities, transactions and event sub-processes cannot be looped: see "Scope constraints". |
+| `<multiInstanceLoopCharacteristics>` (marker on an activity) | `MultiInstance` | inherited | Wraps the inner activity. Iterations run one after another within one durable step, also when marked parallel, driven by `<loopCardinality>` or a `loopDataInputRef` collection, with an optional FEEL `<completionCondition>`. A null element binds null. Each iteration of a service task or send task emits its own message. Wait activities, transactions and event sub-processes cannot be looped: see "Scope constraints". |
+| `<standardLoopCharacteristics>` (marker on an activity) | `StandardLoop` | inherited | Wraps the inner activity. Test-before (while) or test-after (repeat) on a FEEL `<loopCondition>`, bounded by `@loopMaximum`. Each iteration of a service task or send task emits its own message. Wait activities, transactions and event sub-processes cannot be looped: see "Scope constraints". |
+
+## End events that throw
+
+These load into `Node::EndEvent`, which carries the throw: it runs, then the path ends.
+
+| BPMN 2.0 XML | What it does |
+|---|---|
+| `<endEvent>` + `<escalationEventDefinition>` | Raises the escalation. A token an interrupting boundary takes sends no reply and does not reach the end. |
+| `<endEvent>` + `<compensateEventDefinition>` | Runs the compensation handlers, all or those of `activityRef`. |
+| `<endEvent>` + `<messageEventDefinition>` | Sends its `<q:send>`. A new deploy requires one; a stored package without it ends here with a warning. |
+| `<endEvent>` + `<signalEventDefinition>` | Sends its `<q:send>`, when it has one. |
 
 ## Rejected flow nodes
 
@@ -67,12 +78,12 @@ The loader fails closed on these rather than ignoring them — diagnostic `SUTRA
 |---|---|
 | `<dataObject>` / `<dataObjectReference>` | Modelling-only; process data lives in `<q:variables>`. |
 | `<dataStore>` / `<dataStoreReference>` | Not a flow node, but `<dataStoreReference>` DOES carry `<q:store>`, which binds it to a durable key in a data store. |
-| `<laneSet>` / `<lane>`, artifacts, `<documentation>` | Inert process children. |
+| `<laneSet>` / `<lane>`, artifacts, `<documentation>` | Inert process children. An `<association>` from a compensation boundary event to its handler is read. |
 
 ## Scope constraints
 
-A sub-process and a called process run within one step, so nothing inside one can park a
-durable wait. The loader refuses the first rows. The rows marked *deploy* are refused by
+A sub-process, a called process and a compensation handler run within one step, so nothing
+inside one can park a durable wait. The loader refuses the first rows. The rows marked *deploy* are refused by
 `sutra lint`, `sutra package` and a new deploy; a package already stored still loads, and
 an instance that reaches such a wait fails with
 `SUTRA.DISPATCH.WAIT.UNSUPPORTED_CONTEXT`.
@@ -85,7 +96,9 @@ an instance that reaches such a wait fails with
 | An `<intermediateCatchEvent>` with an event definition other than message / timer / link | `SUTRA.PARSE.BPMN.UNSUPPORTED_CATCH_EVENT` |
 | *deploy*: a `<userTask>`, `<receiveTask>`, message catch or `<q:reply continue="true">` inside any sub-process | `SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE` |
 | *deploy*: a `<callActivity>` to a process with any parking node | `SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE` |
-| *deploy*: a loop marker on a user task, a receive task, a catch event or any other element that is not an activity, on a transaction or an event sub-process, or on an activity directly inside an ad-hoc sub-process | `SUTRA.CONFIG.BPMN.LOOP_NOT_APPLICABLE` |
+| *deploy*: a loop marker on a user task, a receive task, a catch event or any other element that is not an activity, or on a transaction or an event sub-process | `SUTRA.CONFIG.BPMN.LOOP_NOT_APPLICABLE` |
+| *deploy*: a wait on the path of a compensation handler | `SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE` |
+| *deploy*: a compensation boundary event with no handler | `SUTRA.PARSE.BOUNDARY_EVENT.INVALID_REF` |
 
 Model the parking node at the top level of the process instead.
 

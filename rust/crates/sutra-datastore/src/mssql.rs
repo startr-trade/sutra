@@ -23,6 +23,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value as Json;
@@ -140,6 +141,8 @@ struct MssqlPool {
 struct PoolInner {
     config: MssqlConfig,
     idle: Mutex<Vec<MssqlClient>>,
+    /// Set by [`MssqlPool::close`]; read and written under the lock of `idle`.
+    closed: AtomicBool,
 }
 
 impl MssqlPool {
@@ -148,17 +151,23 @@ impl MssqlPool {
             inner: Arc::new(PoolInner {
                 config,
                 idle: Mutex::new(Vec::new()),
+                closed: AtomicBool::new(false),
             }),
         }
     }
 
+    /// Drop the idle clients and give no connection from now on; a client that is out is
+    /// dropped when it comes back.
+    fn close(&self) {
+        let mut idle = self.inner.idle();
+        self.inner.closed.store(true, Ordering::SeqCst);
+        idle.clear();
+    }
+
     async fn acquire(&self) -> Result<PooledMssql, DataStoreError> {
         let idle = {
-            let mut guard = self
-                .inner
-                .idle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.inner.idle();
+            self.inner.refuse_when_closed()?;
             guard.pop()
         };
         let client = match idle {
@@ -173,9 +182,13 @@ impl MssqlPool {
                 .map_err(|e| DataStoreError::with_source("mssql tcp connect", e))?;
                 tcp.set_nodelay(true)
                     .map_err(|e| DataStoreError::with_source("mssql tcp nodelay", e))?;
-                tiberius::Client::connect(config, tcp.compat_write())
+                let client = tiberius::Client::connect(config, tcp.compat_write())
                     .await
-                    .map_err(|e| DataStoreError::with_source("mssql connect", e))?
+                    .map_err(|e| DataStoreError::with_source("mssql connect", e))?;
+                // Closed while the connect was under way: the client is dropped.
+                let _idle = self.inner.idle();
+                self.inner.refuse_when_closed()?;
+                client
             }
         };
         Ok(PooledMssql {
@@ -183,6 +196,23 @@ impl MssqlPool {
             pool: Arc::clone(&self.inner),
             discard: false,
         })
+    }
+}
+
+impl PoolInner {
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<MssqlClient>> {
+        // A push or a pop is one step, so a poisoned lock holds a whole list.
+        self.idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Asked with the lock of `idle` held.
+    fn refuse_when_closed(&self) -> Result<(), DataStoreError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(DataStoreError::new("the data store is closed"));
+        }
+        Ok(())
     }
 }
 
@@ -203,8 +233,11 @@ impl Drop for PooledMssql {
         if self.discard {
             return; // dropping the client closes the socket; the server rolls back
         }
-        if let (Some(client), Ok(mut idle)) = (self.client.take(), self.pool.idle.lock()) {
-            idle.push(client);
+        if let Some(client) = self.client.take() {
+            let mut idle = self.pool.idle();
+            if !self.pool.closed.load(Ordering::SeqCst) {
+                idle.push(client);
+            }
         }
     }
 }
@@ -244,6 +277,12 @@ struct StoreInner {
 }
 
 impl MssqlDataStore {
+    /// Close the store's connections: every clone of this handle shares the pool, which gives no
+    /// connection afterwards. A connection that is out is closed when it comes back.
+    pub async fn close(&self) {
+        self.inner.pool.close();
+    }
+
     /// Build a store from its declaration on the cutover table shape.
     pub fn from_definition(
         def: &StoreDefinition,
@@ -452,6 +491,12 @@ impl Drop for CoverageTx {
 }
 
 impl MssqlCoverageStore {
+    /// Close the store's connections: every clone of this handle shares the pool, which gives no
+    /// connection afterwards. A connection that is out is closed when it comes back.
+    pub async fn close(&self) {
+        self.inner.pool.close();
+    }
+
     /// Build the coverage store over the declared `coverage` store's own connection.
     pub fn from_definition(def: &StoreDefinition) -> Result<MssqlCoverageStore, DataStoreError> {
         Ok(MssqlCoverageStore {
@@ -1376,6 +1421,28 @@ impl MssqlDataStoreTx {
         ))
     }
 
+    /// Marks a point to go back to inside this transaction. `level` is 1 or more, and a level
+    /// is set again only after it was left.
+    pub fn savepoint<'a>(&'a mut self, level: u32) -> SendFuture<'a, Result<(), DataStoreError>> {
+        Box::pin(tx_savepoint_owned(self, level))
+    }
+
+    /// Undoes everything since savepoint `level` and forgets it. The transaction stays usable.
+    pub fn rollback_to_savepoint<'a>(
+        &'a mut self,
+        level: u32,
+    ) -> SendFuture<'a, Result<(), DataStoreError>> {
+        Box::pin(tx_rollback_to_savepoint_owned(self, level))
+    }
+
+    /// Forgets savepoint `level` and keeps what followed it.
+    pub fn release_savepoint<'a>(
+        &'a mut self,
+        level: u32,
+    ) -> SendFuture<'a, Result<(), DataStoreError>> {
+        Box::pin(tx_release_savepoint_owned(self, level))
+    }
+
     /// Commits and returns the connection to the pool.
     pub async fn commit(mut self) -> Result<(), DataStoreError> {
         run_batch(self.conn.client(), "COMMIT TRANSACTION")
@@ -1409,6 +1476,39 @@ impl Drop for MssqlDataStoreTx {
 }
 
 // ---- transaction-level bodies ----------------------------------------------
+
+async fn tx_savepoint_owned(tx: &mut MssqlDataStoreTx, level: u32) -> Result<(), DataStoreError> {
+    scope_savepoint_batch(tx, format!("SAVE TRANSACTION sutra_scope_{level}"), level).await
+}
+
+async fn tx_rollback_to_savepoint_owned(
+    tx: &mut MssqlDataStoreTx,
+    level: u32,
+) -> Result<(), DataStoreError> {
+    let undo = format!("ROLLBACK TRANSACTION sutra_scope_{level}");
+    scope_savepoint_batch(tx, undo, level).await
+}
+
+/// SQL Server has no statement that releases a savepoint: it stands until the transaction ends,
+/// and saving the same name again makes the name mean the later point.
+async fn tx_release_savepoint_owned(
+    _tx: &mut MssqlDataStoreTx,
+    _level: u32,
+) -> Result<(), DataStoreError> {
+    Ok(())
+}
+
+/// Sends a savepoint statement as a batch, as `BEGIN TRANSACTION` is sent, never as a prepared
+/// statement. The name carries only the level the caller counts, so no outside text reaches it.
+async fn scope_savepoint_batch(
+    tx: &mut MssqlDataStoreTx,
+    sql: String,
+    level: u32,
+) -> Result<(), DataStoreError> {
+    run_batch(tx.conn.client(), &sql).await.map_err(|e| {
+        DataStoreError::with_source(format!("savepoint {level} failed for '{}'", tx.store), e)
+    })
+}
 
 async fn tx_select_owned(
     tx: &mut MssqlDataStoreTx,

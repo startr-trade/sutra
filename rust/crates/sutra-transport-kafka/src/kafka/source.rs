@@ -467,10 +467,13 @@ async fn run_session(
                     message.partition(),
                     message.offset()
                 );
-                DeliveryDropRecord::of(&inbound).audit(&Diagnostic::error(
-                    codes::INBOUND_AUTH_REJECTED,
-                    "the credential did not match the expected key",
-                ));
+                DeliveryDropRecord::of(&inbound).audit(
+                    &intake.transport_audit(),
+                    &Diagnostic::error(
+                        codes::INBOUND_AUTH_REJECTED,
+                        "the credential did not match the expected key",
+                    ),
+                );
                 if let Err(end) = settle_record(
                     config,
                     consumer,

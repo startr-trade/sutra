@@ -6,9 +6,18 @@
 //! Unknown keys are ignored. An event appears once even if the files hold it twice (a record
 //! shipped twice): lines are deduplicated on `(deploymentId, instanceId, seq, attemptId)`, the
 //! first occurrence winning. A step re-run after a failed or lost commit re-emits its seqs under
-//! a new attempt; per `(deploymentId, attemptBase)` only the latest attempt's lines are shown
-//! (`attemptAt`, then `attemptId`): an earlier attempt from the same base never committed. A line
-//! without a positive `seq` (a transport event) is never deduplicated or superseded.
+//! a new attempt. A line without a positive `seq` (a transport event) is never deduplicated or
+//! superseded.
+//!
+//! A line kept although nobody can say whether its step committed carries `undecided`, and is shown
+//! with the reason. Only such a line is ever hidden. It is hidden when its reason shows that the
+//! database holds no record of the step or never answered, and a later attempt from the same
+//! `(deploymentId, attemptBase)` exists (`attemptAt`, then `attemptId`). An undecided cancel is
+//! also hidden when a decided pass of the same instance began after it: the instance ran on. Lines
+//! of two decided attempts from one base are both shown: they exist after an engine database was
+//! restored.
+//!
+//! The line of a named audit point is shown as `POINT <name> <key>`.
 
 use std::path::{Path, PathBuf};
 
@@ -39,7 +48,13 @@ struct AuditEvent {
     at: String,
     event_type: String,
     node_id: Option<String>,
+    undecided: Option<String>,
+    /// `<name> <key>` of a named audit point's line (the name alone without a key).
+    point: Option<String>,
 }
+
+/// The event an administrator's cancel writes.
+const INSTANCE_CANCELLED: &str = "SUTRA.INSTANCE_CANCELLED";
 
 pub fn execute(args: AuditReplayArgs, global: &GlobalArgs, io: &mut Io<'_>) -> i32 {
     let format = match report_format(global.format.as_deref()) {
@@ -132,11 +147,16 @@ pub fn execute(args: AuditReplayArgs, global: &GlobalArgs, io: &mut Io<'_>) -> i
                     at: text("at").unwrap_or_else(|| "-".to_owned()),
                     event_type: text("eventType").unwrap_or_else(|| "-".to_owned()),
                     node_id: text("nodeId"),
+                    undecided: text("undecided"),
+                    point: text("point").map(|name| match text("key") {
+                        Some(key) => format!("{name} {key}"),
+                        None => name,
+                    }),
                 },
             });
         }
     }
-    // The latest attempt per (deployment, base): the others never committed.
+    // The latest attempt per (deployment, base), which replaces a doubtful earlier one.
     let mut latest: std::collections::HashMap<(String, u32), sutra_channels::AuditAttempt> =
         Default::default();
     for line in &lines {
@@ -150,14 +170,36 @@ pub fn execute(args: AuditReplayArgs, global: &GlobalArgs, io: &mut Io<'_>) -> i
             }
         }
     }
+    // The decided passes, for the cancels nobody could decide.
+    let passes: Vec<sutra_channels::AuditAttempt> = lines
+        .iter()
+        .filter(|line| line.event.undecided.is_none())
+        .filter_map(|line| line.attempt.clone())
+        .filter(|a| a.base < sutra_channels::audit_attempts::ADMIN_EVENT_BASE)
+        .collect();
     let mut events: Vec<AuditEvent> = Vec::new();
     let mut stopped = false;
     for line in lines {
-        if let Some(a) = &line.attempt {
-            let winner = latest.get(&(line.deployment.clone(), a.base));
-            if winner.is_some_and(|w| w.id != a.id) {
-                continue;
-            }
+        let replaced = line.attempt.as_ref().is_some_and(|a| {
+            a.base < sutra_channels::audit_attempts::ADMIN_EVENT_BASE
+                && line.event.undecided.as_deref().is_some_and(|reason| {
+                    sutra_persistence::stores::REPLACEABLE_UNDECIDED.contains(&reason)
+                })
+                && latest
+                    .get(&(line.deployment.clone(), a.base))
+                    .is_some_and(|w| w.id != a.id)
+        });
+        if replaced {
+            continue;
+        }
+        let overtaken = line.event.event_type == INSTANCE_CANCELLED
+            && line.event.undecided.is_some()
+            && line
+                .attempt
+                .as_ref()
+                .is_some_and(|cancel| passes.iter().any(|pass| pass.is_later_than(cancel)));
+        if overtaken {
+            continue;
         }
         let hit_until = args.until.as_deref() == Some(line.event.event_type.as_str());
         events.push(line.event);
@@ -185,10 +227,18 @@ pub fn execute(args: AuditReplayArgs, global: &GlobalArgs, io: &mut Io<'_>) -> i
             for event in &events {
                 let _ = writeln!(
                     io.out,
-                    "{}  {:<28} node={}",
+                    "{}  {:<28} node={}{}",
                     event.at,
-                    event.event_type,
-                    event.node_id.as_deref().unwrap_or("-")
+                    match &event.point {
+                        Some(point) => format!("{} {point}", event.event_type),
+                        None => event.event_type.clone(),
+                    },
+                    event.node_id.as_deref().unwrap_or("-"),
+                    event
+                        .undecided
+                        .as_deref()
+                        .map(|reason| format!("  (undecided: {reason})"))
+                        .unwrap_or_default()
                 );
             }
             if stopped {
@@ -207,11 +257,17 @@ pub fn execute(args: AuditReplayArgs, global: &GlobalArgs, io: &mut Io<'_>) -> i
                 "instanceId": args.instance_id,
                 "tenant": args.tenant,
                 "stoppedAt": stopped_at,
-                "events": events.iter().map(|e| serde_json::json!({
-                    "at": e.at,
-                    "eventType": e.event_type,
-                    "nodeId": e.node_id,
-                })).collect::<Vec<_>>(),
+                "events": events.iter().map(|e| {
+                    let mut event = serde_json::json!({
+                        "at": e.at,
+                        "eventType": e.event_type,
+                        "nodeId": e.node_id,
+                    });
+                    if let Some(reason) = &e.undecided {
+                        event["undecided"] = serde_json::json!(reason);
+                    }
+                    event
+                }).collect::<Vec<_>>(),
             });
             let _ = writeln!(io.out, "{payload}");
         }
@@ -282,6 +338,37 @@ mod tests {
         assert!(out.contains("INSTANCE_STARTED"), "{out}");
         assert!(out.contains("INSTANCE_COMPLETED"), "{out}");
         assert!(out.contains("(2 events shown)"), "{out}");
+    }
+
+    #[test]
+    fn replay_prints_a_point() {
+        let jsonl = scratch_file(
+            "point.jsonl",
+            concat!(
+                "{\"instanceId\":\"inst-9\",\"seq\":1,\"eventType\":\"POINT\",\"at\":\"t1\",\"nodeId\":\"LogReply\",\"point\":\"in.partner.reply\",\"key\":\"A-17\",\"fields\":{}}\n",
+                "{\"instanceId\":\"inst-9\",\"seq\":2,\"eventType\":\"POINT\",\"at\":\"t2\",\"nodeId\":\"LogSent\",\"point\":\"out.partner.sent\",\"fields\":{}}\n",
+                "{\"instanceId\":\"inst-9\",\"seq\":3,\"eventType\":\"NODE_LEFT\",\"at\":\"t3\",\"nodeId\":\"End\"}\n",
+            ),
+        );
+        let (code, out, _) = run(AuditReplayArgs {
+            instance_id: "inst-9".into(),
+            from_jsonl: Some(jsonl),
+            tenant: None,
+            until: None,
+        });
+        assert_eq!(code, crate::exit::OK);
+        assert!(
+            out.contains("t1  POINT in.partner.reply A-17  node=LogReply\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("t2  POINT out.partner.sent       node=LogSent\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("t3  NODE_LEFT                    node=End\n"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -408,8 +495,9 @@ mod tests {
         assert!(out.contains("(4 events shown)"), "{out}");
     }
 
-    /// A step re-run after a lost commit took another path. The files hold both attempts;
-    /// the replay shows only the later (committed) one, and a record shipped twice once.
+    /// A step re-run after a lost commit took another path, and nobody could ask the database how
+    /// the first attempt ended. The files hold both; the replay shows only the later one, and a
+    /// record shipped twice once.
     #[test]
     fn replayed_step_with_different_path_keeps_committed_audit() {
         let jsonl = scratch_file(
@@ -417,8 +505,8 @@ mod tests {
             concat!(
                 "{\"instanceId\":\"inst-7\",\"deploymentId\":\"dep-1\",\"seq\":1,\"eventType\":\"INSTANCE_STARTED\",\"at\":\"start\",\"attemptId\":\"a0\",\"attemptBase\":0,\"attemptAt\":\"2026-11-24T10:00:00Z\"}\n",
                 "{\"instanceId\":\"inst-7\",\"deploymentId\":\"dep-1\",\"seq\":2,\"eventType\":\"INSTANCE_SUSPENDED\",\"at\":\"park\",\"attemptId\":\"a0\",\"attemptBase\":0,\"attemptAt\":\"2026-11-24T10:00:00Z\"}\n",
-                "{\"instanceId\":\"inst-7\",\"deploymentId\":\"dep-1\",\"seq\":3,\"eventType\":\"NODE_LEFT\",\"nodeId\":\"TimerPath\",\"at\":\"lost-1\",\"attemptId\":\"a1\",\"attemptBase\":2,\"attemptAt\":\"2026-11-24T10:01:00Z\"}\n",
-                "{\"instanceId\":\"inst-7\",\"deploymentId\":\"dep-1\",\"seq\":4,\"eventType\":\"NODE_LEFT\",\"nodeId\":\"TimerPath2\",\"at\":\"lost-2\",\"attemptId\":\"a1\",\"attemptBase\":2,\"attemptAt\":\"2026-11-24T10:01:00Z\"}\n",
+                "{\"instanceId\":\"inst-7\",\"deploymentId\":\"dep-1\",\"seq\":3,\"eventType\":\"NODE_LEFT\",\"nodeId\":\"TimerPath\",\"at\":\"lost-1\",\"undecided\":\"query-failed\",\"attemptId\":\"a1\",\"attemptBase\":2,\"attemptAt\":\"2026-11-24T10:01:00Z\"}\n",
+                "{\"instanceId\":\"inst-7\",\"deploymentId\":\"dep-1\",\"seq\":4,\"eventType\":\"NODE_LEFT\",\"nodeId\":\"TimerPath2\",\"at\":\"lost-2\",\"undecided\":\"query-failed\",\"attemptId\":\"a1\",\"attemptBase\":2,\"attemptAt\":\"2026-11-24T10:01:00Z\"}\n",
                 "{\"instanceId\":\"inst-7\",\"deploymentId\":\"dep-1\",\"seq\":3,\"eventType\":\"NODE_LEFT\",\"nodeId\":\"ReplyPath\",\"at\":\"kept\",\"attemptId\":\"a2\",\"attemptBase\":2,\"attemptAt\":\"2026-11-24T10:02:00.5Z\"}\n",
                 "{\"instanceId\":\"inst-7\",\"deploymentId\":\"dep-1\",\"seq\":3,\"eventType\":\"NODE_LEFT\",\"nodeId\":\"ReplyPath\",\"at\":\"kept-twice\",\"attemptId\":\"a2\",\"attemptBase\":2,\"attemptAt\":\"2026-11-24T10:02:00.5Z\"}\n",
                 "{\"instanceId\":\"inst-7\",\"deploymentId\":\"dep-1\",\"seq\":0,\"eventType\":\"media.CALL\",\"at\":\"transport\"}\n",
@@ -437,5 +525,110 @@ mod tests {
         assert!(!out.contains("kept-twice"), "{out}");
         assert!(out.contains("transport"), "{out}");
         assert!(out.contains("(4 events shown)"), "{out}");
+    }
+
+    #[test]
+    fn replay_shows_the_mark_and_drops_an_overtaken_cancel() {
+        let cancel_base = sutra_channels::audit_attempts::ADMIN_EVENT_BASE;
+        let line =
+            |instance: &str, seq: u32, event: &str, id: &str, base: u32, at: &str, extra: &str| {
+                format!(
+                    "{{\"instanceId\":\"{instance}\",\"deploymentId\":\"dep-1\",\"seq\":{seq},\
+                 \"eventType\":\"{event}\",\"at\":\"{event}-{id}\",\"attemptId\":\"{id}\",\
+                 \"attemptBase\":{base},\"attemptAt\":\"{at}\"{extra}}}\n"
+                )
+            };
+        let (early, late) = ("2026-12-31T10:00:00Z", "2026-12-31T11:00:00Z");
+        let doubt = ",\"undecided\":\"behind\"";
+        let ran_on = [
+            line("inst-6", 1, "INSTANCE_STARTED", "a", 0, early, doubt),
+            line(
+                "inst-6",
+                1,
+                "SUTRA.INSTANCE_CANCELLED",
+                "c",
+                cancel_base,
+                early,
+                doubt,
+            ),
+            line("inst-6", 2, "INSTANCE_RESUMED", "b", 1, late, ""),
+        ]
+        .concat();
+        let (code, out, _) = run(AuditReplayArgs {
+            instance_id: "inst-6".into(),
+            from_jsonl: Some(scratch_file("overtaken.jsonl", &ran_on)),
+            tenant: None,
+            until: None,
+        });
+        assert_eq!(code, crate::exit::OK);
+        assert!(out.contains("(undecided: behind)"), "{out}");
+        assert!(!out.contains("SUTRA.INSTANCE_CANCELLED"), "{out}");
+        assert!(out.contains("(2 events shown)"), "{out}");
+
+        // No later decided pass: the cancel stays, with its mark.
+        let stayed = [
+            line("inst-7", 1, "INSTANCE_STARTED", "a", 0, early, ""),
+            line(
+                "inst-7",
+                1,
+                "SUTRA.INSTANCE_CANCELLED",
+                "c",
+                cancel_base,
+                late,
+                doubt,
+            ),
+        ]
+        .concat();
+        let (_, out, _) = run(AuditReplayArgs {
+            instance_id: "inst-7".into(),
+            from_jsonl: Some(scratch_file("stayed.jsonl", &stayed)),
+            tenant: None,
+            until: None,
+        });
+        assert!(out.contains("SUTRA.INSTANCE_CANCELLED"), "{out}");
+        assert!(out.contains("(2 events shown)"), "{out}");
+    }
+
+    /// After an engine database was restored, an instance runs again from a number it had passed.
+    /// Both attempts committed, so both histories are shown; only a doubtful attempt whose reason
+    /// shows that its step did not commit gives way to the later one.
+    #[test]
+    fn replay_shows_both_histories_after_a_restore() {
+        let line = |node: &str, id: &str, at: &str, extra: &str| {
+            format!(
+                "{{\"instanceId\":\"inst-8\",\"deploymentId\":\"dep-1\",\"seq\":3,\
+                 \"eventType\":\"NODE_LEFT\",\"nodeId\":\"{node}\",\"at\":\"{node}\",\
+                 \"attemptId\":\"{id}\",\"attemptBase\":2,\"attemptAt\":\"{at}\"{extra}}}\n"
+            )
+        };
+        let jsonl = [
+            line("lost-history", "a1", "2026-11-24T10:01:00Z", ""),
+            line(
+                "moved-database",
+                "a2",
+                "2026-11-24T10:02:00Z",
+                ",\"undecided\":\"other-database\"",
+            ),
+            line(
+                "never-answered",
+                "a3",
+                "2026-11-24T10:03:00Z",
+                ",\"undecided\":\"query-failed\"",
+            ),
+            line("rerun", "a4", "2026-11-24T10:04:00Z", ""),
+        ]
+        .concat();
+        let (code, out, _) = run(AuditReplayArgs {
+            instance_id: "inst-8".into(),
+            from_jsonl: Some(scratch_file("restored.jsonl", &jsonl)),
+            tenant: None,
+            until: None,
+        });
+        assert_eq!(code, crate::exit::OK);
+        assert!(out.contains("lost-history"), "{out}");
+        assert!(out.contains("moved-database"), "{out}");
+        assert!(!out.contains("never-answered"), "{out}");
+        assert!(out.contains("rerun"), "{out}");
+        assert!(out.contains("(3 events shown)"), "{out}");
     }
 }

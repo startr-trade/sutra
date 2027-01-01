@@ -5,11 +5,11 @@
 use std::collections::BTreeMap;
 
 use sutra_persistence::mssql::step::{commit_step_with_timers, write_step_with_timers_in};
-use sutra_persistence::mssql::stores::MssqlWaitStateStore;
+use sutra_persistence::mssql::stores::{MssqlInstanceStore, MssqlWaitStateStore};
 use sutra_persistence::mssql::MssqlTx;
 use sutra_persistence::snapshot::InstanceSnapshot;
-use sutra_persistence::step::{StepTimerWait, StepWait, StepWrite};
-use sutra_persistence::stores::{WaitStateStore, WaitingFilter, STATUS_RESOLVED};
+use sutra_persistence::step::{StepInstanceRow, StepTimerWait, StepWait, StepWrite};
+use sutra_persistence::stores::{InstanceStore, WaitStateStore, WaitingFilter, STATUS_RESOLVED};
 use time::Duration;
 use uuid::Uuid;
 
@@ -40,6 +40,7 @@ fn park_step(instance_id: Uuid) -> StepWrite {
         outbox: vec![],
         withdrawn_call_nodes: Vec::new(),
         inbox_seen: Vec::new(),
+        instance_row: StepInstanceRow::New,
     }
 }
 
@@ -221,7 +222,18 @@ async fn re_recording_a_timer_resets_status_and_due_at() {
 
     // A fresh park of the same node re-arms it with a NEW due-at.
     let due2 = now_micros() + Duration::seconds(10);
-    commit_step_with_timers(&pool, &park_step(instance), &[timer("T1", due2)])
+    assert!(MssqlInstanceStore::new(pool.clone())
+        .claim(&dep_a(), instance, "host-a")
+        .await
+        .unwrap());
+    let again = StepWrite {
+        instance_row: StepInstanceRow::Stored {
+            claim_owner: "host-a".to_owned(),
+            read_at: None,
+        },
+        ..park_step(instance)
+    };
+    commit_step_with_timers(&pool, &again, &[timer("T1", due2)])
         .await
         .unwrap();
     let claimed = store.claim_due_timers(&dep_a(), due2, 10).await.unwrap();

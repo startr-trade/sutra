@@ -17,11 +17,14 @@ use sutra_channels::{
     TransportAuditContext, TransportAuditEvent, TransportAuditOutcome, TransportAuditRegistry,
     TransportAuditScope,
 };
+use sutra_engine::audit_owner::AuditIdentity;
 use sutra_engine::audit_sinks::SqlAuditStore;
 use sutra_engine::transport_audit::{DeploymentAuditRoute, EngineTransportAuditJournal};
 use sutra_persistence::migrate::{apply_migrations, collect_migrations};
 use sutra_persistence::stores::{AuditEventRow, PgAuditEventStore};
 use uuid::Uuid;
+
+use crate::audit_admin_support::{self as admin, Engine, Options};
 
 const DEP: &str = "dep-000000000000000000000088";
 const MODULE: &str = "acme/calls/1.0.0";
@@ -100,6 +103,11 @@ async fn fresh_pool() -> PgPool {
         .expect("pool")
 }
 
+/// The one database stands for the engine database too.
+fn identity(pool: &PgPool) -> AuditIdentity {
+    AuditIdentity::new(pool.clone(), pool.clone())
+}
+
 /// A registry holding the engine's journal, appending to a spool (in a temporary directory) that
 /// a shipper loads into the SQL store. `route` is the deployment's.
 fn journal(
@@ -117,7 +125,7 @@ fn journal(
     let shipper = sutra_channels::spawn_audit_shipper(
         &tokio::runtime::Handle::current(),
         &spool,
-        Arc::new(SqlAuditStore::new(pool.clone())),
+        Arc::new(SqlAuditStore::new(identity(pool))),
         sutra_channels::ShipperConfig::default(),
     );
     let journal = EngineTransportAuditJournal::new(
@@ -198,6 +206,14 @@ fn engine_row(instance: Uuid, seq: i32, event_type: &str) -> AuditEventRow {
         payload_json: "{}".into(),
         spool_ref: None,
         attempt: None,
+        undecided: None,
+        masked_json: None,
+        redaction_off: false,
+        point: None,
+        point_key: None,
+        fields_json: None,
+        correlation_json: None,
+        trace_id: None,
     }
 }
 
@@ -205,7 +221,8 @@ fn engine_row(instance: Uuid, seq: i32, event_type: &str) -> AuditEventRow {
 #[tokio::test]
 async fn a_transport_event_lands_in_the_instance_and_deployment_journals() {
     let pool = fresh_pool().await;
-    let engine = PgAuditEventStore::new(pool.clone());
+    let engine =
+        PgAuditEventStore::new(pool.clone(), identity(&pool).owner().await.expect("engine"));
     let instance = Uuid::new_v4();
     // The engine has written the instance's first two events.
     engine
@@ -402,4 +419,80 @@ async fn capture_none_consistent_with_execution_audit() {
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(rows(&pool).await.is_empty());
+}
+
+/// A process that waits for an answer on the channel `more`, keyed on `answer.ref`. `version`
+/// only tells two packages apart.
+pub(crate) fn answered_wait(version: &str) -> Vec<u8> {
+    let body = r#"<bpmn:receiveTask id="Wait" name="VERSION">
+      <bpmn:extensionElements>
+        <q:source channel="more" name="answer"/>
+        <q:alias name="key" expression="answer.ref" unique="true"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f3</bpmn:outgoing>
+    </bpmn:receiveTask>
+    <bpmn:sequenceFlow id="f3" sourceRef="Wait" targetRef="End"/>
+    <bpmn:endEvent id="End"><bpmn:incoming>f3</bpmn:incoming></bpmn:endEvent>"#
+        .replace("VERSION", version);
+    admin::package(&admin::Fixture {
+        extension: r#"<q:audit events="all" capture="payload"/>"#,
+        start: r#"<q:source channel="go" name="payload"/>"#,
+        first: "Wait",
+        body: &body,
+        channels: &["more"],
+        files: &[],
+        pool: None,
+    })
+}
+
+/// Send the engine a key no instance carries, which it refuses and records.
+async fn send_unknown_key(engine: &Engine, key: &str) {
+    let (status, answer) = engine
+        .call("POST", "/channels/more", &format!(r#"{{"ref":"{key}"}}"#))
+        .await;
+    assert!(status >= 400, "{status} {answer}");
+}
+
+/// The uncorrelated-message records of an audit database, each as one text.
+async fn uncorrelated(audit: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT a::text FROM audit_event a WHERE event_type = 'inbound.RELAY_UNCORRELATED'",
+    )
+    .fetch_all(audit)
+    .await
+    .expect("rows")
+}
+
+/// Two engines of one process with one module key: what each records about a message no instance
+/// owns lands in its own audit store, whichever engine started or activated last.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker"]
+async fn two_engines_in_one_process_record_in_their_own_stores() {
+    let a = Engine::boot(&answered_wait("one"), Options::default()).await;
+    let b = Engine::boot(&answered_wait("one"), Options::default()).await;
+    a.park(r#"{"ref":"K-A"}"#).await;
+    b.park(r#"{"ref":"K-B"}"#).await;
+
+    // B started last.
+    send_unknown_key(&a, "NOBODY-A").await;
+    // Now A activated last.
+    a.redeploy(&answered_wait("two")).await;
+    send_unknown_key(&b, "NOBODY-B").await;
+
+    let audit_a = a.audit.clone().expect("audit database of A");
+    let audit_b = b.audit.clone().expect("audit database of B");
+    // Shutdown ships what the spools hold.
+    a.running.shutdown().await;
+    b.running.shutdown().await;
+
+    let of_a = uncorrelated(&audit_a).await;
+    let of_b = uncorrelated(&audit_b).await;
+    assert!(
+        of_a.len() == 1 && of_a[0].contains("NOBODY-A"),
+        "A's store: {of_a:?}"
+    );
+    assert!(
+        of_b.len() == 1 && of_b[0].contains("NOBODY-B"),
+        "B's store: {of_b:?}"
+    );
 }

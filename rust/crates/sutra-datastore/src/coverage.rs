@@ -600,6 +600,18 @@ impl CoverageStore {
         }
     }
 
+    /// Close the connections of the store, as [`crate::postgres::PostgresCoverageStore::close`]
+    /// and its siblings do.
+    pub async fn close(&self) {
+        match self {
+            CoverageStore::Pg(s) => s.close().await,
+            #[cfg(feature = "mysql")]
+            CoverageStore::Mysql(s) => s.close().await,
+            #[cfg(feature = "mssql")]
+            CoverageStore::Mssql(s) => s.close().await,
+        }
+    }
+
     /// The declared store name (the author's — always `coverage` in practice).
     pub fn name(&self) -> &str {
         dispatch!(self, s => s.name())

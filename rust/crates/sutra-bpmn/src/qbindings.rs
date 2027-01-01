@@ -302,12 +302,32 @@ pub struct SendBinding {
     pub headers: Vec<HeaderAttr>,
 }
 
-/// Parsed per-element `<q:audit>` — the capture level of one flow node. A node-level
-/// `<q:audit>` only ever opts its node out (`capture="none"`); where audit is stored is a
-/// deployment setting, never a BPMN one, so the element carries no sink.
+/// Parsed per-element `<q:audit>` — what one flow node says about its own audit. `capture="none"`
+/// opts the node out and `point` names an audit point; where audit is stored is a deployment
+/// setting, never a BPMN one, so the element carries no sink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditBinding {
     pub capture: AuditCapture,
+    /// The audit point the node declares; `None` when the element has no `point`.
+    pub point: Option<AuditPointBinding>,
+}
+
+/// The audit point of one flow node: `<q:audit point="…" key="…">` with its `<q:field>` children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditPointBinding {
+    pub name: String,
+    /// FEEL source text; this crate parses none of it.
+    pub key: Option<String>,
+    /// In declaration order, names unique.
+    pub fields: Vec<AuditFieldBinding>,
+}
+
+/// One `<q:field name="…" expression="…"/>` of an audit point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditFieldBinding {
+    pub name: String,
+    /// FEEL source text; this crate parses none of it.
+    pub expression: String,
 }
 
 /// Parsed `<q:onValidation>` — payload-failure policy.

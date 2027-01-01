@@ -15,6 +15,8 @@ use std::collections::HashMap;
 pub use crate::audit_spool::SpoolRecord;
 use crate::diag::Diagnostic;
 use crate::sink::BoxFuture;
+use sutra_executor::audit_point::POINT_FIELD_FAILED;
+use sutra_executor::listener::{bounded_masked_list, masked_list_to_json, MaskedItem};
 
 /// A sink write could not be persisted (best-effort — never fails execution).
 pub const AUDIT_SINK_WRITE_FAILED: &str = "SUTRA.AUDIT.SINK.WRITE_FAILED";
@@ -32,7 +34,7 @@ pub const AUDIT_CAPTURE_MEDIA: &str = "media";
 /// event_type, node_id, diagnostic_code, diagnostic_json, payload_json`) and, via
 /// [`Self::to_jsonl`], onto the `sutra audit-replay --from-jsonl` line contract
 /// (`instanceId, tenant, eventType, at, nodeId`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditEvent {
     /// The SINGLE sink this event routes to (`"sql"` | `"jsonl"` | `"otel"`), resolved from the
     /// process's audit policy. The dispatcher delivers the event to exactly this sink (one source of
@@ -63,15 +65,46 @@ pub struct AuditEvent {
     /// `correlation.<name>` attribute per key; the SQL row does not store it.
     pub correlation: std::collections::BTreeMap<String, String>,
     /// The pass that emitted the event (`None` for an event outside a pass: transport events,
-    /// deployment-level and engine-written events). For each `(deployment, instance,
-    /// attempt.base)` the stores keep only the latest attempt's events: an earlier attempt from
-    /// the same base is one that never committed.
+    /// deployment-level and engine-written events). See [`AuditAttempt`] for which rows of an
+    /// attempt a store may replace.
     pub attempt: Option<AuditAttempt>,
+    /// Why nobody can say whether the step of this record committed; `None` when the outcome is
+    /// known. The events may describe a step whose effects the database does not hold, although
+    /// the calls the step made did happen.
+    pub undecided: Option<String>,
+    /// What was masked in this record: one entry per masked item, without any value. Left out of
+    /// every written form when empty.
+    pub masked: Vec<MaskedItem>,
+    /// The record was written while redaction was off.
+    pub redaction_off: bool,
+    /// The named audit point of a `POINT` record; `None` on every other record. The written
+    /// forms carry its members (`point`, `key`, `fields`, `traceId`) only when it is there, so
+    /// every other record keeps its form.
+    pub point: Option<Box<AuditPoint>>,
+    /// The trace id of the instance's correlation state, set on `POINT` records only.
+    pub trace_id: Option<String>,
+}
+
+/// What a named audit point records: its declared name, its key and its fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AuditPoint {
+    /// The declared name of the point.
+    pub name: String,
+    /// The key the point is found by; `None` leaves the `key` member out.
+    pub key: Option<String>,
+    /// The values the point records, by field name.
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// One pass of an instance on a lane, from its seed (a start, or a resume from a snapshot or
-/// chain) to the hand-off of its seq. At most one pass from a given base commits, and it is the
-/// last one from that base, so a later attempt supersedes an earlier one from the same base.
+/// chain) to the hand-off of its seq.
+///
+/// A store replaces only rows marked `undecided`. A row without the mark belongs to a step that
+/// committed and stays, also when another attempt shares its base: after a restore both histories
+/// are kept. A marked row goes when another attempt from the same base began later and its reason
+/// is `query-failed`, `status-gone` or `no-database`, since the instance then stood at that number
+/// again. With another reason the database changed under the step, and the row stays. A marked
+/// `SUTRA.INSTANCE_CANCELLED` goes when a decided pass of the instance began later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditAttempt {
     /// A random id, one per pass.
@@ -121,10 +154,29 @@ impl AuditEvent {
         if !self.correlation.is_empty() {
             obj.insert("correlation".into(), serde_json::json!(self.correlation));
         }
+        if let Some(p) = &self.point {
+            obj.insert("point".into(), serde_json::json!(p.name));
+            if let Some(key) = &p.key {
+                obj.insert("key".into(), serde_json::json!(key));
+            }
+            obj.insert("fields".into(), serde_json::json!(p.fields));
+            if let Some(trace_id) = &self.trace_id {
+                obj.insert("traceId".into(), serde_json::json!(trace_id));
+            }
+        }
         if let Some(a) = &self.attempt {
             obj.insert("attemptId".into(), serde_json::json!(a.id));
             obj.insert("attemptBase".into(), serde_json::json!(a.base));
             obj.insert("attemptAt".into(), serde_json::json!(a.at));
+        }
+        if let Some(reason) = &self.undecided {
+            obj.insert("undecided".into(), serde_json::json!(reason));
+        }
+        if !self.masked.is_empty() {
+            obj.insert("masked".into(), masked_list_to_json(&self.masked));
+        }
+        if self.redaction_off {
+            obj.insert("redactionOff".into(), serde_json::json!(true));
         }
         serde_json::Value::Object(obj).to_string()
     }
@@ -162,12 +214,12 @@ pub trait AuditSink: Send + Sync {
 use std::cell::RefCell;
 
 use sutra_bpmn::SutraError;
-use sutra_executor::listener::{ExecutionListener, InstanceEvent, TokenEvent};
+use sutra_executor::listener::{ClearAudit, ExecutionListener, InstanceEvent, TokenEvent};
 
 use crate::audit_spool::AuditSpoolSender;
 
 /// A random attempt id (UUID v4 text, from the OS random source).
-fn new_attempt_id() -> String {
+pub(crate) fn new_attempt_id() -> String {
     let mut bytes = [0u8; 16];
     if getrandom::getrandom(&mut bytes).is_err() {
         // No OS randomness: fall back to the clock and a process counter, still unique here.
@@ -197,6 +249,10 @@ fn new_attempt_id() -> String {
 /// [`AuditSink::ship`]. 256 events is about 25 process instances' worth of metadata-level audit;
 /// past that the commit is no longer the cost that dominates a write.
 pub const AUDIT_BATCH_MAX: usize = 256;
+
+/// The most spool line bytes a shipper reads into one batch. A record larger than this is a batch
+/// of its own.
+pub const AUDIT_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// The [`ExecutionListener`] that turns per-instance / per-node execution lifecycle callbacks into
 /// [`AuditEvent`]s and appends them (non-blocking) to the audit spool. Registered on the executor
@@ -260,6 +316,17 @@ impl AuditListener {
         if let Some(tracker) = &self.tracker {
             tracker.settle(&self.spool, succeeded);
         }
+    }
+
+    /// The spool and the attempt tracker, for what settles attempts outside a step's commit;
+    /// `None` without a tracker.
+    pub(crate) fn attempt_log(
+        &self,
+    ) -> Option<(
+        &AuditSpoolSender,
+        &crate::audit_attempts::AuditAttemptTracker,
+    )> {
+        self.tracker.as_ref().map(|tracker| (&self.spool, tracker))
     }
 
     /// The next seq of `instance_id`, and the attempt it belongs to (with a tracker): the pass's
@@ -337,10 +404,20 @@ impl AuditListener {
         instance_id: &str,
         event_type: &str,
         node_id: Option<String>,
+        diagnostic_code: Option<String>,
         diagnostic_json: Option<String>,
         payload_json: Option<String>,
         correlation: &std::collections::BTreeMap<String, String>,
+        masked: &[MaskedItem],
+        clear: Option<&ClearAudit>,
+        point: Option<Box<AuditPoint>>,
+        trace_id: Option<String>,
     ) {
+        // While redaction is off the record takes the unmasked values, and the mark comes with
+        // them: a record written in clear is never unmarked, however late it is appended. The
+        // list of what was masked stays: it says what would have been.
+        let correlation = clear.map_or(correlation, |c| &c.correlation);
+        let payload_json = clear.and_then(|c| c.payload_json.clone()).or(payload_json);
         let (seq, attempt) = self.next_seq(deployment, instance_id);
         if let (Some(tracker), Some(a)) = (&self.tracker, &attempt) {
             tracker.observe(&a.id, seq, event_type);
@@ -354,16 +431,25 @@ impl AuditListener {
             at: (self.clock)(),
             event_type: event_type.to_string(),
             node_id,
-            diagnostic_code: None,
+            diagnostic_code,
             diagnostic_json,
             // `<q:audit capture="payload">` supplies the redacted variable snapshot; a metadata
             // node (the default) carries `"{}"`.
             payload_json: payload_json.unwrap_or_else(|| "{}".to_string()),
             correlation: correlation.clone(),
+            masked: masked.to_vec(),
             attempt,
+            redaction_off: clear.is_some(),
+            point,
+            trace_id,
+            ..Default::default()
         };
-        // Never blocks; the step's commit waits for the spool's sync (the bridge's barrier).
-        self.spool.append(event);
+        // Never blocks. With a tracker the record is kept for the step's transaction or appended
+        // to the spool, whose sync the step's commit waits for (the bridge's barrier).
+        match &self.tracker {
+            Some(tracker) => tracker.record(&self.spool, event),
+            None => self.spool.append(event),
+        }
     }
 
     fn tenant_of(event: &InstanceEvent) -> &str {
@@ -371,6 +457,14 @@ impl AuditListener {
     }
     fn tenant_of_token(event: &TokenEvent) -> &str {
         event.labels.get("tenant").map(String::as_str).unwrap_or("")
+    }
+}
+
+/// A failure as its record shows it: in clear while redaction is off.
+fn failure_text(event: &InstanceEvent, diagnostic: &SutraError) -> String {
+    match event.clear.as_ref().and_then(|c| c.failure.as_ref()) {
+        Some(failure) => format!("[{}] {}", diagnostic.code, failure.text()),
+        None => diagnostic.to_string(),
     }
 }
 
@@ -388,7 +482,12 @@ impl ExecutionListener for AuditListener {
             None,
             None,
             None,
+            None,
             &e.correlation,
+            &e.masked,
+            e.clear.as_deref(),
+            None,
+            None,
         );
     }
     fn on_instance_completed(&self, e: &InstanceEvent) {
@@ -404,7 +503,12 @@ impl ExecutionListener for AuditListener {
             None,
             None,
             None,
+            None,
             &e.correlation,
+            &e.masked,
+            e.clear.as_deref(),
+            None,
+            None,
         );
         // The instance is finished: nothing emits for it again.
         self.seqs.borrow_mut().remove(&e.instance_id);
@@ -422,7 +526,12 @@ impl ExecutionListener for AuditListener {
             None,
             None,
             None,
+            None,
             &e.correlation,
+            &e.masked,
+            e.clear.as_deref(),
+            None,
+            None,
         );
     }
     fn on_instance_resumed(&self, e: &InstanceEvent) {
@@ -438,7 +547,12 @@ impl ExecutionListener for AuditListener {
             None,
             None,
             None,
+            None,
             &e.correlation,
+            &e.masked,
+            e.clear.as_deref(),
+            None,
+            None,
         );
     }
     fn on_instance_failed(&self, e: &InstanceEvent, diagnostic: &SutraError) {
@@ -452,10 +566,17 @@ impl ExecutionListener for AuditListener {
             &e.instance_id,
             "INSTANCE_FAILED",
             None,
-            Some(serde_json::json!({ "error": diagnostic.to_string() }).to_string()),
+            Some(diagnostic.code.clone()),
+            Some(serde_json::json!({ "error": failure_text(e, diagnostic) }).to_string()),
             None,
             &e.correlation,
+            &e.masked,
+            e.clear.as_deref(),
+            None,
+            None,
         );
+        // A failed instance is finished for this lane: a resume of it seeds from what was stored.
+        self.seqs.borrow_mut().remove(&e.instance_id);
     }
     fn on_token_entered(&self, e: &TokenEvent) {
         // `audit_sink == None` = suppressed (node `capture="none"`) or process not audited.
@@ -471,24 +592,67 @@ impl ExecutionListener for AuditListener {
             "NODE_ENTERED",
             Some(e.node_id.clone()),
             None,
+            None,
             e.payload_json.clone(),
             &e.correlation,
+            &e.masked,
+            e.clear.as_deref(),
+            None,
+            None,
         );
     }
     fn on_token_left(&self, e: &TokenEvent) {
         let Some(sink) = e.audit_sink.clone() else {
             return;
         };
+        // A node with a named point records it in place of `NODE_LEFT`.
+        let Some(record) = &e.point else {
+            self.emit(
+                sink,
+                e.deployment.value(),
+                Self::tenant_of_token(e),
+                &e.instance_id,
+                "NODE_LEFT",
+                Some(e.node_id.clone()),
+                None,
+                None,
+                None,
+                &e.correlation,
+                &e.masked,
+                e.clear.as_deref(),
+                None,
+                None,
+            );
+            return;
+        };
+        // Built while redaction is off, the record carries the values as they are, too.
+        let (key, fields) = match &record.clear {
+            Some(clear) => (&clear.key, &clear.fields),
+            None => (&record.key, &record.fields),
+        };
+        let point = AuditPoint {
+            name: record.name.clone(),
+            key: key.clone(),
+            fields: fields.clone(),
+        };
+        let faulted = !record.faults.is_empty();
+        let mut masked = e.masked.clone();
+        masked.extend(record.masked.iter().cloned());
         self.emit(
             sink,
             e.deployment.value(),
             Self::tenant_of_token(e),
             &e.instance_id,
-            "NODE_LEFT",
+            "POINT",
             Some(e.node_id.clone()),
-            None,
+            faulted.then(|| POINT_FIELD_FAILED.to_string()),
+            faulted.then(|| serde_json::json!({ "fields": record.faults }).to_string()),
             None,
             &e.correlation,
+            &bounded_masked_list(masked),
+            e.clear.as_deref(),
+            Some(Box::new(point)),
+            e.trace_id.clone(),
         );
     }
 }
@@ -525,7 +689,7 @@ mod tests {
         runtime.block_on(spool.sender().barrier()).unwrap();
         spool
             .reader(0)
-            .next_batch(10_000, spool.durable_through())
+            .next_batch(10_000, spool.durable_through(), usize::MAX)
             .unwrap()
             .into_iter()
             .map(|r| r.event)
@@ -547,6 +711,7 @@ mod tests {
             payload_json: "{\"amount\":10}".into(),
             correlation: Default::default(),
             attempt: None,
+            ..Default::default()
         }
     }
 
@@ -603,6 +768,8 @@ mod tests {
             module_version: "1.0".into(),
             audit_sink: Some("jsonl".to_string()),
             correlation: keys.clone(),
+            masked: Default::default(),
+            clear: None,
         };
         let token = TokenEvent {
             deployment: dep,
@@ -613,6 +780,10 @@ mod tests {
             audit_sink: Some("jsonl".to_string()),
             payload_json: None,
             correlation: keys.clone(),
+            masked: Default::default(),
+            clear: None,
+            point: None,
+            trace_id: None,
         };
         let (spool, dir) = test_spool();
         let listener = AuditListener::new(spool.sender(), || "t".to_string());
@@ -646,6 +817,8 @@ mod tests {
             module_version: "1.0".into(),
             audit_sink: Some("jsonl".to_string()),
             correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
         };
         let token = TokenEvent {
             deployment: dep.clone(),
@@ -656,6 +829,10 @@ mod tests {
             audit_sink: Some("jsonl".to_string()),
             payload_json: None,
             correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
+            point: None,
+            trace_id: None,
         };
 
         // First pass: STARTED=1, NODE_ENTERED=2, SUSPENDED=3 — the persisted high-water is 3.
@@ -716,6 +893,8 @@ mod tests {
             module_version: "1.0".into(),
             audit_sink: Some("jsonl".to_string()),
             correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
         };
         let (spool, dir) = test_spool();
         let lane = AuditListener::new(spool.sender(), || "2026-11-24T10:00:00Z".to_string())
@@ -775,6 +954,8 @@ mod tests {
                 module_version: "1.0".into(),
                 audit_sink: Some("jsonl".to_string()),
                 correlation: Default::default(),
+                masked: Default::default(),
+                clear: None,
             };
             start_lane.on_instance_started(&inst);
             start_lane.on_instance_suspended(&inst);
@@ -816,6 +997,10 @@ mod tests {
             audit_sink: Some("jsonl".to_string()),
             payload_json: Some(captured.to_string()),
             correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
+            point: None,
+            trace_id: None,
         };
         // NODE_ENTERED carries the captured (already-redacted) payload verbatim.
         listener.on_token_entered(&token);
@@ -829,6 +1014,121 @@ mod tests {
         let left = events.next().unwrap();
         assert_eq!(left.event_type, "NODE_LEFT");
         assert_eq!(left.payload_json, "{}");
+        drop(spool);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn failed_instance() -> sutra_executor::listener::InstanceEvent {
+        sutra_executor::listener::InstanceEvent {
+            deployment: sutra_executor::DeploymentId::of("dep-000000000000000000000001").unwrap(),
+            labels: Default::default(),
+            instance_id: "i-1".into(),
+            process_id: "p".into(),
+            module_version: "1.0".into(),
+            audit_sink: Some("jsonl".to_string()),
+            correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
+        }
+    }
+
+    /// The mark comes with the unmasked values, not from a second look at a clock: values taken
+    /// while a window was open are marked however late their record is appended.
+    #[test]
+    fn a_clear_record_is_always_marked() {
+        use sutra_executor::failure_text::ClearText;
+        use sutra_executor::listener::{ClearAudit, ExecutionListener};
+
+        let (spool, dir) = test_spool();
+        // The window of this process has ended by the time of the append.
+        spool.set_redaction_window(std::sync::Arc::new(
+            crate::redaction_window::RedactionWindow::closed(),
+        ));
+        let listener = AuditListener::new(spool.sender(), || "t".to_string());
+        let mut event = failed_instance();
+        event.correlation = [("holder".to_string(), "***".to_string())].into();
+        event.clear = Some(Box::new(ClearAudit {
+            correlation: [("holder".to_string(), "K-1".to_string())].into(),
+            payload_json: None,
+            failure: Some(ClearText::new(
+                "key K-1 refused",
+                "2020-01-01T00:00:00Z",
+                Default::default(),
+            )),
+        }));
+        listener.on_instance_failed(
+            &event,
+            &sutra_bpmn::SutraError::new("SUTRA.TEST.BROKEN", "key *** refused"),
+        );
+        let events = spooled(&spool);
+        assert!(events[0].redaction_off);
+        assert_eq!(events[0].correlation["holder"], "K-1");
+        assert_eq!(
+            events[0].diagnostic_json.as_deref(),
+            Some(r#"{"error":"[SUTRA.TEST.BROKEN] key K-1 refused"}"#)
+        );
+        drop(spool);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_record_of_a_deployment_in_scope_is_marked() {
+        let (spool, dir) = test_spool();
+        let now = time::OffsetDateTime::now_utc();
+        spool.set_redaction_window(std::sync::Arc::new(
+            crate::redaction_window::RedactionWindow::open(
+                now + time::Duration::hours(1),
+                ["dep-000000000000000000000001".to_string()].into(),
+                now,
+            ),
+        ));
+        spool.sender().append(sample());
+        spool.sender().append(AuditEvent {
+            deployment_id: "dep-000000000000000000000002".into(),
+            ..sample()
+        });
+        let events = spooled(&spool);
+        assert!(events[0].redaction_off);
+        assert!(!events[1].redaction_off);
+        drop(spool);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_instance_records_its_code() {
+        use sutra_executor::listener::ExecutionListener;
+
+        let (spool, dir) = test_spool();
+        let listener = AuditListener::new(spool.sender(), || "t".to_string());
+        listener.on_instance_failed(
+            &failed_instance(),
+            &sutra_bpmn::SutraError::new("SUTRA.TEST.BROKEN", "it broke"),
+        );
+        let events = spooled(&spool);
+        assert_eq!(
+            events[0].diagnostic_code.as_deref(),
+            Some("SUTRA.TEST.BROKEN")
+        );
+        assert_eq!(
+            events[0].diagnostic_json.as_deref(),
+            Some(r#"{"error":"[SUTRA.TEST.BROKEN] it broke"}"#)
+        );
+        drop(spool);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_instance_is_forgotten_by_the_listener() {
+        use sutra_executor::listener::ExecutionListener;
+
+        let (spool, dir) = test_spool();
+        let listener = AuditListener::new(spool.sender(), || "t".to_string());
+        listener.on_instance_started(&failed_instance());
+        listener.on_instance_failed(
+            &failed_instance(),
+            &sutra_bpmn::SutraError::new("SUTRA.TEST.BROKEN", "it broke"),
+        );
+        assert_eq!(listener.tracked_instances(), 0);
         drop(spool);
         let _ = std::fs::remove_dir_all(dir);
     }

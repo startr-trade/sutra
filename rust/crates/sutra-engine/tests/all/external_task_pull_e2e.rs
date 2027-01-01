@@ -60,13 +60,12 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn shipped_migration_roots_env() -> String {
+fn shipped_migration_roots() -> Vec<PathBuf> {
     let shipped = repo_root().join("rust/crates/sutra-persistence/migrations/shipped");
     ["core", "audit", "deploy"]
         .iter()
-        .map(|family| shipped.join(family).display().to_string())
-        .collect::<Vec<_>>()
-        .join(":")
+        .map(|family| shipped.join(family))
+        .collect()
 }
 
 // ---- the synthesized two-process deployment ------------------------------------------------
@@ -272,7 +271,6 @@ async fn a_parked_task_is_fetched_completed_and_resumes_through_the_inbound_path
 
     let (callback_addr, capture) = callback_server().await;
     std::env::set_var("PULL_CALLBACK_HOST", callback_addr.to_string());
-    std::env::set_var("SUTRA_DB_MIGRATIONS", shipped_migration_roots_env());
 
     let engine = serve(EngineConfig {
         deployment_source: DeploymentSourceKind::Dir,
@@ -306,6 +304,10 @@ async fn a_parked_task_is_fetched_completed_and_resumes_through_the_inbound_path
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: sutra_engine::config::BootSettings {
+            migration_roots: Some(shipped_migration_roots()),
+            ..Default::default()
+        },
     })
     .await
     .expect("engine boots");

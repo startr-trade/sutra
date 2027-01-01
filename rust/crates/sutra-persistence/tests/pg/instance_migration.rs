@@ -9,14 +9,19 @@
 //! it. The two-phase GUC flip inside one transaction is what actually works.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
+use sutra_persistence::placement::{find_instance_in, find_subject_instances_in};
+use sutra_persistence::scope::AuditOwner;
 use sutra_persistence::snapshot::InstanceSnapshot;
 use sutra_persistence::step::{
-    carry_instance_journal, commit_instance_migration, InstanceMigration,
+    carry_instance_journal, commit_instance_migration, write_instance_cancel_in,
+    InstanceCancelOutcome, InstanceMigration,
 };
 use sutra_persistence::stores::{
-    AliasStore, AuditEventRow, InstanceState, InstanceStore, PgAliasStore, PgAuditEventStore,
-    PgInstanceStore, PgSubjectIndexStore, PgWaitStateStore, SubjectIndexStore, WaitStateStore,
+    AliasStore, AuditEventRow, AuditRowAttempt, InstanceState, InstanceStore, PgAliasStore,
+    PgAuditAcrossStore, PgAuditEventStore, PgInstanceStore, PgSubjectIndexStore, PgWaitStateStore,
+    SubjectIndexStore, WaitStateStore,
 };
 use sutra_persistence::{DeploymentId, PersistenceError};
 use uuid::Uuid;
@@ -81,7 +86,7 @@ async fn parked(pool: &sqlx::PgPool, instance: Uuid) {
         .record(&dep_a(), instance, "customerId", "blind-abc")
         .await
         .expect("subject");
-    let audit = PgAuditEventStore::new(pool.clone());
+    let audit = PgAuditEventStore::new(pool.clone(), me());
     for seq in 1..=3 {
         audit
             .insert(&AuditEventRow {
@@ -96,6 +101,14 @@ async fn parked(pool: &sqlx::PgPool, instance: Uuid) {
                 payload_json: "{}".to_owned(),
                 spool_ref: None,
                 attempt: None,
+                undecided: None,
+                masked_json: None,
+                redaction_off: false,
+                point: None,
+                point_key: None,
+                fields_json: None,
+                correlation_json: None,
+                trace_id: None,
             })
             .await
             .expect("journal row");
@@ -130,6 +143,11 @@ fn migration(instance: Uuid, mapping: &[(&str, &str)]) -> InstanceMigration {
     }
 }
 
+/// The engine these tests write and read as.
+fn me() -> AuditOwner {
+    AuditOwner::of("db-1")
+}
+
 #[ignore = "docker"]
 #[tokio::test]
 async fn the_move_carries_every_row_class_across_the_pin_in_one_transaction() {
@@ -157,7 +175,7 @@ async fn the_move_carries_every_row_class_across_the_pin_in_one_transaction() {
         outcome.audit_rows, 0,
         "the journal is the audit database's, carried separately"
     );
-    let carried = carry_instance_journal(&pool, &dep_a(), &dep_b(), instance)
+    let carried = carry_instance_journal(&pool, me(), &dep_a(), &dep_b(), instance)
         .await
         .expect("journal carry commits");
     assert_eq!(carried, 3, "the journal travels with the instance");
@@ -222,7 +240,7 @@ async fn the_move_carries_every_row_class_across_the_pin_in_one_transaction() {
     );
     // Journal: the three carried rows, keeping the node ids they were WRITTEN with — a trail names
     // where a move happened, not where it now maps — and none left under the source.
-    let journal = PgAuditEventStore::new(pool.clone())
+    let journal = PgAuditEventStore::new(pool.clone(), me())
         .list_for_instance(&dep_b(), instance, 0, 100)
         .await
         .unwrap();
@@ -230,7 +248,7 @@ async fn the_move_carries_every_row_class_across_the_pin_in_one_transaction() {
     assert!(journal
         .iter()
         .all(|r| r.event_type == "NODE_ENTERED" && r.node_id.as_deref() == Some("waitApproval")));
-    assert!(PgAuditEventStore::new(pool.clone())
+    assert!(PgAuditEventStore::new(pool.clone(), me())
         .list_for_instance(&dep_a(), instance, 0, 100)
         .await
         .unwrap()
@@ -531,6 +549,147 @@ async fn migrating_onto_the_same_pin_is_refused() {
     assert!(commit_instance_migration(&pool, &same).await.is_err());
 }
 
+// ---- a move that meets a search or a cancel --------------------------------------------------
+
+/// The key of the lock a move takes exclusively and a search shares.
+const PLACEMENT_LOCK_KEY: i64 = i64::from_be_bytes(*b"sutraplc");
+
+/// Makes every delete of an instance row sleep, which holds a move open between its two
+/// deployments' writes.
+async fn slow_deletes(pool: &sqlx::PgPool) {
+    for statement in [
+        "CREATE FUNCTION slow_instance_delete() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN OLD; END $$",
+        "CREATE TRIGGER slow_instance_delete BEFORE DELETE ON instance_state \
+         FOR EACH ROW EXECUTE FUNCTION slow_instance_delete()",
+    ] {
+        sqlx::query(statement).execute(pool).await.expect("trigger");
+    }
+}
+
+/// Returns once a session of this database is inside the sleeping delete.
+async fn wait_for_the_sleep(pool: &sqlx::PgPool) {
+    for _ in 0..1000 {
+        let sleeping: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event = 'PgSleep'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("activity");
+        if sleeping > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the move never reached its delete");
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_search_behind_a_long_move_gives_up() {
+    let pool = fresh_pool().await;
+    let instance = Uuid::new_v4();
+    parked(&pool, instance).await;
+    let mut held = pool.begin().await.expect("tx");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PLACEMENT_LOCK_KEY)
+        .execute(&mut *held)
+        .await
+        .expect("hold the placement lock");
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        held.rollback().await.expect("release");
+    });
+
+    let started = std::time::Instant::now();
+    let err = find_instance_in(&pool, &[dep_b(), dep_a()], instance)
+        .await
+        .expect_err("the search must not wait for as long as the move takes");
+    let waited = started.elapsed();
+
+    assert!(waited < Duration::from_secs(3), "waited {waited:?}");
+    let code = match &err {
+        PersistenceError::Database {
+            source: sqlx::Error::Database(db),
+            ..
+        } => db.code().map(|c| c.into_owned()),
+        _ => None,
+    };
+    assert_eq!(code.as_deref(), Some("55P03"), "a lock timeout: {err}");
+    release.await.expect("release task");
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_migration_that_meets_a_cancel_is_refused() {
+    let pool = fresh_pool().await;
+    let instance = Uuid::new_v4();
+    parked(&pool, instance).await;
+
+    // The cancel takes its two locks in its own order: the placement lock shared, then the row.
+    let mut cancel = sutra_persistence::scope::begin_deployment_tx(&pool, &dep_a())
+        .await
+        .expect("tx");
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(PLACEMENT_LOCK_KEY)
+        .execute(&mut *cancel)
+        .await
+        .expect("share the placement lock");
+    let outcome = write_instance_cancel_in(&mut cancel, &dep_a(), instance, true)
+        .await
+        .expect("cancel writes");
+    assert_eq!(outcome, InstanceCancelOutcome::Cancelled { retained: true });
+
+    let move_pool = pool.clone();
+    let moving = tokio::spawn(async move {
+        commit_instance_migration(&move_pool, &migration(instance, &[])).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!moving.is_finished(), "the move waits for the cancel");
+    cancel.commit().await.expect("cancel commit");
+
+    moving
+        .await
+        .expect("move task")
+        .expect_err("a cancelled instance is not moved");
+    let instances = PgInstanceStore::new(pool.clone());
+    assert!(instances.load(&dep_b(), instance).await.unwrap().is_none());
+    assert!(instances.load(&dep_a(), instance).await.unwrap().is_some());
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_search_sees_an_instance_in_one_place() {
+    for order in [[dep_a(), dep_b()], [dep_b(), dep_a()]] {
+        let pool = fresh_pool().await;
+        let instance = Uuid::new_v4();
+        parked(&pool, instance).await;
+        slow_deletes(&pool).await;
+
+        let move_pool = pool.clone();
+        let moving = tokio::spawn(async move {
+            commit_instance_migration(&move_pool, &migration(instance, &[])).await
+        });
+        wait_for_the_sleep(&pool).await;
+
+        let (row, subjects) = tokio::join!(
+            find_instance_in(&pool, &order, instance),
+            find_subject_instances_in(&pool, &order, "customerId", "blind-abc"),
+        );
+        moving.await.expect("move task").expect("the move commits");
+
+        let (deployment, state) = row.expect("search").expect("found during the move");
+        assert_eq!(deployment, dep_b(), "asked in the order {order:?}");
+        assert_eq!(state.instance_id, instance);
+        assert_eq!(
+            subjects.expect("search"),
+            vec![(dep_b(), instance)],
+            "asked in the order {order:?}"
+        );
+    }
+}
+
 // ---- the RLS proof: why the GUC is flipped mid-transaction -------------------------------------
 
 /// Under a genuine `NOBYPASSRLS` role the two-scope move commits — and the "obvious"
@@ -615,9 +774,284 @@ async fn the_two_scope_move_commits_under_an_enforcing_rls_role_where_a_plain_up
     assert!(instances.load(&dep_b(), instance).await.unwrap().is_some());
     // The journal carry takes the same two-scope shape, and commits under enforcing RLS too.
     assert_eq!(
-        carry_instance_journal(&app, &dep_a(), &dep_b(), instance)
+        carry_instance_journal(&app, me(), &dep_a(), &dep_b(), instance)
             .await
             .expect("the two-scope journal carry commits under enforcing RLS"),
         3
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The journal carry, where passes repeat numbers
+// ---------------------------------------------------------------------------------------------
+
+/// The rows of one pass under `dep`, as the shipper writes them: attempt `id`, begun from `base`,
+/// numbering `seqs`.
+fn pass_rows(
+    dep: &DeploymentId,
+    instance: Uuid,
+    id: &str,
+    base: i32,
+    seqs: std::ops::RangeInclusive<i32>,
+) -> Vec<AuditEventRow> {
+    let at =
+        time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_800_000_000 + i64::from(base));
+    seqs.map(|seq| AuditEventRow {
+        deployment: dep.clone(),
+        instance_id: Some(instance),
+        seq,
+        at,
+        event_type: "NODE_LEFT".to_owned(),
+        node_id: Some(id.to_owned()),
+        diagnostic_code: None,
+        diagnostic_json: None,
+        payload_json: "{}".to_owned(),
+        spool_ref: Some(format!("{instance}:{id}:{seq}")),
+        attempt: Some(AuditRowAttempt {
+            id: id.to_owned(),
+            base,
+            at,
+        }),
+        undecided: None,
+        masked_json: None,
+        redaction_off: false,
+        point: None,
+        point_key: None,
+        fields_json: None,
+        correlation_json: None,
+        trace_id: None,
+    })
+    .collect()
+}
+
+/// `(seq, attempt id)` of the instance's history under `dep`, sorted.
+async fn history(pool: &sqlx::PgPool, dep: &DeploymentId, instance: Uuid) -> Vec<(i32, String)> {
+    let mut rows: Vec<(i32, String)> = PgAuditEventStore::new(pool.clone(), me())
+        .list_for_instance(dep, instance, 0, 100)
+        .await
+        .expect("history")
+        .into_iter()
+        .map(|r| (r.seq, r.attempt.map(|a| a.id).unwrap_or_default()))
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn numbered(id: &str, seqs: std::ops::RangeInclusive<i32>) -> impl Iterator<Item = (i32, String)> {
+    let id = id.to_owned();
+    seqs.map(move |seq| (seq, id.clone()))
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_carried_journal_keeps_its_attempts() {
+    let pool = fresh_pool().await;
+    let instance = Uuid::new_v4();
+    PgAuditEventStore::new(pool.clone(), me())
+        .insert_shipped(&pass_rows(&dep_a(), instance, "parked", 0, 1..=3))
+        .await
+        .expect("ship");
+
+    carry_instance_journal(&pool, me(), &dep_a(), &dep_b(), instance)
+        .await
+        .expect("carry");
+
+    let carried = PgAuditEventStore::new(pool.clone(), me())
+        .list_for_instance(&dep_b(), instance, 0, 100)
+        .await
+        .expect("history");
+    let attempts: Vec<Option<(String, i32)>> = carried
+        .iter()
+        .map(|r| r.attempt.as_ref().map(|a| (a.id.clone(), a.base)))
+        .collect();
+    assert_eq!(attempts, vec![Some(("parked".to_owned(), 0)); 3]);
+}
+
+/// A failed pass wrote numbers 6 to 10 and left the instance's stored number at 5, so the pass
+/// that resumed it after a migration wrote 7 to 11. Both trails are in the history after the move
+/// that resumed it, and stay there when the instance moves again.
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_resumed_instances_journal_keeps_both_passes_through_later_moves() {
+    let pool = fresh_pool().await;
+    let instance = Uuid::new_v4();
+    let audit = PgAuditEventStore::new(pool.clone(), me());
+    audit
+        .insert_shipped(&pass_rows(&dep_a(), instance, "failed", 5, 6..=10))
+        .await
+        .expect("failed pass");
+    carry_instance_journal(&pool, me(), &dep_a(), &dep_b(), instance)
+        .await
+        .expect("carry with the migration that resumes");
+    audit
+        .insert_shipped(&pass_rows(&dep_b(), instance, "resumed", 6, 7..=11))
+        .await
+        .expect("resumed pass");
+
+    let mut both: Vec<(i32, String)> = numbered("failed", 6..=10)
+        .chain(numbered("resumed", 7..=11))
+        .collect();
+    both.sort();
+    let before: Vec<i32> = history(&pool, &dep_b(), instance)
+        .await
+        .into_iter()
+        .map(|(seq, _)| seq)
+        .collect();
+    assert_eq!(before, both.iter().map(|(seq, _)| *seq).collect::<Vec<_>>());
+
+    carry_instance_journal(&pool, me(), &dep_b(), &dep_a(), instance)
+        .await
+        .expect("carry with a later migration");
+    assert_eq!(history(&pool, &dep_a(), instance).await, both);
+}
+
+/// The marks a row carries, and the time its clear values were removed.
+type Marks = (
+    String,
+    i32,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<time::OffsetDateTime>,
+);
+
+/// `(event type, seq, attempt, undecided, masked, redaction off, clear erased)` under `dep`.
+async fn marks(pool: &sqlx::PgPool, dep: &DeploymentId, instance: Uuid) -> Vec<Marks> {
+    sqlx::query_as(
+        "SELECT event_type, seq, attempt_id, undecided, masked_json, redaction_off, \
+         clear_erased_at FROM audit_event WHERE deployment_id = $1 AND instance_id = $2 \
+         ORDER BY ordinal",
+    )
+    .bind(dep.as_str())
+    .bind(instance)
+    .fetch_all(pool)
+    .await
+    .expect("marks")
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_carried_journal_keeps_marks_and_lists() {
+    let pool = fresh_pool().await;
+    let instance = Uuid::new_v4();
+    let audit = PgAuditEventStore::new(pool.clone(), me());
+    let marked = |row: AuditEventRow| AuditEventRow {
+        undecided: Some("not-reached".to_owned()),
+        masked_json: Some("[{\"path\":\"$.a\"}]".to_owned()),
+        redaction_off: true,
+        ..row
+    };
+    let mut rows = pass_rows(&dep_a(), instance, "parked", 0, 1..=2);
+    rows[1] = marked(rows[1].clone());
+    // An event with a dot and an attempt keeps its number; one without takes the number of the
+    // engine event stored before it.
+    let mut cancel = marked(pass_rows(&dep_a(), instance, "cancel", 9, 9..=9).remove(0));
+    cancel.event_type = "SUTRA.INSTANCE_CANCELLED".to_owned();
+    let mut received = marked(pass_rows(&dep_a(), instance, "none", 0, 7..=7).remove(0));
+    received.event_type = "http.RECEIVED".to_owned();
+    received.attempt = None;
+    rows.push(cancel);
+    rows.push(received);
+    audit.insert_shipped(&rows).await.expect("ship");
+    sqlx::query(
+        "UPDATE audit_event SET clear_erased_at = now() \
+         WHERE instance_id = $1 AND redaction_off",
+    )
+    .bind(instance)
+    .execute(&pool)
+    .await
+    .expect("erase clear values");
+    let before = marks(&pool, &dep_a(), instance).await;
+    assert_eq!(before.iter().filter(|m| m.6.is_some()).count(), 3);
+
+    carry_instance_journal(&pool, me(), &dep_a(), &dep_b(), instance)
+        .await
+        .expect("carry");
+
+    assert_eq!(marks(&pool, &dep_b(), instance).await, before);
+}
+
+/// The carry has read the rows when the erasure empties them: what it then writes under the target
+/// is emptied again as it is written.
+#[ignore = "docker"]
+#[tokio::test]
+async fn an_erasure_between_a_move_and_the_journal_carry_leaves_nothing_in_clear() {
+    let pool = fresh_pool().await;
+    let instance = Uuid::new_v4();
+    parked(&pool, instance).await;
+    let audit = PgAuditEventStore::new(pool.clone(), me());
+    let mut captured = pass_rows(&dep_a(), instance, "captured", 3, 4..=5);
+    captured[0].payload_json = r#"{"name":"value"}"#.to_owned();
+    captured[1].event_type = "INSTANCE_FAILED".to_owned();
+    captured[1].diagnostic_json = Some(r#"{"error":"[SUTRA.TEST.CODE] value"}"#.to_owned());
+    audit.insert_shipped(&captured).await.expect("ship");
+    commit_instance_migration(&pool, &migration(instance, &[]))
+        .await
+        .expect("move");
+
+    // Hold the carry between its read and its delete.
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_delete() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock(4242); RETURN NULL; END $$; \
+         CREATE TRIGGER hold_delete BEFORE DELETE ON audit_event \
+         FOR EACH STATEMENT EXECUTE FUNCTION hold_delete();",
+    )
+    .execute(&pool)
+    .await
+    .expect("trigger");
+    let mut hold = pool.acquire().await.expect("connection");
+    sqlx::query("SELECT pg_advisory_lock(4242)")
+        .execute(&mut *hold)
+        .await
+        .expect("lock");
+    let carry = tokio::spawn({
+        let pool = pool.clone();
+        async move { carry_instance_journal(&pool, me(), &dep_a(), &dep_b(), instance).await }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let held: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event = 'advisory'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("activity");
+        if held == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the carry never stopped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    PgAuditAcrossStore::new(pool.clone(), me(), Vec::new())
+        .redact_instance(&dep_a(), instance, &[])
+        .await
+        .expect("erasure");
+    sqlx::query("SELECT pg_advisory_unlock(4242)")
+        .execute(&mut *hold)
+        .await
+        .expect("unlock");
+    assert_eq!(carry.await.expect("join").expect("carry"), 5);
+
+    let carried = audit
+        .list_for_instance(&dep_b(), instance, 0, 100)
+        .await
+        .expect("history");
+    assert_eq!(carried.len(), 5);
+    assert!(
+        carried.iter().all(|r| r.payload_json == "{}"),
+        "{carried:?}"
+    );
+    let failed = carried
+        .iter()
+        .find(|r| r.event_type == "INSTANCE_FAILED")
+        .expect("the failure");
+    assert_eq!(
+        failed.diagnostic_json.as_deref(),
+        Some(r#"{"error":"[SUTRA.TEST.CODE]"}"#)
     );
 }

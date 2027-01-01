@@ -8,9 +8,9 @@ use std::rc::Rc;
 
 use crate::common::*;
 use sutra_executor::{
-    CollectingSink, DeploymentId, EmissionSink, OutboundChannelRegistry, ResolvedOutboundChannel,
-    StatefulExecResult, TaskRegistry, TemplateEngineRegistry, TemplateRegistry, TimerFire,
-    TokenExecutor, Variables,
+    CarriedState, CollectingSink, DeploymentId, EmissionSink, OutboundChannelRegistry,
+    ResolvedOutboundChannel, StatefulExecResult, TaskRegistry, TemplateEngineRegistry,
+    TemplateRegistry, TimerFire, TokenExecutor, Variables,
 };
 
 fn dep() -> DeploymentId {
@@ -299,6 +299,7 @@ async fn fired_timer_boundary_routes_the_timeout_path() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &CarriedState::default(),
         )
         .await
         .unwrap();
@@ -342,6 +343,7 @@ async fn fired_q_timeout_without_route_raises_the_timeout_error() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &CarriedState::default(),
         )
         .await
         .unwrap_err();
@@ -400,6 +402,7 @@ async fn fired_q_timeout_is_catchable_by_an_error_boundary() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &CarriedState::default(),
         )
         .await
         .unwrap();
@@ -465,6 +468,7 @@ async fn intermediate_timer_catch_parks_then_fire_completes() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &CarriedState::default(),
         )
         .await
         .unwrap();

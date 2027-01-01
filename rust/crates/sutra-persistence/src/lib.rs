@@ -18,6 +18,8 @@
 //!   subsystems (instance, outbox, wait-state, alias, channel-concurrency, inbox, lease).
 //! - [`step`] — the commit-at-wait-state transactional step (strict transactional outbox):
 //!   snapshot + wait-state rows + alias rows + outbox enqueues commit atomically or not at all.
+//! - [`placement`] — finding an instance that may be moving between deployments: the lock a move
+//!   and a search exclude each other with, and the searches over several deployments.
 //! - [`migrate`] — a small ordered migration runner applying the shipped migration SQL
 //!   (`V<number>__<description>.sql`, globally-unique version numbers sorted
 //!   ascending across subsystem subfolders, mirroring `tools/sutra-migrate`). The ledger
@@ -30,6 +32,7 @@
 mod deployment;
 mod error;
 pub mod migrate;
+pub mod placement;
 mod props;
 pub mod scope;
 pub mod snapshot;

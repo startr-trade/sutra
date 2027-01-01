@@ -1,6 +1,6 @@
 //! The `sutra` command-line tool. One binary covering schema migrations (`migrate`),
 //! read-only BPMN/FEEL inspection (`describe`, `dispatch-graph`, `explain`, `simulate`,
-//! `compat-baseline`, `audit-replay`), deployment-package authoring and operation
+//! `compat-baseline`, `audit-replay`, `codecs`, `redactors`), deployment-package authoring and operation
 //! (`lint`, `package`, `deployments`, `deploy`, `undeploy`, `openapi`, `crypto`),
 //! scaffolding (`create`), path coverage (`coverage init|check`), engine-driving test tooling
 //! (`test simulate` — the P1-7 time-skipping CLI wrapper, unrelated to the routing-only
@@ -58,6 +58,7 @@
 use clap::{CommandFactory, FromArgMatches, Parser};
 use std::sync::OnceLock;
 
+mod bpmn_edit;
 pub(crate) mod bpmn_walk;
 // The build script's resolution logic, compiled here only so its unit tests run.
 #[cfg(test)]

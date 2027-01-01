@@ -194,10 +194,6 @@ async fn the_first_delivery_after_start_is_as_prompt_as_the_next() {
     let (receiver_addr, arrivals) = receiver().await;
     std::env::set_var("FIRST_SEND_CALLBACK_HOST", receiver_addr.to_string());
     std::env::set_var("FIRST_SEND_DB_URL", &datasource_url);
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
 
     let engine = serve(EngineConfig {
         deployment_source: DeploymentSourceKind::Dir,
@@ -229,6 +225,10 @@ async fn the_first_delivery_after_start_is_as_prompt_as_the_next() {
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: sutra_engine::config::BootSettings {
+            migration_roots: Some(crate::outbox_e2e::shipped_migration_roots()),
+            ..Default::default()
+        },
     })
     .await
     .expect("engine boots");

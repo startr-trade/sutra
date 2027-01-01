@@ -2,11 +2,12 @@
 //! refactor) so the vendor transport crates can wrap the engine actor without depending on
 //! `sutra-engine` (which would be a cycle: the engine must depend on them to bundle them).
 
+use std::sync::Arc;
 use sutra_channels::http::EngineHandle;
 use sutra_channels::{
     AckDecision, BoxFuture, DeferredDispatch, DeferredSettle, DeliveryDisposition,
     DeliveryDropRecord, Diagnostic, DispatchOutcome, InboundIntake, InboundMessage,
-    ACK_DISPOSITION_ATTR, ACK_DISPOSITION_REQUEUE,
+    TransportAuditRegistry, ACK_DISPOSITION_ATTR, ACK_DISPOSITION_REQUEUE,
 };
 
 /// Adapt the engine actor into the [`InboundIntake`] seam. Decision mapping (the
@@ -42,7 +43,7 @@ impl InboundIntake for EngineIntake {
             let record = DeliveryDropRecord::of(&message);
             match self.handle.dispatch(message).await {
                 Ok(outcome) => settled(&record, &outcome),
-                Err(diagnostic) => refused(&record, &diagnostic),
+                Err(diagnostic) => refused(&self.handle.transport_audit(), &record, &diagnostic),
             }
         })
     }
@@ -64,7 +65,11 @@ impl InboundIntake for EngineIntake {
                 Ok(DeferredDispatch::Settled(outcome)) => {
                     DeliveryDisposition::Settle(settled(&record, &outcome))
                 }
-                Err(diagnostic) => DeliveryDisposition::Settle(refused(&record, &diagnostic)),
+                Err(diagnostic) => DeliveryDisposition::Settle(refused(
+                    &self.handle.transport_audit(),
+                    &record,
+                    &diagnostic,
+                )),
             }
         })
     }
@@ -73,6 +78,16 @@ impl InboundIntake for EngineIntake {
     /// owns its channel when the engine has connectivity events configured.
     fn connectivity(&self) -> sutra_channels::connectivity::ConnectivityReporter {
         self.handle.connectivity()
+    }
+
+    /// The registry of this engine's own audit journal.
+    fn transport_audit(&self) -> Arc<TransportAuditRegistry> {
+        self.handle.transport_audit()
+    }
+
+    /// This engine's replica id.
+    fn lease_identity(&self) -> Option<String> {
+        Some(self.handle.scope().replica_id().to_owned())
     }
 }
 
@@ -87,11 +102,15 @@ fn settled(record: &DeliveryDropRecord, outcome: &DispatchOutcome) -> AckDecisio
 
 /// The decision for a dispatch that refused. A permanent refusal is recorded before the source
 /// settles it, since nothing downstream knows why the delivery went.
-fn refused(record: &DeliveryDropRecord, diagnostic: &Diagnostic) -> AckDecision {
+fn refused(
+    registry: &TransportAuditRegistry,
+    record: &DeliveryDropRecord,
+    diagnostic: &Diagnostic,
+) -> AckDecision {
     if wants_requeue(diagnostic) {
         return AckDecision::NackRequeue;
     }
-    record.report(diagnostic);
+    record.report(registry, diagnostic);
     AckDecision::NackDrop
 }
 
@@ -118,6 +137,7 @@ fn is_engine_unavailable(diagnostic: &Diagnostic) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sutra_channels::CapturingTransportAuditJournal;
 
     fn record() -> DeliveryDropRecord {
         DeliveryDropRecord::of(&InboundMessage {
@@ -137,10 +157,37 @@ mod tests {
     #[test]
     fn a_permanent_refusal_drops_and_a_retry_safe_one_requeues() {
         let reject = Diagnostic::error("SUTRA.INBOUND.VALIDATION_REJECT", "no");
-        assert_eq!(refused(&record(), &reject), AckDecision::NackDrop);
+        let registry = TransportAuditRegistry::new();
+        assert_eq!(
+            refused(&registry, &record(), &reject),
+            AckDecision::NackDrop
+        );
         let retry = Diagnostic::error("SUTRA.RUNTIME.TASK.UNCAUGHT", "boom")
             .with_attribute(ACK_DISPOSITION_ATTR, ACK_DISPOSITION_REQUEUE);
-        assert_eq!(refused(&record(), &retry), AckDecision::NackRequeue);
+        assert_eq!(
+            refused(&registry, &record(), &retry),
+            AckDecision::NackRequeue
+        );
+    }
+
+    #[test]
+    fn a_permanent_refusal_is_recorded_in_the_engines_own_journal() {
+        let (own, other) = (TransportAuditRegistry::new(), TransportAuditRegistry::new());
+        let own_journal = Arc::new(CapturingTransportAuditJournal::new());
+        let other_journal = Arc::new(CapturingTransportAuditJournal::new());
+        own.install(own_journal.clone());
+        other.install(other_journal.clone());
+
+        let reject = Diagnostic::error("SUTRA.INBOUND.VALIDATION_REJECT", "no");
+        refused(&own, &record(), &reject);
+        assert_eq!(own_journal.events().len(), 1);
+        assert!(other_journal.events().is_empty());
+
+        let retry = Diagnostic::error("SUTRA.RUNTIME.TASK.UNCAUGHT", "boom")
+            .with_attribute(ACK_DISPOSITION_ATTR, ACK_DISPOSITION_REQUEUE);
+        refused(&own, &record(), &retry);
+        assert_eq!(own_journal.events().len(), 1);
+        assert!(other_journal.events().is_empty());
     }
 
     #[test]

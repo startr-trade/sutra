@@ -11,10 +11,11 @@ use std::collections::BTreeMap;
 
 use sutra_bpmn::qbindings::ReplyMode;
 use sutra_executor::emission::CloudEventLite;
-use sutra_executor::{AuthRef, DeploymentId};
+use sutra_executor::{AuthRef, CarriedState, DeploymentId};
 use sutra_feel::FeelValue;
 
 use crate::diag::Diagnostic;
+use crate::held_claims::ClaimHold;
 
 /// The persistence-shape of a parked instance — what the instance-snapshot codec encodes.
 /// Variables are TYPED: a value survives a wait state as the value it was, so the gateway or
@@ -62,6 +63,9 @@ pub struct SuspendedInstance {
     /// (waiting on its response — a relay resumes it normally): both look identical through
     /// `waiting_nodes` + `retry_attempts` alone. Registered-task retries never write it.
     pub retry_backoff: BTreeMap<String, String>,
+    /// What the last pass hands to the next one beside the values above: the tokens that wait
+    /// at converging gateways (`sutra.gateways`).
+    pub carried: CarriedState,
     /// The per-instance monotonic audit-seq high-water at suspend (`sutra.auditSeq`).
     /// Persisted so a later resume seeds the audit listener's counter, keeping the DB audit
     /// sink's `(deployment_id, instance_id, seq)` uniqueness intact across suspend/resume and
@@ -238,9 +242,8 @@ pub(crate) fn new_uuid() -> String {
 /// Three properties matter, and each one is load-bearing:
 /// * **Per-process unique.** Two engine processes on one host (a dev box, a multi-replica
 ///   in-process test) MUST NOT share an owner id, or the claim CAS would hand both of them
-///   the same instance. That rules out the bare `HOSTNAME` the lease election resolves its
-///   holder id from (`sutra_transport_spi::leadership`) — a lease is one-per-role and
-///   tolerates a host-scoped name; instance ownership is not.
+///   the same instance, and the lease election (`sutra_transport_spi::leadership`) would
+///   take both for one holder and let both lead. That rules out the bare `HOSTNAME`.
 /// * **Stable within the process.** The claim, its re-entrant refresh, and the release at
 ///   the quiescent point must all name the same owner; a per-call id would strand claims.
 /// * **Bounded.** `instance_state.claim_owner` is `VARCHAR(128)` (V402) — the host part is
@@ -253,17 +256,22 @@ pub(crate) fn new_uuid() -> String {
 #[cfg(feature = "transport")]
 pub fn replica_id() -> &'static str {
     static REPLICA_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    REPLICA_ID.get_or_init(|| {
-        let host = std::env::var("HOSTNAME")
-            .ok()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| "localhost".to_string());
-        // 96 chars of host leaves room for `-<pid>-<8 hex>` inside VARCHAR(128).
-        let host: String = host.chars().take(96).collect();
-        let suffix = &new_uuid()[..8];
-        format!("{host}-{}-{suffix}", std::process::id())
-    })
+    REPLICA_ID.get_or_init(new_replica_id)
+}
+
+/// A new id of the form of [`replica_id`]: the process's, and each engine's own
+/// ([`crate::engine_scope::EngineScope`]).
+#[cfg(feature = "transport")]
+pub(crate) fn new_replica_id() -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "localhost".to_string());
+    // 96 chars of host leaves room for `-<pid>-<8 hex>` inside VARCHAR(128).
+    let host: String = host.chars().take(96).collect();
+    let suffix = &new_uuid()[..8];
+    format!("{host}-{}-{suffix}", std::process::id())
 }
 
 /// What an instance-ownership claim answered — the resume paths' fork between "advance it"
@@ -335,7 +343,9 @@ pub trait InstanceBridge {
         Ok(false)
     }
 
-    /// **Terminal step (wait→end).** Resolve every wait row, retire every live alias, enqueue the
+    /// **Terminal step (wait→end).** A step of an instance that has ended writes nothing and
+    /// answers `SUTRA.RUNTIME.RESUME.NOT_SUSPENDED`; one whose claim was lost writes nothing and
+    /// answers `SUTRA.RUNTIME.RESUME.CLAIM_HELD`. Resolve every wait row, retire every live alias, enqueue the
     /// step's emissions, and record the instance as finished — ONE transaction, commit or nothing.
     ///
     /// "Record as finished" is deliberately not "delete". Deleting was the original shape, and it
@@ -370,7 +380,10 @@ pub trait InstanceBridge {
         false
     }
 
-    /// Re-park step (wait→wait): overwrite the snapshot with the new frontier, resolve
+    /// Re-park step (wait→wait), written only while the instance is live and the claim stands:
+    /// else nothing is written and the answer is `SUTRA.RUNTIME.RESUME.NOT_SUSPENDED` (the
+    /// instance has ended) or `SUTRA.RUNTIME.RESUME.CLAIM_HELD` (the claim was lost).
+    /// Otherwise: overwrite the snapshot with the new frontier, resolve
     /// every satisfied wait node (the relayed/fired node plus any timer rows it cancels),
     /// record the new wait/timer/alias rows, enqueue the step's emissions — one
     /// transaction.
@@ -450,6 +463,27 @@ pub trait InstanceBridge {
         Ok(InstanceClaimOutcome::Granted)
     }
 
+    /// Keep the claim just granted fresh for as long as the returned hold lives. `node` is the
+    /// node the pass starts at. Default `None`: a bridge with no ownership column has nothing to
+    /// keep.
+    fn hold_claim(
+        &self,
+        deployment: &DeploymentId,
+        instance_id: &str,
+        node: &str,
+    ) -> Option<ClaimHold> {
+        let _ = (deployment, instance_id, node);
+        None
+    }
+
+    /// Whether a step of a pass that starts now could commit. Asked before anything is claimed
+    /// or run, so that the tasks of a pass do not run while its commit is bound to be refused.
+    /// The turns of a synchronous call chain already in flight are not asked: their calls are
+    /// out. Default `Ok`: a bridge that audits nothing refuses no step for it.
+    fn ready_for_pass(&self) -> Result<(), Diagnostic> {
+        Ok(())
+    }
+
     /// Hand a claim back outside the step transaction — the resume paths' drop-guard belt
     /// for every exit that does NOT commit a step (a correlation/rehydrate rejection, an
     /// executor failure, a commit that rolled back). Owner-scoped in the implementation, so
@@ -487,6 +521,9 @@ pub trait InstanceBridge {
     ///   `INSTANCE_FAILED` answer instead of a "no live instance" miss — and so a unique key is not
     ///   silently handed to a fresh instance while the failed one awaits a human. Admin
     ///   cancel is the release valve (admin retry/undo of a FAILED instance is not in this surface).
+    /// - **An instance that has ended is left alone** (a no-op, not an error), and a claim that was
+    ///   lost answers `SUTRA.RUNTIME.RESUME.CLAIM_HELD`: the instance goes on elsewhere and must
+    ///   not be marked.
     /// - **The step's emissions are dropped.** The failing step never reached a quiescent point, so
     ///   nothing it collected may be delivered — the strict transactional outbox, unchanged.
     async fn commit_failed(
@@ -528,6 +565,21 @@ pub trait InstanceBridge {
     /// best-effort: a marker left behind is released by the sweep. Default: a no-op.
     async fn end_inline_chain(&self, deployment: &DeploymentId, instance_id: &str) {
         let _ = (deployment, instance_id);
+    }
+
+    /// Whether the timer wait of `node_id` that a fire was claimed for, the one due at
+    /// `due_at` (RFC 3339), is still waiting. The node may have been left and reached again
+    /// since the claim; the fire then belongs to no wait. Asked under the instance claim.
+    /// Default `true`: a bridge without wait rows knows no second wait.
+    async fn timer_waits(
+        &self,
+        deployment: &DeploymentId,
+        instance_id: &str,
+        node_id: &str,
+        due_at: &str,
+    ) -> Result<bool, Diagnostic> {
+        let _ = (deployment, instance_id, node_id, due_at);
+        Ok(true)
     }
 
     async fn poisoned_call_emission_exists(

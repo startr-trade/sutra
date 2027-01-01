@@ -10,6 +10,9 @@
 #     local database, an image registry, a cluster node or a docs server is never a candidate;
 #   * the container carries no `com.docker.compose.project` label — a container belonging to a
 #     compose stack is someone's environment, even when it is stopped.
+# The observability stack image is also what a developer may keep running by hand, so the image
+# alone does not make it a fixture: its container name must be one the test suites give
+# (`…-stack-…`). A stack started from deploy/observability/compose.yaml has the compose label.
 # A RUNNING fixture is removed only once it is older than the cutoff (default 30 minutes), so an
 # actively-running suite keeps its own; a STOPPED fixture goes at any age. Anonymous volumes
 # attached to a removed fixture go with it (`docker rm -v`), which is what keeps a machine from
@@ -35,7 +38,16 @@ CUTOFF_MIN="${POS[0]:-30}"
 cutoff=$(( $(date +%s) - CUTOFF_MIN * 60 ))
 
 # The fixture images these suites start. A container from any other image is never removed here.
+# $1 is the container's image, $2 its name.
 is_fixture_image() {
+    case "$1" in
+    grafana/otel-lgtm:*@sha256:*)
+        case "$2" in
+        /*-stack-*) return 0 ;;
+        *) return 1 ;;
+        esac
+        ;;
+    esac
     case "$1" in
     postgres:16-alpine | rabbitmq:3.13-management-alpine | apache/kafka-native:3.8.0 | \
         localstack/localstack:3 | mysql:8.0 | mariadb:11 | \
@@ -50,7 +62,7 @@ removed=0
 kept_compose=0
 kept_young=0
 while IFS='|' read -r id name image created state compose; do
-    is_fixture_image "$image" || continue
+    is_fixture_image "$image" "$name" || continue
     if [ -n "$compose" ]; then
         kept_compose=$((kept_compose + 1))
         continue

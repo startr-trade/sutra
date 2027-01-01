@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use sutra_channels::source::{DeferredSettle, DeliveryDisposition};
 use sutra_channels::{
@@ -78,14 +78,12 @@ fn file_def_with(channel: &str, spool_dir: &str, extra: &[(&str, &str)]) -> Chan
 }
 
 fn unique_spool() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut dir = std::env::temp_dir();
     dir.push(format!(
-        "sutra-file-spool-it-{}-{nanos}",
-        std::process::id()
+        "sutra-file-spool-it-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     dir
 }
@@ -165,7 +163,7 @@ fn done_exists(done: &Path) -> bool {
 // The transport-side half of the on-complete contract: the poll loop hands its per-delivery
 // terminal-move callbacks through `InboundIntake::deliver_deferred`, and the claimed file only
 // leaves `.processing/` when the instance's terminal event settles the `DeferredAckRegistry`
-// entry (the engine-side half — dispatch parks → registry → listener bus — is
+// entry (the engine-side half — dispatch parks → registry → dispatcher — is
 // `sutra-channels/tests/all/deferred_ack_test.rs`).
 
 /// The engine-actor stand-in for the on-complete seam: registers each delivery's settle

@@ -10,20 +10,23 @@
 //! No XA, ever: external effects stay outside the transaction by construction; delivery is
 //! at-least-once via the outbox drain + consumer idempotency (`outbox_key`).
 //!
-//! One thing rides the same transaction without being part of the snapshot: the
-//! per-instance ownership CLAIM the resume paths take before they rehydrate is handed back
-//! by [`commit_step_with_timers_releasing`], so ownership ends exactly when the new
-//! quiescent point becomes visible — commit-or-nothing covers the hand-back too.
+//! A step commits only while its instance is live and nobody else has taken it since the step read
+//! it ([`StepInstanceRow`]). Both are conditions of the one statement that writes the instance
+//! row, which comes before everything else the step writes; otherwise the whole step rolls back.
+//! The same statement hands back the per-instance ownership CLAIM the resume paths take before
+//! they rehydrate, so ownership ends exactly when the new quiescent point becomes visible.
 
 use std::collections::BTreeMap;
 
 use uuid::Uuid;
 
-use crate::scope::{begin_deployment_tx, set_deployment_guc};
+use crate::placement::{cancel_instance_in, lock_placement_for_move};
+use crate::scope::{begin_audit_write_tx, begin_deployment_tx, set_deployment_guc, AuditOwner};
 use crate::snapshot::{InstanceSnapshot, STATUS_COMPLETED, STATUS_TERMINATED};
 use crate::stores::{
-    AuditEventRow, OutboxEntry, PgAliasStore, PgAuditEventStore, PgChannelConcurrencyStore,
-    PgInstanceStore, PgOutboxStore, PgSubjectIndexStore, PgWaitStateStore, STATUS_WAITING,
+    attempt_of, AuditEventRow, OutboxEntry, PgAliasStore, PgAuditEventStore,
+    PgChannelConcurrencyStore, PgInstanceStore, PgOutboxStore, PgSubjectIndexStore,
+    PgWaitStateStore, STATUS_WAITING,
 };
 use crate::{DeploymentId, PersistenceError, Result};
 
@@ -61,6 +64,23 @@ pub struct StepSubject {
     pub blind_value: String,
 }
 
+/// Whether a step creates its instance's row or advances one that is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepInstanceRow {
+    /// The first park of a new instance: the row is inserted. A row that is there already is
+    /// refused.
+    New,
+    /// A later step: the row must be live, and claimed by `claim_owner` or by nobody and unchanged
+    /// since `read_at`. The step releases the claim.
+    Stored {
+        claim_owner: String,
+        /// The row's `updated_at` when the pass read it; `None`: only the claim counts. Read on
+        /// PostgreSQL only, where a claim commits without waiting for its WAL flush and a crash
+        /// can therefore lose it. MySQL and SQL Server flush a claim like any other commit.
+        read_at: Option<time::OffsetDateTime>,
+    },
+}
+
 /// Everything one logical step persists atomically at its quiescent point.
 #[derive(Debug, Clone)]
 pub struct StepWrite {
@@ -68,7 +88,7 @@ pub struct StepWrite {
     pub deployment: DeploymentId,
     /// The instance the step advanced.
     pub instance_id: Uuid,
-    /// Snapshot v2 bytes ([`crate::snapshot::InstanceSnapshot::write`]) to UPSERT.
+    /// Snapshot v2 bytes ([`crate::snapshot::InstanceSnapshot::write`]) to write.
     pub snapshot: Vec<u8>,
     /// Wait frontier reached by this step (empty when the step ran to a terminal point).
     pub waits: Vec<StepWait>,
@@ -98,14 +118,18 @@ pub struct StepWrite {
     /// whose record another delivery committed first rolls the step back
     /// ([`PersistenceError::InboxDuplicate`]).
     pub inbox_seen: Vec<(String, String)>,
+    /// Whether this step creates the instance row or advances it.
+    pub instance_row: StepInstanceRow,
 }
 
 /// Commits one logical step in a single deployment-scoped transaction — or nothing.
 ///
-/// Write order inside the transaction: resolved waits → snapshot UPSERT → new wait rows →
-/// alias rows → outbox enqueues. Any failure (including a unique-live alias collision,
-/// surfaced as [`PersistenceError::AliasCollision`]) rolls the whole transaction back: zero
-/// rows land in ANY table.
+/// Write order inside the transaction: inbox records → instance row → resolved waits → withdrawn
+/// requests → new wait rows → alias rows → subject rows → outbox enqueues. The instance row comes
+/// before the waits and aliases, as in a migration and a cancel, so the three cannot deadlock on
+/// these rows. Any failure (a step refused on its instance row, a unique-live alias collision
+/// surfaced as [`PersistenceError::AliasCollision`]) rolls the whole transaction back: zero rows
+/// land in ANY table.
 pub async fn commit_step(pool: &sqlx::PgPool, step: &StepWrite) -> Result<()> {
     for entry in &step.outbox {
         if entry.deployment != step.deployment || entry.instance_id != step.instance_id {
@@ -126,6 +150,16 @@ pub async fn commit_step(pool: &sqlx::PgPool, step: &StepWrite) -> Result<()> {
 /// can prove atomicity by dropping the transaction before commit; production callers use
 /// [`commit_step`].
 pub async fn write_step_in(conn: &mut sqlx::PgConnection, step: &StepWrite) -> Result<()> {
+    write_step_rows(conn, step, &[]).await.map(drop)
+}
+
+/// Every write of a step, with the `(alias_name, alias_value)` rows it retires. Answers the
+/// transaction's id.
+async fn write_step_rows(
+    conn: &mut sqlx::PgConnection,
+    step: &StepWrite,
+    retired_aliases: &[(String, String)],
+) -> Result<String> {
     record_inbox_seen_in(
         conn,
         &step.deployment,
@@ -133,6 +167,17 @@ pub async fn write_step_in(conn: &mut sqlx::PgConnection, step: &StepWrite) -> R
         Some(step.instance_id),
     )
     .await?;
+    // The instance row first: its conditions decide whether the step may be written at all, and
+    // its lock keeps a cancel or another replica off what the step writes next.
+    let xid = PgInstanceStore::write_step_snapshot_in(
+        conn,
+        &step.deployment,
+        step.instance_id,
+        &step.snapshot,
+        &step.instance_row,
+    )
+    .await?;
+
     for node_id in &step.resolved_waits {
         sqlx::query(
             "UPDATE waiting_event SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP \
@@ -155,15 +200,16 @@ pub async fn write_step_in(conn: &mut sqlx::PgConnection, step: &StepWrite) -> R
             .await?;
     }
 
-    PgInstanceStore::persist_in(
-        conn,
-        &step.deployment,
-        &crate::stores::InstanceState {
-            instance_id: step.instance_id,
-            serialised: step.snapshot.clone(),
-        },
-    )
-    .await?;
+    for (alias_name, alias_value) in retired_aliases {
+        PgAliasStore::retire_one_in(
+            conn,
+            &step.deployment,
+            step.instance_id,
+            alias_name,
+            alias_value,
+        )
+        .await?;
+    }
 
     for wait in &step.waits {
         // A node this same step RESOLVED and re-parks is a NEW incarnation of the wait (the
@@ -231,7 +277,7 @@ pub async fn write_step_in(conn: &mut sqlx::PgConnection, step: &StepWrite) -> R
     for entry in &step.outbox {
         PgOutboxStore::enqueue_in(conn, entry).await?;
     }
-    Ok(())
+    Ok(xid)
 }
 
 /// Write inbox dedup records on an open transaction; the first that another delivery already
@@ -282,69 +328,22 @@ pub struct StepTimerWait {
 /// [`commit_step`] plus TIMER wait rows — one deployment-scoped transaction, commit or
 /// nothing. The timer rows are written AFTER the base step's wait rows, so a node that is
 /// both a token position and a timer (an intermediate timer catch) ends up marked TIMER
-/// with its due-at.
+/// with its due-at. A synchronous-call chain's in-flight marker ends with the step.
 pub async fn commit_step_with_timers(
     pool: &sqlx::PgPool,
     step: &StepWrite,
     timer_waits: &[StepTimerWait],
 ) -> Result<()> {
-    commit_step_with_timers_releasing(pool, step, timer_waits, None).await
-}
-
-/// [`commit_step_with_timers`] that additionally hands the instance's ownership CLAIM back
-/// **inside the step's own transaction** (ADDITIVE; the [`StepWrite`] shape is untouched —
-/// same posture as the timer addendum above).
-///
-/// `claim_owner` is the replica identity the resume path claimed under
-/// (`sutra_channels::bridge::replica_id`); `None` skips the release entirely — what a PARK of
-/// a brand-new instance passes, since an instance no other replica can name yet is never
-/// claimed. The release is owner-scoped, so even a mismatched owner is a no-op (0 rows, no
-/// error) rather than a way to clear someone else's claim.
-///
-/// Why in-transaction: the new quiescent point and the hand-back become visible in the same
-/// commit, so there is no window in which the frontier has moved on while the claim still
-/// stands, and no crash window between "step committed" and "claim released" for the
-/// engine's `StuckInstanceScanner` to have to clean up.
-pub async fn commit_step_with_timers_releasing(
-    pool: &sqlx::PgPool,
-    step: &StepWrite,
-    timer_waits: &[StepTimerWait],
-    claim_owner: Option<&str>,
-) -> Result<()> {
-    commit_step_with_timers_releasing_retiring(pool, step, timer_waits, claim_owner, &[]).await
-}
-
-/// [`commit_step_with_timers_releasing`] that additionally RETIRES the `(alias_name,
-/// alias_value)` rows in `retired_aliases` (ADDITIVE; the [`StepWrite`] shape is untouched).
-///
-/// A resume step passes the correlation keys of the waits it resolved: once the instance has
-/// left a wait, a late relay carrying that wait's key must not find the instance any more —
-/// the case that matters is a loop, whose earlier iteration's key would otherwise keep matching
-/// while the instance waits in a later iteration. The retirement runs BEFORE the step records
-/// its own alias rows, and recording revives a retired row of the same instance, so a key the
-/// new iteration parks on again stays live.
-pub async fn commit_step_with_timers_releasing_retiring(
-    pool: &sqlx::PgPool,
-    step: &StepWrite,
-    timer_waits: &[StepTimerWait],
-    claim_owner: Option<&str>,
-    retired_aliases: &[(String, String)],
-) -> Result<()> {
-    commit_step_with_timers_releasing_retiring_gated(
-        pool,
-        step,
-        timer_waits,
-        claim_owner,
-        retired_aliases,
-        &NoGate,
-    )
-    .await
+    commit_step_with_timers_retiring_gated(pool, step, timer_waits, &[], &NoGate).await
 }
 
 /// What a caller runs inside a step transaction, after its writes and right before `COMMIT`
 /// (the engine's audit spool: it records the transaction id and waits for its sync). An error
 /// rolls the transaction back.
 pub trait CommitGate: Send + Sync {
+    /// The step wrote its instance row in transaction `xid`. Called before `before_commit`.
+    fn step_written(&self, _xid: &str) {}
+
     fn before_commit<'a>(
         &'a self,
         conn: &'a mut sqlx::PgConnection,
@@ -363,12 +362,19 @@ impl CommitGate for NoGate {
     }
 }
 
-/// [`commit_step_with_timers_releasing_retiring`] with `gate` run right before `COMMIT`.
-pub async fn commit_step_with_timers_releasing_retiring_gated(
+/// [`commit_step_with_timers`] that also RETIRES the `(alias_name, alias_value)` rows in
+/// `retired_aliases` and runs `gate` right before `COMMIT`.
+///
+/// A resume step passes the correlation keys of the waits it resolved: once the instance has
+/// left a wait, a late relay carrying that wait's key must not find the instance any more —
+/// the case that matters is a loop, whose earlier iteration's key would otherwise keep matching
+/// while the instance waits in a later iteration. The retirement runs BEFORE the step records
+/// its own alias rows, and recording revives a retired row of the same instance, so a key the
+/// new iteration parks on again stays live.
+pub async fn commit_step_with_timers_retiring_gated(
     pool: &sqlx::PgPool,
     step: &StepWrite,
     timer_waits: &[StepTimerWait],
-    claim_owner: Option<&str>,
     retired_aliases: &[(String, String)],
     gate: &dyn CommitGate,
 ) -> Result<()> {
@@ -381,23 +387,12 @@ pub async fn commit_step_with_timers_releasing_retiring_gated(
         }
     }
     let mut tx = begin_deployment_tx(pool, &step.deployment).await?;
-    for (alias_name, alias_value) in retired_aliases {
-        PgAliasStore::retire_one_in(
-            &mut tx,
-            &step.deployment,
-            step.instance_id,
-            alias_name,
-            alias_value,
-        )
-        .await?;
-    }
-    write_step_with_timers_in(&mut tx, step, timer_waits).await?;
+    let xid =
+        write_step_with_timers_retiring_in(&mut tx, step, timer_waits, retired_aliases).await?;
+    gate.step_written(&xid);
     // A synchronous-call chain's in-flight marker ends with the step that ends the chain.
     crate::stores::PgInflightChainStore::clear_in(&mut tx, &step.deployment, step.instance_id)
         .await?;
-    if let Some(owner) = claim_owner {
-        PgInstanceStore::release_in(&mut tx, &step.deployment, step.instance_id, owner).await?;
-    }
     gate.before_commit(&mut tx).await?;
     tx.commit()
         .await
@@ -411,7 +406,19 @@ pub async fn write_step_with_timers_in(
     step: &StepWrite,
     timer_waits: &[StepTimerWait],
 ) -> Result<()> {
-    write_step_in(conn, step).await?;
+    write_step_with_timers_retiring_in(conn, step, timer_waits, &[])
+        .await
+        .map(drop)
+}
+
+/// The step's rows, its retired aliases and its timer rows. Answers the transaction's id.
+async fn write_step_with_timers_retiring_in(
+    conn: &mut sqlx::PgConnection,
+    step: &StepWrite,
+    timer_waits: &[StepTimerWait],
+    retired_aliases: &[(String, String)],
+) -> Result<String> {
+    let xid = write_step_rows(conn, step, retired_aliases).await?;
     for timer in timer_waits {
         PgWaitStateStore::record_timer_waiting_in(
             conn,
@@ -423,7 +430,7 @@ pub async fn write_step_with_timers_in(
         )
         .await?;
     }
-    Ok(())
+    Ok(xid)
 }
 
 // ---- instance migration (P1-8): the one commit shape that spans TWO deployment scopes -------
@@ -485,7 +492,7 @@ const SQL_MIGRATE_DELETE_SUBJECTS: &str =
 const SQL_MIGRATE_DELETE_INSTANCE: &str =
     "DELETE FROM instance_state WHERE deployment_id = $1 AND instance_id = $2";
 const SQL_MIGRATE_DELETE_JOURNAL: &str =
-    "DELETE FROM audit_event WHERE deployment_id = $1 AND instance_id = $2";
+    "DELETE FROM audit_event WHERE deployment_id = $1 AND instance_id = $2 AND engine = $3";
 
 /// What one migration actually moved — the machine-readable half of the admin response.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -587,6 +594,9 @@ pub async fn commit_instance_migration(
         .begin()
         .await
         .map_err(PersistenceError::db("begin migration transaction"))?;
+    // Before the row lock, the order a cancel takes the two in: while this transaction is open no
+    // search looks for an instance, so none can miss the one that moves.
+    lock_placement_for_move(&mut tx).await?;
 
     // ---- phase 1: the SOURCE scope — lock, verify, read, delete -----------------------------
     set_deployment_guc(&mut tx, &migration.from).await?;
@@ -812,17 +822,37 @@ pub async fn commit_instance_migration(
     Ok(outcome)
 }
 
-/// The journal rows a carry reads under the source scope.
-type JournalRowColumns = (
-    i32,
-    time::OffsetDateTime,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    Option<String>,
-);
+/// A journal row read by a carry, as it is written under `to`, and when its clear values were
+/// removed.
+fn journal_row(
+    stored: &sqlx::postgres::PgRow,
+    to: &DeploymentId,
+    instance: Uuid,
+) -> std::result::Result<(AuditEventRow, Option<time::OffsetDateTime>), sqlx::Error> {
+    use sqlx::Row;
+    let row = AuditEventRow {
+        deployment: to.clone(),
+        instance_id: Some(instance),
+        seq: stored.try_get("seq")?,
+        at: stored.try_get("at")?,
+        event_type: stored.try_get("event_type")?,
+        node_id: stored.try_get("node_id")?,
+        diagnostic_code: stored.try_get("diagnostic_code")?,
+        diagnostic_json: stored.try_get("diagnostic_json")?,
+        payload_json: stored.try_get("payload_json")?,
+        spool_ref: stored.try_get("spool_ref")?,
+        attempt: attempt_of(stored)?,
+        undecided: stored.try_get("undecided")?,
+        masked_json: stored.try_get("masked_json")?,
+        redaction_off: stored.try_get("redaction_off")?,
+        point: stored.try_get("point")?,
+        point_key: stored.try_get("point_key")?,
+        fields_json: stored.try_get("fields_json")?,
+        correlation_json: stored.try_get("correlation_json")?,
+        trace_id: stored.try_get("trace_id")?,
+    };
+    Ok((row, stored.try_get("clear_erased_at")?))
+}
 
 /// Move one instance's audit journal from one deployment pin to another in the AUDIT database, in
 /// one transaction of that database, and return the number of rows moved. The engine calls it
@@ -830,14 +860,16 @@ type JournalRowColumns = (
 /// everything the audit spool had made durable, so the journal it moves is complete.
 ///
 /// The same two-scope shape as the instance move: under the `from` scope it reads every row of
-/// the instance and deletes them; under the `to` scope it inserts them again. Rows move verbatim,
-/// `node_id` INCLUDED: the trail records what happened at the node it happened at, under the graph
+/// the instance and deletes them; under the `to` scope it inserts them again, in the order they
+/// reached the store (their numbers can repeat). Rows move verbatim, with the attempt that wrote
+/// them and their marks, `node_id` INCLUDED: the trail records what happened at the node it happened at, under the graph
 /// that was live then, and rewriting those ids would falsify it. Only the scope column changes,
 /// because the instance-history endpoint resolves scope from the row's owning deployment and a
 /// journal left behind would be silently unreachable. A row keeps its `spool_ref`, so a late
 /// re-ship of it is still dropped under the target.
 pub async fn carry_instance_journal(
     audit: &sqlx::PgPool,
+    owner: AuditOwner,
     from: &DeploymentId,
     to: &DeploymentId,
     instance: Uuid,
@@ -848,18 +880,23 @@ pub async fn carry_instance_journal(
              target"
         )));
     }
-    let mut tx = audit
-        .begin()
-        .await
-        .map_err(PersistenceError::db("begin journal carry transaction"))?;
-
-    set_deployment_guc(&mut tx, from).await?;
-    let journal: Vec<JournalRowColumns> = sqlx::query_as(
+    // Rows without an engine are taken over first, in a transaction of its own: in the move's
+    // transaction it would hold the source's journal lock while it waits for the target's, and a
+    // batch with both deployments can hold them the other way round.
+    PgAuditEventStore::new(audit.clone(), owner)
+        .adopt_instances(from, &[instance])
+        .await?;
+    let mut tx = begin_audit_write_tx(audit, owner, from).await?;
+    let journal = sqlx::query(
         "SELECT seq, at, event_type, node_id, diagnostic_code, diagnostic_json, payload_json, \
-         spool_ref FROM audit_event WHERE deployment_id = $1 AND instance_id = $2 ORDER BY seq",
+         spool_ref, attempt_id, attempt_base, attempt_at, undecided, masked_json, redaction_off, \
+         clear_erased_at, point, point_key, fields_json::text AS fields_json, \
+         correlation_json::text AS correlation_json, trace_id FROM audit_event \
+         WHERE deployment_id = $1 AND instance_id = $2 AND engine = $3 ORDER BY ordinal",
     )
     .bind(from.as_str())
     .bind(instance)
+    .bind(owner.key())
     .fetch_all(&mut *tx)
     .await
     .map_err(PersistenceError::db("journal carry read rows"))?;
@@ -869,29 +906,17 @@ pub async fn carry_instance_journal(
     sqlx::query(SQL_MIGRATE_DELETE_JOURNAL)
         .bind(from.as_str())
         .bind(instance)
+        .bind(owner.key())
         .execute(&mut *tx)
         .await
         .map_err(PersistenceError::db("journal carry delete source rows"))?;
 
     set_deployment_guc(&mut tx, to).await?;
     let mut moved = 0u64;
-    for (seq, at, event_type, node_id, diagnostic_code, diagnostic_json, payload_json, spool_ref) in
-        journal
-    {
-        let row = AuditEventRow {
-            deployment: to.clone(),
-            instance_id: Some(instance),
-            seq,
-            at,
-            event_type,
-            node_id,
-            diagnostic_code,
-            diagnostic_json,
-            payload_json,
-            spool_ref,
-            attempt: None,
-        };
-        PgAuditEventStore::insert_in(&mut tx, &row).await?;
+    for stored in &journal {
+        let (row, clear_erased_at) =
+            journal_row(stored, to, instance).map_err(PersistenceError::db("journal carry row"))?;
+        PgAuditEventStore::insert_erased_in(&mut tx, owner, &row, clear_erased_at).await?;
         moved += 1;
     }
     tx.commit()
@@ -911,12 +936,9 @@ pub enum InstanceCancelOutcome {
     NotFound,
 }
 
-/// How often a cancel is started again after giving way on a lock.
-const CANCEL_ATTEMPTS: u32 = 3;
-
 /// Whether the database refused a statement because another transaction holds a lock it needs:
 /// `55P03` (lock timeout) or `40P01` (deadlock).
-fn is_lock_contention(e: &PersistenceError) -> bool {
+pub(crate) fn is_lock_contention(e: &PersistenceError) -> bool {
     matches!(
         e,
         PersistenceError::Database {
@@ -934,44 +956,45 @@ fn is_lock_contention(e: &PersistenceError) -> bool {
 /// [`InstanceCancelOutcome::AlreadyFinished`] (row retained) or
 /// [`InstanceCancelOutcome::NotFound`] (row deleted).
 ///
-/// A step locks its wait rows before the instance row and a cancel takes them the other way round,
-/// so the two can block each other. The cancel is the one that gives way: its lock timeout is
-/// shorter than the server's default deadlock timeout, and it starts again a bounded number of
-/// times before it returns the error.
+/// A step and a cancel both lock the instance row first. A step holds it while it waits for its
+/// audit sync, so the cancel does not wait for long: its lock timeout is shorter than the server's
+/// default deadlock timeout, and it starts again a bounded number of times before it returns the
+/// error. A step that commits after the cancel finds the instance ended and writes nothing.
+///
+/// This is [`cancel_instance_in`] for one deployment.
 pub async fn commit_instance_cancel(
     pool: &sqlx::PgPool,
     deployment: &DeploymentId,
     instance_id: Uuid,
     retain: bool,
 ) -> Result<InstanceCancelOutcome> {
-    let mut attempt = 1;
-    loop {
-        match try_instance_cancel(pool, deployment, instance_id, retain).await {
-            Err(e) if attempt < CANCEL_ATTEMPTS && is_lock_contention(&e) => attempt += 1,
-            outcome => return outcome,
-        }
-    }
+    let (_, outcome) =
+        cancel_instance_in(pool, std::slice::from_ref(deployment), instance_id, retain).await?;
+    Ok(outcome)
 }
 
-/// One attempt of [`commit_instance_cancel`].
-async fn try_instance_cancel(
-    pool: &sqlx::PgPool,
-    deployment: &DeploymentId,
-    instance_id: Uuid,
-    retain: bool,
-) -> Result<InstanceCancelOutcome> {
-    let mut tx = begin_deployment_tx(pool, deployment).await?;
-    sqlx::query("SET LOCAL lock_timeout = '500ms'")
-        .execute(&mut *tx)
-        .await
-        .map_err(PersistenceError::db("instance cancel lock timeout"))?;
-    let outcome = write_instance_cancel_in(&mut tx, deployment, instance_id, retain).await?;
-    if matches!(outcome, InstanceCancelOutcome::Cancelled { .. }) {
-        tx.commit()
-            .await
-            .map_err(PersistenceError::db("instance cancel commit"))?;
-    }
-    Ok(outcome)
+/// What a cancel is about to end, for the caller's gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledInstance {
+    pub deployment: DeploymentId,
+    pub instance_id: Uuid,
+    pub process_id: String,
+    /// The status the instance had before the cancel.
+    pub previous_status: String,
+    /// The stored number of the instance's last audit event before the cancel.
+    pub audit_seq: u32,
+    /// The instance's row stays as `TERMINATED` history; else it is deleted.
+    pub retained: bool,
+}
+
+/// What a caller runs inside a cancel's transaction, after its writes and before `COMMIT`. An error
+/// rolls the cancel back. A cancel that starts again after a lock conflict calls it again.
+pub trait CancelGate: Send + Sync {
+    fn before_commit<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        cancelled: &'a CancelledInstance,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 }
 
 /// The writes of [`commit_instance_cancel`] on an open deployment-scoped transaction, so a test can
@@ -982,16 +1005,27 @@ pub async fn write_instance_cancel_in(
     instance_id: Uuid,
     retain: bool,
 ) -> Result<InstanceCancelOutcome> {
+    let (outcome, _) = write_instance_cancel_rows(conn, deployment, instance_id, retain).await?;
+    Ok(outcome)
+}
+
+/// [`write_instance_cancel_in`], also saying what it ended: `Some` exactly on `Cancelled`.
+pub(crate) async fn write_instance_cancel_rows(
+    conn: &mut sqlx::PgConnection,
+    deployment: &DeploymentId,
+    instance_id: Uuid,
+    retain: bool,
+) -> Result<(InstanceCancelOutcome, Option<CancelledInstance>)> {
     // Locked first, so the status checked here and the bytes re-stamped below are the current ones.
     let Some(row) = PgInstanceStore::load_for_update(conn, deployment, instance_id).await? else {
-        return Ok(InstanceCancelOutcome::NotFound);
+        return Ok((InstanceCancelOutcome::NotFound, None));
     };
     // `peek` reads the status without decrypting anything. A FAILED instance can be cancelled.
-    let status = InstanceSnapshot::peek(&row.serialised)
-        .map_err(PersistenceError::InvalidArgument)?
-        .status;
+    let keys =
+        InstanceSnapshot::peek(&row.serialised).map_err(PersistenceError::InvalidArgument)?;
+    let status = keys.status;
     if status == STATUS_COMPLETED || status == STATUS_TERMINATED {
-        return Ok(InstanceCancelOutcome::AlreadyFinished { status });
+        return Ok((InstanceCancelOutcome::AlreadyFinished { status }, None));
     }
     sqlx::query(
         "UPDATE waiting_event SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP \
@@ -1024,5 +1058,16 @@ pub async fn write_instance_cancel_in(
             .await
             .map_err(PersistenceError::db("instance cancel delete"))?;
     }
-    Ok(InstanceCancelOutcome::Cancelled { retained: retain })
+    let cancelled = CancelledInstance {
+        deployment: deployment.clone(),
+        instance_id,
+        process_id: keys.process_id,
+        previous_status: status,
+        audit_seq: keys.audit_seq,
+        retained: retain,
+    };
+    Ok((
+        InstanceCancelOutcome::Cancelled { retained: retain },
+        Some(cancelled),
+    ))
 }

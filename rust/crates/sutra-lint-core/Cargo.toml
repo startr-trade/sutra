@@ -17,6 +17,11 @@ crate-type = ["cdylib", "rlib"]
 # default-features = false), so this crate carries no tokio/axum/hyper/sqlx and targets wasm.
 sutra-loader = { path = "../sutra-loader" }
 sutra-bpmn = { path = "../sutra-bpmn" }
+# The audit report names what a package's redactors declare: the registry's linked ones and the
+# package's own templates, keyed as a deployment keys them.
+sutra-executor = { path = "../sutra-executor" }
+sutra-redactor-spi = { path = "../sutra-redactor-spi" }
+sutra-redactor-template = { path = "../sutra-redactor-template" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

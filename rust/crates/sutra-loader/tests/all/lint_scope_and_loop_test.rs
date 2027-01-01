@@ -7,7 +7,7 @@ use std::path::Path;
 
 use sutra_loader::{
     assemble_dir, deployment_send_faults, lint_dir, read_archive, write_archive, ArchiveManifest,
-    LintReport, PackageOptions,
+    LintReport, LintSeverity, PackageOptions,
 };
 
 const WAIT_SCOPE: &str = "SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE";
@@ -277,7 +277,7 @@ fn a_loop_marker_on_a_wait_is_refused() {
 }
 
 #[test]
-fn a_loop_marker_on_a_transaction_an_event_sub_process_or_inside_an_ad_hoc_is_refused() {
+fn a_loop_marker_on_a_transaction_or_an_event_sub_process_is_refused() {
     let inner = scope_body(r#"<bpmn:manualTask id="W"/>"#);
     let transaction =
         format!(r#"<bpmn:transaction id="Step">{LOOP_MARKER}{inner}</bpmn:transaction>"#);
@@ -289,12 +289,7 @@ fn a_loop_marker_on_a_transaction_an_event_sub_process_or_inside_an_ad_hoc_is_re
   <bpmn:sequenceFlow id="h1" sourceRef="HS" targetRef="HE"/>
 </bpmn:subProcess>"#
     );
-    let ad_hoc = format!(
-        r#"<bpmn:adHocSubProcess id="Step">
-  <bpmn:manualTask id="W">{LOOP_MARKER}</bpmn:manualTask>
-</bpmn:adHocSubProcess>"#
-    );
-    for (node, step) in [("Step", transaction), ("Handler", event), ("W", ad_hoc)] {
+    for (node, step) in [("Step", transaction), ("Handler", event)] {
         let report = report(&step, "");
         let found = errors_of(&report, LOOP);
         assert_eq!(found.len(), 1, "{node}: {:?}", codes_of(&report));
@@ -316,6 +311,21 @@ fn a_loop_marker_on_a_transaction_an_event_sub_process_or_inside_an_ad_hoc_is_re
     }
 }
 
+#[test]
+fn a_loop_marker_inside_an_ad_hoc_sub_process_is_accepted() {
+    let step = format!(
+        r#"<bpmn:adHocSubProcess id="Step">
+  <bpmn:manualTask id="W">{LOOP_MARKER}</bpmn:manualTask>
+</bpmn:adHocSubProcess>"#
+    );
+    let report = report(&step, "");
+    assert!(
+        errors_of(&report, LOOP).is_empty(),
+        "{:?}",
+        codes_of(&report)
+    );
+}
+
 fn entries_of(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     (0..archive.len())
@@ -328,10 +338,9 @@ fn entries_of(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-/// A package an earlier engine sealed with these shapes must keep loading; only a new deploy
-/// refuses it. Sealing refuses it now, so the archive is put back together by hand.
-#[test]
-fn a_stored_package_with_these_faults_still_loads() {
+/// The package an earlier engine would have sealed around `faulty`: sealing refuses the shapes
+/// now, so the archive is put back together by hand.
+fn stored_package(faulty: String) -> sutra_loader::archive::LoadedArchive {
     let dir = tempfile::tempdir().unwrap();
     write_package(dir.path(), r#"<bpmn:manualTask id="Step"/>"#, "");
     let out = tempfile::tempdir().unwrap();
@@ -339,11 +348,7 @@ fn a_stored_package_with_these_faults_still_loads() {
         assemble_dir(dir.path(), out.path(), &PackageOptions::default()).expect("packages");
     let mut entries = entries_of(&std::fs::read(&sealed.archives[0].file_path).unwrap());
 
-    let faulty = flow(
-        &format!(r#"<bpmn:userTask id="Step">{LOOP_MARKER}</bpmn:userTask>"#),
-        &process("parks", &sub_process("Sub", &scope_body(USER_TASK))),
-    )
-    .into_bytes();
+    let faulty = faulty.into_bytes();
     let manifest_name = sutra_loader::archive::MANIFEST_FILE_NAME;
     let mut manifest =
         ArchiveManifest::parse(std::str::from_utf8(&entries[manifest_name]).unwrap()).unwrap();
@@ -356,11 +361,228 @@ fn a_stored_package_with_these_faults_still_loads() {
     entries.insert("bpmn/flow.bpmn".to_string(), faulty);
     entries.insert(manifest_name.to_string(), manifest.to_yaml().into_bytes());
 
-    let stored = read_archive(&write_archive(&entries).expect("re-zip")).expect("still loads");
+    read_archive(&write_archive(&entries).expect("re-zip")).expect("still loads")
+}
+
+/// A package an earlier engine sealed with these shapes must keep loading; only a new deploy
+/// refuses it.
+#[test]
+fn a_stored_package_with_these_faults_still_loads() {
+    let stored = stored_package(flow(
+        &format!(r#"<bpmn:userTask id="Step">{LOOP_MARKER}</bpmn:userTask>"#),
+        &process("parks", &sub_process("Sub", &scope_body(USER_TASK))),
+    ));
     let codes: Vec<String> = deployment_send_faults(&stored.deployment)
         .into_iter()
         .map(|d| d.code)
         .collect();
     assert!(codes.iter().any(|c| c == WAIT_SCOPE), "{codes:?}");
     assert!(codes.iter().any(|c| c == LOOP), "{codes:?}");
+}
+
+// ---- compensation handlers ---------------------------------------------------------------------
+
+const BOUNDARY: &str = "SUTRA.PARSE.BOUNDARY_EVENT.INVALID_REF";
+
+/// The task `id` with the compensation boundary `boundary` and the elements behind it.
+fn compensated(id: &str, boundary: &str, handler: &str) -> String {
+    format!(
+        r#"<bpmn:manualTask id="{id}"/>
+<bpmn:boundaryEvent id="{boundary}" attachedToRef="{id}"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>
+{handler}"#
+    )
+}
+
+fn sequence(from: &str, to: &str) -> String {
+    format!(r#"<bpmn:sequenceFlow id="h_{from}_{to}" sourceRef="{from}" targetRef="{to}"/>"#)
+}
+
+#[test]
+fn a_compensation_boundary_without_a_handler_is_refused_at_deploy() {
+    let top = compensated("Step", "BC", "");
+    let nested = sub_process(
+        "Step",
+        &format!(
+            r#"<bpmn:startEvent id="InS"/>{}<bpmn:endEvent id="InE"/>{}{}"#,
+            compensated("Inner", "BC", ""),
+            sequence("InS", "Inner"),
+            sequence("Inner", "InE")
+        ),
+    );
+    for (case, step) in [("top level", &top), ("in a sub-process", &nested)] {
+        let report = report(step, "");
+        let found = errors_of(&report, BOUNDARY);
+        assert_eq!(found.len(), 1, "{case}: {:?}", codes_of(&report));
+        assert!(found[0].contains("'BC'"), "{case}: {}", found[0]);
+        assert!(found[0].contains("has no handler"), "{case}: {}", found[0]);
+    }
+    let stored = stored_package(flow(&top, ""));
+    let codes: Vec<String> = deployment_send_faults(&stored.deployment)
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert!(codes.iter().any(|c| c == BOUNDARY), "{codes:?}");
+}
+
+#[test]
+fn a_wait_in_a_compensation_handler_is_refused_at_deploy() {
+    let message = r#"<bpmn:extensionElements><q:source channel="reply-in" name="reply"/></bpmn:extensionElements><bpmn:messageEventDefinition/>"#;
+    let constructs = [
+        ("a userTask", USER_TASK.to_string()),
+        ("a receiveTask", RECEIVE.to_string()),
+        (
+            "a message catch event",
+            format!(r#"<bpmn:intermediateCatchEvent id="W">{message}</bpmn:intermediateCatchEvent>"#),
+        ),
+        (
+            "a timer catch event",
+            r#"<bpmn:intermediateCatchEvent id="W">
+  <bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition>
+</bpmn:intermediateCatchEvent>"#
+                .to_string(),
+        ),
+        (
+            "a channel call",
+            r#"<bpmn:serviceTask id="W" implementation="channel:out">
+  <bpmn:extensionElements><q:alias name="callKey" expression="id"/><q:timeout duration="PT1M"/></bpmn:extensionElements>
+</bpmn:serviceTask>"#
+                .to_string(),
+        ),
+        (
+            "a serviceTask with <q:retry>",
+            r#"<bpmn:serviceTask id="W" implementation="${work}">
+  <bpmn:extensionElements><q:retry maxAttempts="3"/></bpmn:extensionElements>
+</bpmn:serviceTask>"#
+                .to_string(),
+        ),
+        (
+            "a serviceTask with <q:reply continue=\"true\">",
+            r#"<bpmn:serviceTask id="W" implementation="${work}">
+  <bpmn:extensionElements><q:reply continue="true"/></bpmn:extensionElements>
+</bpmn:serviceTask>"#
+                .to_string(),
+        ),
+    ];
+    let refused = |handler: String, case: &str| {
+        let report = report(&compensated("Step", "BC", &handler), "");
+        let found = errors_of(&report, WAIT_SCOPE);
+        assert_eq!(found.len(), 1, "{case}: {:?}", codes_of(&report));
+        assert!(found[0].contains("'W'"), "{case}: {}", found[0]);
+        assert!(found[0].contains("'BC'"), "{case}: {}", found[0]);
+    };
+    for (construct, wait) in &constructs {
+        refused(format!("{wait}{}", sequence("BC", "W")), construct);
+    }
+    refused(
+        format!(
+            r#"<bpmn:exclusiveGateway id="G" default="h_G_H"/><bpmn:manualTask id="H"/>{USER_TASK}{}{}
+<bpmn:sequenceFlow id="h_G_W" sourceRef="G" targetRef="W"><bpmn:conditionExpression>kind = "a"</bpmn:conditionExpression></bpmn:sequenceFlow>"#,
+            sequence("BC", "G"),
+            sequence("G", "H")
+        ),
+        "behind a gateway",
+    );
+    refused(
+        format!(
+            r#"<bpmn:manualTask id="H"/>
+<bpmn:boundaryEvent id="HB" attachedToRef="H"><bpmn:errorEventDefinition/></bpmn:boundaryEvent>
+{USER_TASK}{}{}"#,
+            sequence("BC", "H"),
+            sequence("HB", "W")
+        ),
+        "behind a boundary of the path",
+    );
+
+    // A wait on the main path is not the handler's.
+    let handler = format!(r#"<bpmn:manualTask id="Undo"/>{}"#, sequence("BC", "Undo"));
+    let step = format!(
+        r#"<bpmn:userTask id="Step"/>
+<bpmn:boundaryEvent id="BC" attachedToRef="Step"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>
+{handler}"#
+    );
+    let report = report(&step, "");
+    assert!(
+        errors_of(&report, WAIT_SCOPE).is_empty(),
+        "{:?}",
+        codes_of(&report)
+    );
+}
+
+#[test]
+fn an_escalation_boundary_on_a_task_is_warned_about() {
+    let boundary = |on: &str| {
+        format!(
+            r#"<bpmn:boundaryEvent id="B" attachedToRef="{on}" cancelActivity="false"><bpmn:escalationEventDefinition/></bpmn:boundaryEvent>"#
+        )
+    };
+    let warned = |report: &LintReport| {
+        report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == BOUNDARY)
+            .map(|d| (d.severity, d.message.clone()))
+            .collect::<Vec<_>>()
+    };
+    let on_task = report(
+        &format!(r#"<bpmn:manualTask id="Step"/>{}"#, boundary("Step")),
+        "",
+    );
+    let found = warned(&on_task);
+    assert_eq!(found.len(), 1, "{:?}", codes_of(&on_task));
+    assert_eq!(found[0].0, LintSeverity::Warning);
+    assert!(found[0].1.contains("'B'"), "{}", found[0].1);
+
+    let inner = scope_body(r#"<bpmn:manualTask id="W"/>"#);
+    for (step, others) in [
+        (sub_process("Step", &inner), String::new()),
+        (call("callee", ""), process("callee", &inner)),
+    ] {
+        let report = report(&format!("{step}{}", boundary("Step")), &others);
+        assert!(warned(&report).is_empty(), "{:?}", codes_of(&report));
+    }
+}
+
+// ---- end events that throw ----------------------------------------------------------------------
+
+#[test]
+fn a_message_end_event_without_a_send_is_refused_at_deploy_only() {
+    const SEND_REQUIRED: &str = "SUTRA.PARSE.THROW.SEND_REQUIRED";
+    let quiet = |extension: &str| {
+        flow(
+            r#"<bpmn:manualTask id="Step"/>"#,
+            &process(
+                "quiet",
+                &format!(
+                    r#"<bpmn:startEvent id="QS"/><bpmn:endEvent id="QE">{extension}<bpmn:messageEventDefinition/></bpmn:endEvent>{}"#,
+                    sequence("QS", "QE")
+                ),
+            ),
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write_package(dir.path(), "", "");
+    write(dir.path(), "bpmn/flow.bpmn", &quiet(""));
+    let report = lint_dir(dir.path());
+    let found = errors_of(&report, SEND_REQUIRED);
+    assert_eq!(found.len(), 1, "{:?}", codes_of(&report));
+    assert!(found[0].contains("'QE'"), "{}", found[0]);
+
+    let stored = stored_package(quiet(""));
+    let codes: Vec<String> = deployment_send_faults(&stored.deployment)
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert!(codes.iter().any(|c| c == SEND_REQUIRED), "{codes:?}");
+
+    write(
+        dir.path(),
+        "bpmn/flow.bpmn",
+        &quiet(r#"<bpmn:extensionElements><q:send channel="out"/></bpmn:extensionElements>"#),
+    );
+    let sends = lint_dir(dir.path());
+    assert!(
+        errors_of(&sends, SEND_REQUIRED).is_empty(),
+        "{:?}",
+        codes_of(&sends)
+    );
 }

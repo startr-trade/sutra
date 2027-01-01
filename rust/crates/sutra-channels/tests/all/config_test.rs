@@ -250,7 +250,6 @@ fn content_type_matcher_covers_the_declared_pattern_shapes() {
 // the engine actor thread, the sweep task and the transports), so the recorders here are
 // atomics rather than the old `Rc<RefCell<..>>` pair.
 
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -320,57 +319,6 @@ fn lru_eviction_at_the_size_cap_nacks_the_oldest_entry() {
     assert!(registry.register("new", "ch", || {}, || {}));
     assert_eq!(old_nacks.load(Ordering::SeqCst), 1); // evicted with redelivery semantics
     assert_eq!(registry.pending_count(), 1);
-}
-
-#[test]
-fn ack_registry_observes_the_executor_listener_bus() {
-    // The wiring: the registry IS a ProcessExecutionListener — registered on the
-    // TokenExecutor it acks on INSTANCE_COMPLETED without dispatcher involvement.
-    use std::collections::BTreeMap;
-    use sutra_executor::listener::ExecutionListener;
-
-    let registry = Rc::new(DeferredAckRegistry::new(16, Duration::from_secs(3600)));
-    let (acks, on_ack) = counter();
-    let event = sutra_executor::listener::InstanceEvent {
-        deployment: sutra_executor::DeploymentId::unresolved(),
-        labels: BTreeMap::new(),
-        instance_id: "i-listener".to_string(),
-        process_id: "p".to_string(),
-        module_version: String::new(),
-        audit_sink: None,
-        correlation: Default::default(),
-    };
-    registry.register("i-listener", "ch", on_ack, || {});
-    ExecutionListener::on_instance_completed(registry.as_ref(), &event);
-    assert_eq!(acks.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn shared_registry_rides_the_rc_listener_bus_via_the_deferred_ack_listener() {
-    // The production wiring shape: ONE `Arc`-shared registry (actor thread + sweep task +
-    // flips) observing the executor's `Rc<dyn ExecutionListener>` fan-out through the
-    // `DeferredAckListener` adapter.
-    use std::collections::BTreeMap;
-    use sutra_channels::DeferredAckListener;
-    use sutra_executor::listener::ExecutionListener;
-
-    let registry = Arc::new(DeferredAckRegistry::new(16, Duration::from_secs(3600)));
-    let listener: Rc<dyn ExecutionListener> =
-        Rc::new(DeferredAckListener::new(Arc::clone(&registry)));
-    let (acks, on_ack) = counter();
-    registry.register("i-shared", "ch", on_ack, || {});
-    let event = sutra_executor::listener::InstanceEvent {
-        deployment: sutra_executor::DeploymentId::unresolved(),
-        labels: BTreeMap::new(),
-        instance_id: "i-shared".to_string(),
-        process_id: "p".to_string(),
-        module_version: String::new(),
-        audit_sink: None,
-        correlation: Default::default(),
-    };
-    listener.on_instance_completed(&event);
-    assert_eq!(acks.load(Ordering::SeqCst), 1);
-    assert_eq!(registry.pending_count(), 0);
 }
 
 // ---- DeferredAckRegistry edge cases --------------------------------------------------------

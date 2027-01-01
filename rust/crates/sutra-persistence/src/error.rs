@@ -38,6 +38,27 @@ pub enum PersistenceError {
         event_id: String,
     },
 
+    /// The instance a step belongs to has ended (cancelled or finished) or is gone, so the step was
+    /// not written. The whole transaction rolls back. `status` is the stored status, `None` with
+    /// no row.
+    #[error("instance {instance_id} of {deployment} is no longer live (status: {})",
+            status.as_deref().unwrap_or("no row"))]
+    InstanceEnded {
+        deployment: DeploymentId,
+        instance_id: uuid::Uuid,
+        status: Option<String>,
+    },
+
+    /// The instance is live, but the step's owner lost its claim and another replica holds it or
+    /// has advanced the instance, so the step was not written. The whole transaction rolls back.
+    #[error("the claim on instance {instance_id} of {deployment} was lost (held by: {})",
+            holder.as_deref().unwrap_or("nobody"))]
+    ClaimLost {
+        deployment: DeploymentId,
+        instance_id: uuid::Uuid,
+        holder: Option<String>,
+    },
+
     /// Underlying SQL Server failure, tagged with the operation that issued it (the
     /// `mssql` dialect runs on its own TDS client stack, not sqlx).
     #[cfg(feature = "mssql")]

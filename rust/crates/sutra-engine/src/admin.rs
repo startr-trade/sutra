@@ -13,6 +13,7 @@
 //! | `GET  /admin/deployments`                    | activation-status snapshot (all)           |
 //! | `GET  /admin/deployments/{id}`               | one deployment's activation status         |
 //! | `POST /admin/deployments/check`              | judge an archive against the active set    |
+//! | `GET  /admin/deployments/{id}/open-work`     | what a deployment still has to do          |
 //! | `GET  /admin/instances`                      | list instances (`?deployment=`, `?status=`)|
 //! | `GET  /admin/instances/{id}`                 | inspect one instance (`@sensitive` redacted)|
 //! | `GET  /admin/instances/by-alias/{key}/{value}`| resolve a live instance by business key    |
@@ -20,6 +21,10 @@
 //! | `POST /admin/instances/{id}/cancel`          | cancel/terminate an instance               |
 //! | `POST /admin/instances/{id}/migrate`         | re-pin one instance onto another deployment|
 //! | `POST /admin/instances/migrate`              | batch re-pin (per-instance outcome report)  |
+//! | `GET  /admin/audit/position`                 | how far each audit store has been shipped  |
+//! | `GET  /admin/audit/engines`                  | engines with rows in the audit database    |
+//! | `POST /admin/audit/engines/adopt`            | adopt the rows of a former name            |
+//! | `POST /admin/audit/engines/remove`           | remove the rows of an engine, or of none   |
 //! | `GET  /admin/dead-letters`                   | list dead letters (`?deploymentId=`, paged)|
 //! | `GET  /admin/dead-letters/{id}`              | inspect one dead letter (metadata only)    |
 //! | `POST /admin/dead-letters/{id}/replay`       | redrive one through the normal intake path |
@@ -42,9 +47,10 @@
 //! watch tick). The admin surface therefore exposes the deployment *read* status plus the instance
 //! read/control operations; archive lifecycle stays a deploy-plane (filesystem / ConfigMap) concern.
 //!
-//! The two instance READS under `/sutra/*` (`GET /sutra/instances`, including its `?alias=`
-//! search, and `GET /sutra/instances/{id}`) sit behind this same gate once admin auth is on: see
-//! [`gate_instance_reads`].
+//! Three instance routes under `/sutra/*` (`GET /sutra/instances`, including its `?alias=`
+//! search, `GET /sutra/instances/{id}` and `POST /sutra/instances/{id}/cancel`) sit behind this
+//! same gate once admin auth is on: see [`gate_instance_routes`]. Whoever passes the gate is put
+//! into the request as an [`AdminActor`], which the audit events of an administrative act name.
 //!
 //! ## Gating ([`AdminGate`])
 //!
@@ -65,7 +71,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
@@ -96,6 +102,31 @@ pub const ASYMMETRIC_ALGS: &[Algorithm] = &[
     Algorithm::ES384,
     Algorithm::EdDSA,
 ];
+
+/// Who the gate let through, as the audit events of an administrative act name them:
+/// `oidc:<sub>` of the verified token (`oidc:unknown` without a `sub`), `api-key` for the static
+/// key (which itself is never recorded), `anonymous` where the gate asks for no credential. At
+/// most [`ACTOR_MAX_CHARS`] characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdminActor(pub(crate) String);
+
+const ACTOR_MAX_CHARS: usize = 256;
+
+impl AdminActor {
+    /// The caller nobody asked for a credential.
+    pub(crate) fn anonymous() -> AdminActor {
+        AdminActor("anonymous".to_string())
+    }
+
+    fn api_key() -> AdminActor {
+        AdminActor("api-key".to_string())
+    }
+
+    fn oidc(sub: Option<&str>) -> AdminActor {
+        let actor = format!("oidc:{}", sub.unwrap_or("unknown"));
+        AdminActor(actor.chars().take(ACTOR_MAX_CHARS).collect())
+    }
+}
 
 /// The resolved `/admin/*` gate — built once at boot from [`AdminAuthConfig`]. `Clone` (the OIDC
 /// verifier is behind an `Arc`) so it can be baked into the tower middleware state.
@@ -208,11 +239,11 @@ impl AdminGate {
         }
     }
 
-    /// The gate the `GET /sutra/instances` routes answer to. With admin auth on (`ApiKey`,
+    /// The gate the `/sutra/instances` routes answer to. With admin auth on (`ApiKey`,
     /// `Oidc`) it is this gate. With it off they stay open as they have always been: `DevOpen`
     /// serves them, and so does `Unconfigured`, where closing them would be a `503` on every
     /// engine that never configured admin auth at all.
-    fn for_instance_reads(&self) -> AdminGate {
+    fn for_instance_routes(&self) -> AdminGate {
         match self {
             AdminGate::Unconfigured => AdminGate::DevOpen,
             configured => configured.clone(),
@@ -267,7 +298,8 @@ enum JwksSource {
 
 /// The outcome of authorizing one request — mapped to the HTTP response by the middleware.
 enum AdminDecision {
-    Authorized,
+    /// The verified token, with its `sub` claim.
+    Authorized(Option<String>),
     /// No usable identity — `401` (missing/malformed token, unknown key, bad signature/iss/aud/exp).
     Unauthenticated(&'static str),
     /// Authenticated but missing the required admin scope/claim — `403`.
@@ -351,7 +383,8 @@ impl OidcVerifier {
             }
         };
         if self.has_required_role(&data.claims) {
-            AdminDecision::Authorized
+            let sub = data.claims.get("sub").and_then(|s| s.as_str());
+            AdminDecision::Authorized(sub.map(str::to_owned))
         } else {
             AdminDecision::Forbidden
         }
@@ -438,6 +471,7 @@ pub(crate) fn admin_router(state: AppState, gate: AdminGate) -> Router {
             get(admin_deployment_by_id).delete(admin_undeploy),
         )
         .route("/admin/deployments/check", post(admin_deployment_check))
+        .route("/admin/deployments/{id}/open-work", get(admin_open_work))
         .route("/admin/instances", get(admin_instances))
         .route("/admin/instances/{id}", get(admin_instance_by_id))
         .route(
@@ -455,6 +489,20 @@ pub(crate) fn admin_router(state: AppState, gate: AdminGate) -> Router {
         // anyway, so the two never compete for a request.
         .route("/admin/instances/migrate", post(admin_instances_migrate))
         .route("/admin/subjects/erase", post(admin_subject_erase))
+        .route(
+            "/admin/audit/clear-records/erase",
+            post(admin_clear_records_erase),
+        )
+        .route("/admin/audit/position", get(admin_audit_position))
+        .route("/admin/audit/engines", get(admin_audit_engines))
+        .route(
+            "/admin/audit/engines/adopt",
+            post(admin_audit_engines_adopt),
+        )
+        .route(
+            "/admin/audit/engines/remove",
+            post(admin_audit_engines_remove),
+        )
         .route("/admin/dead-letters", get(admin_dead_letters))
         .route("/admin/dead-letters/{id}", get(admin_dead_letter_by_id))
         .route(
@@ -469,40 +517,43 @@ pub(crate) fn admin_router(state: AppState, gate: AdminGate) -> Router {
         .with_state(state)
 }
 
-/// Put the instance read routes behind the admin gate: the same [`admin_gate`] middleware and the
-/// same refusals as `/admin/*`, so a client holding the admin key or token sends it here too.
-/// Knowing an alias value is otherwise enough to find an instance and read its projection.
-pub(crate) fn gate_instance_reads(routes: Router<AppState>, gate: &AdminGate) -> Router<AppState> {
+/// Put the platform's instance routes behind the admin gate: the same [`admin_gate`] middleware
+/// and the same refusals as `/admin/*`, so a client holding the admin key or token sends it here
+/// too. Knowing an alias value is otherwise enough to find an instance, read its projection and end
+/// it.
+pub(crate) fn gate_instance_routes(routes: Router<AppState>, gate: &AdminGate) -> Router<AppState> {
     routes.route_layer(axum::middleware::from_fn_with_state(
-        gate.for_instance_reads(),
+        gate.for_instance_routes(),
         admin_gate,
     ))
 }
 
-/// The admin gate middleware, for `/admin/*` and the instance reads ([`gate_instance_reads`]). It
-/// never loosens the other platform routes. Fail-closed on every branch.
-async fn admin_gate(State(gate): State<AdminGate>, req: Request, next: Next) -> Response {
-    match &gate {
-        AdminGate::DevOpen => next.run(req).await,
-        AdminGate::Unconfigured => unconfigured_response(),
+/// The admin gate middleware, for `/admin/*` and the platform's instance routes
+/// ([`gate_instance_routes`]). It never loosens the other platform routes. Fail-closed on every
+/// branch. A request it lets through carries its [`AdminActor`].
+async fn admin_gate(State(gate): State<AdminGate>, mut req: Request, next: Next) -> Response {
+    let actor = match &gate {
+        AdminGate::DevOpen => AdminActor::anonymous(),
+        AdminGate::Unconfigured => return unconfigured_response(),
         AdminGate::ApiKey(key_gate) => {
-            if key_gate.authorized(req.headers()) {
-                next.run(req).await
-            } else {
-                unauthenticated("missing or invalid admin auth key/secret")
+            if !key_gate.authorized(req.headers()) {
+                return unauthenticated("missing or invalid admin auth key/secret");
             }
+            AdminActor::api_key()
         }
         AdminGate::Oidc(verifier) => {
             let Some(token) = bearer_token(req.headers()) else {
                 return unauthenticated("missing or malformed 'Authorization: Bearer' header");
             };
             match verifier.authorize(&token).await {
-                AdminDecision::Authorized => next.run(req).await,
-                AdminDecision::Unauthenticated(reason) => unauthenticated(reason),
-                AdminDecision::Forbidden => forbidden(),
+                AdminDecision::Authorized(sub) => AdminActor::oidc(sub.as_deref()),
+                AdminDecision::Unauthenticated(reason) => return unauthenticated(reason),
+                AdminDecision::Forbidden => return forbidden(),
             }
         }
-    }
+    };
+    req.extensions_mut().insert(actor);
+    next.run(req).await
 }
 
 /// Extract the bearer token from an `Authorization: Bearer <token>` header (scheme case-insensitive).
@@ -557,6 +608,15 @@ async fn admin_deployment_by_id(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     crate::server::deployment_status_response(&state, &id)
+}
+
+/// What a deployment still has to do (`?limit=&after=`).
+async fn admin_open_work(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    crate::server::open_work_response(&state, &id, &params).await
 }
 
 /// `POST /admin/deployments` (db source) — deploy the sealed `.sutra` archive in the request body.
@@ -642,9 +702,10 @@ async fn admin_instance_history(
 
 async fn admin_instance_cancel(
     State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    crate::server::instance_cancel_response(&state, &id).await
+    crate::server::instance_cancel_response(&state, &id, &actor, "admin").await
 }
 
 /// `POST /admin/instances/{id}/migrate` — re-pin one live instance onto another ACTIVE deployment,
@@ -657,13 +718,14 @@ async fn admin_instance_cancel(
 /// validation report — dry run, refusal and success alike.
 async fn admin_instance_migrate(
     State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
     Path(id): Path<String>,
     body: Option<axum::Json<serde_json::Value>>,
 ) -> impl IntoResponse {
     let body = body
         .map(|axum::Json(v)| v)
         .unwrap_or(serde_json::Value::Null);
-    crate::server::instance_migrate_response(&state, &id, body).await
+    crate::server::instance_migrate_response(&state, &id, body, &actor).await
 }
 
 /// `POST /admin/instances/migrate` — the BATCH form: migrate a filtered population off ONE
@@ -676,12 +738,13 @@ async fn admin_instance_migrate(
 /// instances: callers key on `totals` and on each entry's `outcome`.
 async fn admin_instances_migrate(
     State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
     body: Option<axum::Json<serde_json::Value>>,
 ) -> impl IntoResponse {
     let body = body
         .map(|axum::Json(v)| v)
         .unwrap_or(serde_json::Value::Null);
-    crate::server::instances_migrate_batch_response(&state, body).await
+    crate::server::instances_migrate_batch_response(&state, body, &actor).await
 }
 
 /// `GET /admin/dead-letters` — one newest-first page of dead letters (`?deploymentId=` narrows +
@@ -714,13 +777,57 @@ async fn admin_dead_letter_replay(
     crate::server::dead_letter_replay_response(&state, &id, &params).await
 }
 
+/// Remove the values of the audit records written while redaction was off. Body (JSON):
+/// `{from?, to?, deploymentId?, dryRun?}`. Behind the admin gate only; there is no `/sutra`
+/// twin.
+async fn admin_clear_records_erase(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> impl IntoResponse {
+    crate::server::clear_records_erase_response(&state, body, &actor).await
+}
+
+/// How far this process has shipped its audit spool. Query: `settle`, an ISO 8601 duration.
+async fn admin_audit_position(
+    State(state): State<AppState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    crate::server::audit_position_response(&state, &params).await
+}
+
+/// The engines that have rows in the audit database, and the state of the adoption.
+async fn admin_audit_engines(State(state): State<AppState>) -> impl IntoResponse {
+    crate::server::audit_engines_response(&state).await
+}
+
+/// Adopt the rows of a former name of this engine database. Body (JSON): `{from, dryRun}`.
+async fn admin_audit_engines_adopt(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> impl IntoResponse {
+    crate::server::audit_engines_adopt_response(&state, body, &actor).await
+}
+
+/// Remove the rows of an engine, or of no engine. Body (JSON):
+/// `{from, dryRun, deploymentId?, before?}`.
+async fn admin_audit_engines_remove(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> impl IntoResponse {
+    crate::server::audit_engines_remove_response(&state, body, &actor).await
+}
+
 /// GDPR erase/disclose a data subject's instances via the HMAC blind index. Body (JSON):
 /// `{keyId, deploymentId, subjectName, value, dryRun?}`.
 async fn admin_subject_erase(
     State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    crate::server::subject_erase_response(&state, body).await
+    crate::server::subject_erase_response(&state, body, &actor).await
 }
 
 #[cfg(test)]
@@ -988,6 +1095,169 @@ mod tests {
                 "{uri} with no token"
             );
         }
+    }
+
+    /// The open-work call, on both its routes: open while no admin authentication is set up,
+    /// closed without the credential once it is.
+    #[tokio::test]
+    async fn open_work_has_the_gate_of_the_instance_routes() {
+        const PLATFORM: &str = "/sutra/deployments/dep-000000000000000000000001/open-work";
+        const ADMIN: &str = "/admin/deployments/dep-000000000000000000000001/open-work";
+        async fn status(router: Router, uri: &str, key: Option<&str>) -> StatusCode {
+            let mut builder = Request::builder().method("GET").uri(uri);
+            if let Some(key) = key {
+                builder = builder.header("X-API-Key", key);
+            }
+            router
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+        let platform = |gate: &AdminGate| crate::server::instance_read_router_for_test(gate);
+
+        // No deployment is served, so a request that passes the gate answers 404.
+        let off = AdminAuthConfig {
+            dev_disabled: true,
+            ..AdminAuthConfig::default()
+        };
+        let open = AdminGate::from_config(&off).unwrap();
+        for (router, uri) in [
+            (platform(&open), PLATFORM),
+            (router_with(open.clone()), ADMIN),
+        ] {
+            assert_eq!(
+                status(router, uri, None).await,
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+        }
+        let unset = AdminGate::from_config(&AdminAuthConfig::default()).unwrap();
+        assert_eq!(
+            status(platform(&unset), PLATFORM, None).await,
+            StatusCode::NOT_FOUND
+        );
+        for config in [apikey_config(), oidc_config()] {
+            let gate = AdminGate::from_config(&config).unwrap();
+            for (router, uri) in [
+                (platform(&gate), PLATFORM),
+                (router_with(gate.clone()), ADMIN),
+            ] {
+                assert_eq!(
+                    status(router, uri, None).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{uri}"
+                );
+            }
+        }
+        let keyed = AdminGate::from_config(&apikey_config()).unwrap();
+        for (router, uri) in [
+            (platform(&keyed), PLATFORM),
+            (router_with(keyed.clone()), ADMIN),
+        ] {
+            assert_eq!(
+                status(router, uri, Some(TEST_ADMIN_KEY)).await,
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+        }
+    }
+
+    /// The platform's cancel route answers to the same gate as the reads.
+    #[tokio::test]
+    async fn the_platform_cancel_answers_to_the_gate() {
+        const CANCEL: &str = "/sutra/instances/5f0c3d3a-3f0e-4d1e-9f53-7b1a2c9d4e10/cancel";
+        async fn cancel(gate: &AdminGate, key: Option<&str>) -> StatusCode {
+            let mut builder = Request::builder().method("POST").uri(CANCEL);
+            if let Some(key) = key {
+                builder = builder.header("X-API-Key", key);
+            }
+            crate::server::instance_read_router_for_test(gate)
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+
+        let gate = AdminGate::from_config(&apikey_config()).unwrap();
+        assert_eq!(cancel(&gate, None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            cancel(&gate, Some("not-the-key")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        // With the key the handler answers: this engine holds no instance.
+        assert_eq!(
+            cancel(&gate, Some(TEST_ADMIN_KEY)).await,
+            StatusCode::NOT_FOUND
+        );
+        let off = AdminAuthConfig {
+            dev_disabled: true,
+            ..AdminAuthConfig::default()
+        };
+        for config in [off, AdminAuthConfig::default()] {
+            let gate = AdminGate::from_config(&config).unwrap();
+            assert_eq!(cancel(&gate, None).await, StatusCode::NOT_FOUND);
+        }
+    }
+
+    /// The request carries who the gate let through: the token's subject, the static key, or
+    /// nobody where no credential is asked for.
+    #[tokio::test]
+    async fn the_admin_actor_comes_from_the_gate() {
+        async fn actor(gate: AdminGate, header: Option<(&str, String)>) -> String {
+            let router = Router::new()
+                .route(
+                    "/who",
+                    get(|Extension(actor): Extension<AdminActor>| async move { actor.0 }),
+                )
+                .route_layer(axum::middleware::from_fn_with_state(gate, admin_gate));
+            let mut builder = Request::builder().uri("/who");
+            if let Some((name, value)) = header {
+                builder = builder.header(name, value);
+            }
+            let response = router
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+        fn bearer(claims: serde_json::Value) -> Option<(&'static str, String)> {
+            let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+            header.kid = Some(TEST_KID.to_string());
+            let key = jsonwebtoken::EncodingKey::from_rsa_pem(test_key().0.as_bytes()).unwrap();
+            let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+            Some(("Authorization", format!("Bearer {token}")))
+        }
+
+        let oidc = || AdminGate::from_config(&oidc_config()).unwrap();
+        let mut claims = serde_json::json!({
+            "iss": TEST_ISSUER, "aud": TEST_AUDIENCE, "roles": ["sutra-admin"],
+            "exp": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600,
+        });
+        assert_eq!(actor(oidc(), bearer(claims.clone())).await, "oidc:unknown");
+        claims["sub"] = "operator-7".into();
+        assert_eq!(
+            actor(oidc(), bearer(claims.clone())).await,
+            "oidc:operator-7"
+        );
+        claims["sub"] = "s".repeat(400).into();
+        assert_eq!(actor(oidc(), bearer(claims)).await.chars().count(), 256);
+
+        let keyed = AdminGate::from_config(&apikey_config()).unwrap();
+        let key = Some(("X-API-Key", TEST_ADMIN_KEY.to_string()));
+        assert_eq!(actor(keyed, key).await, "api-key");
+
+        assert_eq!(actor(AdminGate::DevOpen, None).await, "anonymous");
+        let off = AdminGate::Unconfigured.for_instance_routes();
+        assert_eq!(actor(off, None).await, "anonymous");
     }
 
     /// Off means both postures with no credential to check: the explicit dev flag, and an engine

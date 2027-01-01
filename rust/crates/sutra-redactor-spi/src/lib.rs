@@ -16,6 +16,7 @@
 //! See [`run_redactor`] / [`RedactionOutcome`].
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
@@ -45,6 +46,33 @@ impl RedactionLocator {
     }
 }
 
+/// A class of content a redactor targets: what it can report, stated before any message arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionClass {
+    /// The reason code its locators carry.
+    pub code: Cow<'static, str>,
+    /// What the class covers, in one neutral sentence.
+    pub description: Cow<'static, str>,
+    /// Where, when the redactor knows it before a message arrives: JSON pointers into the decoded
+    /// payload, `*` for any key or index. Empty: found by content.
+    ///
+    /// The paths are an aid and the codes are the contract: a span located outside the listed
+    /// paths is masked like any other.
+    pub paths: Vec<String>,
+}
+
+/// One registered redactor and what it declares, as [`RedactorRegistry::describe`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactorDescription {
+    /// The name a `<q:redactor ref="…">` uses for it.
+    pub reference: String,
+    /// [`BUILTIN_SCOPE`] for a linked redactor, the deployment id for one an archive brought,
+    /// empty for one registered under a bare name.
+    pub scope: String,
+    /// Its [`ContentRedactor::classes`].
+    pub classes: Vec<RedactionClass>,
+}
+
 /// A content redactor — run against the decoded payload projection to locate sensitive spans.
 ///
 /// `Err(msg)` (or a panic) is converted by [`run_redactor`] into a fail-closed
@@ -60,6 +88,14 @@ pub trait ContentRedactor {
         payload: &FeelValue,
         variables: &Variables,
     ) -> Result<Vec<RedactionLocator>, String>;
+
+    /// The classes this redactor can report. Empty, the default: it declares nothing.
+    ///
+    /// Declaring changes no masking: every located span is masked, whether its reason code is
+    /// declared or not.
+    fn classes(&self) -> Vec<RedactionClass> {
+        Vec::new()
+    }
 }
 
 /// The result of running one redactor via [`run_redactor`].
@@ -144,6 +180,27 @@ impl RedactorRegistry {
         let mut names: Vec<String> = self.redactors.keys().cloned().collect();
         names.sort_unstable();
         names
+    }
+
+    /// Every registered redactor by its reference name, with its classes, in name order.
+    pub fn describe(&self) -> Vec<RedactorDescription> {
+        let mut described: Vec<RedactorDescription> = self
+            .redactors
+            .iter()
+            .map(|(key, redactor)| {
+                let (reference, scope) = match key.strip_prefix(REDACTOR_URN_PREFIX) {
+                    Some(local) => local.rsplit_once(':').unwrap_or((local, "")),
+                    None => (key.as_str(), ""),
+                };
+                RedactorDescription {
+                    reference: reference.to_string(),
+                    scope: scope.to_string(),
+                    classes: redactor.classes(),
+                }
+            })
+            .collect();
+        described.sort_by(|a, b| (&a.reference, &a.scope).cmp(&(&b.reference, &b.scope)));
+        described
     }
 
     /// Resolve a `<q:redactor ref=…>` reference within `deployment`, appending the scope:
@@ -281,6 +338,51 @@ mod tests {
     }
     inventory::submit! {
         RedactorEntry { name: "fake", make: || Box::new(FakeRedactor) }
+    }
+
+    /// `StubRedactor` and `FakeRedactor` implement only `name` and `locate`, as a redactor
+    /// written before classes existed does.
+    #[test]
+    fn a_redactor_written_without_classes_still_registers_and_is_listed() {
+        let listed = RedactorRegistry::with_builtins().describe();
+        let fake = listed.iter().find(|d| d.reference == "fake").expect("fake");
+        assert_eq!(fake.scope, BUILTIN_SCOPE);
+        assert!(fake.classes.is_empty());
+    }
+
+    struct DeclaringRedactor;
+    impl ContentRedactor for DeclaringRedactor {
+        fn name(&self) -> &str {
+            "declaring"
+        }
+        fn locate(&self, _p: &FeelValue, _v: &Variables) -> Result<Vec<RedactionLocator>, String> {
+            Ok(vec![])
+        }
+        fn classes(&self) -> Vec<RedactionClass> {
+            vec![RedactionClass {
+                code: "ACME.REDACT.ID".into(),
+                description: "An identifier.".into(),
+                paths: vec!["/party/id".to_string()],
+            }]
+        }
+    }
+
+    #[test]
+    fn describe_lists_reference_scope_and_classes_in_name_order() {
+        let mut reg = RedactorRegistry::new();
+        reg.register_under("urn:sutra:redactor:set:ids:dep-1", DeclaringRedactor);
+        reg.register(StubRedactor { hits: vec![] });
+        let listed = reg.describe();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            (listed[0].reference.as_str(), listed[0].scope.as_str()),
+            ("set:ids", "dep-1")
+        );
+        assert_eq!(listed[0].classes[0].code, "ACME.REDACT.ID");
+        assert_eq!(
+            (listed[1].reference.as_str(), listed[1].scope.as_str()),
+            ("stub", "")
+        );
     }
 
     #[test]

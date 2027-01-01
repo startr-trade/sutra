@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use sutra_persistence::stores::{
-    PgCapacitySlotStore, PgInflightChainStore, SlotClaim, SlotGrant, SlotSelection, SLOT_INBOUND,
-    SLOT_OUTBOUND,
+    LeaseStore, PgCapacitySlotStore, PgInflightChainStore, PgLeaseStore, SlotClaim, SlotGrant,
+    SlotSelection, SLOT_INBOUND, SLOT_OUTBOUND,
 };
 use sutra_persistence::DeploymentId;
 use uuid::Uuid;
@@ -227,6 +227,50 @@ async fn the_sweep_returns_stranded_slots_and_keeps_live_holders() {
     assert_eq!(store.usage("lines").await.unwrap(), (2, 0));
     // The parked instance and the live chain keep theirs.
     assert_eq!(slot_rows(&pool).await, 2);
+}
+
+/// A holder that says in the database that it runs is not a dead process of the host, however
+/// alike the two holders' names are.
+#[ignore = "docker"]
+#[tokio::test]
+async fn the_sweep_keeps_the_slot_of_a_running_engine_of_the_same_host() {
+    let pool = fresh_pool().await;
+    let store = PgCapacitySlotStore::new(pool.clone());
+    let leases = PgLeaseStore::new(pool.clone());
+    let (first, second) = ("host-1-111-aaaa", "host-1-222-bbbb");
+    for holder in [first, second] {
+        let lease = format!("engine:{holder}");
+        leases
+            .try_acquire(&lease, holder, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .expect("the engine's own lease");
+    }
+    let dep = dep_a();
+    let grant = store
+        .acquire(
+            &claim(&dep, Uuid::new_v4(), SLOT_INBOUND, first),
+            &within(4),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(grant, SlotGrant::Acquired), "{grant:?}");
+
+    let sweep = || store.sweep(&dep, "host-1", second, Duration::from_secs(900));
+    assert_eq!(sweep().await.unwrap(), 0, "the first engine runs");
+    assert_eq!(slot_rows(&pool).await, 1);
+
+    sqlx::query("UPDATE lease SET expires_at = now() - interval '1 second' WHERE holder = $1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep().await.unwrap(),
+        1,
+        "the first engine's lease ran out"
+    );
+    assert_eq!(slot_rows(&pool).await, 0);
 }
 
 #[ignore = "docker"]

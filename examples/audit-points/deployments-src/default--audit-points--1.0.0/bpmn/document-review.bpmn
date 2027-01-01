@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  NAMED AUDIT POINTS. A document is submitted, sized, reviewed and closed. Five nodes each declare
+  a named point: a name, a lookup key and a few fields, written into the audit record of the node.
+
+    startEvent (JSON on `document-submitted`)   point document.received
+      then Size        : data task (FEEL)       point document.sized
+      then AwaitReview : user task on `review`  point review.answered
+      then Decide      : data task (FEEL)       point document.decided
+      then End                                  point document.closed
+
+  The field named `message` holds message text. It is recorded only when the engine's
+  sutra.audit.message-text is `on`.
+-->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0"
+                  id="Definitions_audit_points"
+                  targetNamespace="urn:sutra:module:audit-points:1.0.0">
+
+  <bpmn:process id="document-review" name="Review a document" isExecutable="true">
+
+    <!-- Points are recorded only in an audited process. -->
+    <bpmn:extensionElements>
+      <q:audit/>
+    </bpmn:extensionElements>
+
+    <bpmn:startEvent id="Start" name="Document submitted">
+      <bpmn:extensionElements>
+        <q:source channel="document-submitted" name="doc"/>
+        <q:alias name="docId" expression="doc.docId" unique="true" onConflict="correlate"/>
+        <q:audit point="document.received" key="doc.docId + &quot;|received&quot;">
+          <q:field name="docId" expression="doc.docId"/>
+          <q:field name="pages" expression="doc.pages"/>
+          <q:field name="message" expression="doc.note"/>
+        </q:audit>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>F1</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="F1" sourceRef="Start" targetRef="Size"/>
+
+    <bpmn:serviceTask id="Size" name="size of the document (FEEL)">
+      <bpmn:extensionElements>
+        <q:audit point="document.sized" key="doc.docId + &quot;|sized&quot;">
+          <q:field name="docId" expression="doc.docId"/>
+          <q:field name="size" expression="size"/>
+        </q:audit>
+      </bpmn:extensionElements>
+      <bpmn:incoming>F1</bpmn:incoming><bpmn:outgoing>F2</bpmn:outgoing>
+      <bpmn:dataInputAssociation>
+        <bpmn:assignment>
+          <bpmn:from>if doc.pages > 10 then "long" else "short"</bpmn:from><bpmn:to>size</bpmn:to>
+        </bpmn:assignment>
+      </bpmn:dataInputAssociation>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="F2" sourceRef="Size" targetRef="AwaitReview"/>
+
+    <!-- A wait node records its point when the wait ends, over what the arriving message bound. -->
+    <bpmn:userTask id="AwaitReview" name="Review the document">
+      <bpmn:extensionElements>
+        <q:source channel="review" name="review"/>
+        <q:audit point="review.answered" key="doc.docId + &quot;|review&quot;">
+          <q:field name="docId" expression="doc.docId"/>
+          <q:field name="decision" expression="review.decision"/>
+          <q:field name="reviewer" expression="review.reviewer"/>
+        </q:audit>
+      </bpmn:extensionElements>
+      <bpmn:incoming>F2</bpmn:incoming><bpmn:outgoing>F3</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:sequenceFlow id="F3" sourceRef="AwaitReview" targetRef="Decide"/>
+
+    <bpmn:serviceTask id="Decide" name="outcome (FEEL)">
+      <bpmn:extensionElements>
+        <q:audit point="document.decided" key="doc.docId + &quot;|decided&quot;">
+          <q:field name="docId" expression="doc.docId"/>
+          <q:field name="outcome" expression="outcome"/>
+        </q:audit>
+      </bpmn:extensionElements>
+      <bpmn:incoming>F3</bpmn:incoming><bpmn:outgoing>F4</bpmn:outgoing>
+      <bpmn:dataInputAssociation>
+        <bpmn:assignment>
+          <bpmn:from>if review.decision = "approve" then "published" else "returned"</bpmn:from>
+          <bpmn:to>outcome</bpmn:to>
+        </bpmn:assignment>
+      </bpmn:dataInputAssociation>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="F4" sourceRef="Decide" targetRef="End"/>
+
+    <bpmn:endEvent id="End" name="Document closed">
+      <bpmn:extensionElements>
+        <q:audit point="document.closed" key="doc.docId + &quot;|closed&quot;">
+          <q:field name="docId" expression="doc.docId"/>
+          <q:field name="outcome" expression="outcome"/>
+        </q:audit>
+      </bpmn:extensionElements>
+      <bpmn:incoming>F4</bpmn:incoming>
+    </bpmn:endEvent>
+  </bpmn:process>
+</bpmn:definitions>

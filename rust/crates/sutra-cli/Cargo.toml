@@ -25,6 +25,9 @@ sutra-openapi = { path = "../sutra-openapi" }
 sutra-channels = { path = "../sutra-channels" }
 sutra-datastore = { path = "../sutra-datastore" }
 sutra-persistence = { path = "../sutra-persistence" }
+# `sutra redactors`: the registry's descriptions, and a package's own redactor templates.
+sutra-redactor-spi = { path = "../sutra-redactor-spi" }
+sutra-redactor-template = { path = "../sutra-redactor-template" }
 # `sutra crypto provision-dek` — mint + KEK-wrap a per-tenant DEK into the data_key store (the
 # envelope KeyProvider's boot-load source). Same crypto seam the engine uses; the KEK ref resolves
 # through the envref registry's builtins (env:/secret:).

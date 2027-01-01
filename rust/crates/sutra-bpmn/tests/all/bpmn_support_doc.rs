@@ -208,7 +208,9 @@ fn row(kind: NodeKind) -> Row {
             xml: "`<endEvent>`",
             variant: "EndEvent",
             wait: Wait::No,
-            notes: "Ends this token's path; other live tokens keep running.",
+            notes: "Ends this token's path; other live tokens keep running. With a compensation, \
+                    message, signal or escalation definition it throws first (the rows below the \
+                    table).",
         },
         TerminateEndEvent => Row {
             xml: "`<endEvent>` + `<terminateEventDefinition>`",
@@ -271,7 +273,18 @@ fn row(kind: NodeKind) -> Row {
                     serviceTask / userTask) — it fires when the host's park outlives the \
                     duration. `@cancelActivity=\"false\"` makes it non-interrupting. A \
                     `<timeDuration>` / `<timeDate>` may be a FEEL expression, evaluated when the \
-                    host parks.",
+                    host parks. An error boundary on a sub-process of any kind or on a call \
+                    activity catches an error that leaves it. A compensation handler runs like \
+                    any other path. A compensation throw runs the handlers of all completed \
+                    activities of its scope that are not compensated yet, the latest first, once \
+                    for each completion. A handler is drawn with an association or a sequence \
+                    flow. It reads the variables as they are when it runs, so several runs for \
+                    the laps of a loop all see the last lap's values. A loop through an activity \
+                    with a compensation boundary adds an entry to the stored history for each \
+                    lap; keep such loops below some thousand laps. An escalation boundary on a \
+                    sub-process of any kind or on a call activity catches what is thrown inside, \
+                    at any depth; the innermost match catches. One on an activity without an \
+                    inner scope catches what is thrown beside it in the same scope.",
         },
         ServiceTask => Row {
             xml: "`<serviceTask implementation=\"…\">`",
@@ -342,7 +355,8 @@ fn row(kind: NodeKind) -> Row {
             notes: "Invokes another process by `@calledElement` (optionally cross-module via a \
                     namespace). Data associations on the call itself are rejected — pass data \
                     through the called process's declared variables. The called process runs within the \
-                    caller's step, so it must not wait.",
+                    caller's step, so it must not wait. Inside a transaction the called process \
+                    joins it.",
         },
         SubProcess => Row {
             xml: "`<subProcess>`",
@@ -356,14 +370,21 @@ fn row(kind: NodeKind) -> Row {
             variant: "TransactionSubProcess",
             wait: Wait::Inherited,
             notes: "One store transaction around the inner flow; a `<cancelEventDefinition>` end \
-                    rolls it back.",
+                    rolls it back. Scopes and called processes inside join it; a transaction \
+                    inside it can be cancelled on its own, and its commit counts only when the \
+                    outer one commits. Store writes of the compensation handlers of a cancelled \
+                    transaction are rolled back with it.",
         },
         AdHocSubProcess => Row {
             xml: "`<adHocSubProcess>`",
             variant: "AdHocSubProcess",
             wait: Wait::No,
-            notes: "Activities with no enforced sequence flow, run in document order until a FEEL \
-                    `<completionCondition>` holds.",
+            notes: "Activities without an incoming flow start one after another in document \
+                    order; flows drawn inside are followed. Every kind of activity runs, a \
+                    sub-process or a looped activity included. Ends early when a FEEL \
+                    `<completionCondition>` holds, tested after each activity. `ordering` makes \
+                    no difference: activities always run one after another. An activity that two \
+                    others lead to runs once for each.",
         },
         EventSubProcess => Row {
             xml: "`<subProcess triggeredByEvent=\"true\">`",
@@ -419,15 +440,17 @@ fn row(kind: NodeKind) -> Row {
             notes: "Wraps the inner activity. Iterations run one after another within one \
                     durable step, also when marked parallel, driven by `<loopCardinality>` or a \
                     `loopDataInputRef` collection, with an optional FEEL `<completionCondition>`. \
-                    A null element binds null. Wait activities, transactions and event sub-processes cannot be looped: see \
-                    \"Scope constraints\".",
+                    A null element binds null. Each iteration of a service task or send task emits \
+                    its own message. Wait activities, transactions and event sub-processes cannot \
+                    be looped: see \"Scope constraints\".",
         },
         StandardLoop => Row {
             xml: "`<standardLoopCharacteristics>` (marker on an activity)",
             variant: "StandardLoop",
             wait: Wait::Inherited,
             notes: "Wraps the inner activity. Test-before (while) or test-after (repeat) on a \
-                    FEEL `<loopCondition>`, bounded by `@loopMaximum`. Wait activities, \
+                    FEEL `<loopCondition>`, bounded by `@loopMaximum`. Each iteration of a \
+                    service task or send task emits its own message. Wait activities, \
                     transactions and event sub-processes cannot be looped: see \
                     \"Scope constraints\".",
         },
@@ -437,6 +460,28 @@ fn row(kind: NodeKind) -> Row {
 // ---------------------------------------------------------------------------
 // The non-node surface: rejected, ignored, and scope-constrained
 // ---------------------------------------------------------------------------
+
+/// The definitions an end event throws.
+const END_THROWS: [(&str, &str); 4] = [
+    (
+        "`<endEvent>` + `<escalationEventDefinition>`",
+        "Raises the escalation. A token an interrupting boundary takes sends no reply and does \
+         not reach the end.",
+    ),
+    (
+        "`<endEvent>` + `<compensateEventDefinition>`",
+        "Runs the compensation handlers, all or those of `activityRef`.",
+    ),
+    (
+        "`<endEvent>` + `<messageEventDefinition>`",
+        "Sends its `<q:send>`. A new deploy requires one; a stored package without it ends here \
+         with a warning.",
+    ),
+    (
+        "`<endEvent>` + `<signalEventDefinition>`",
+        "Sends its `<q:send>`, when it has one.",
+    ),
+];
 
 /// Flow nodes the loader FAILS CLOSED on, verbatim from the loader's reject arm.
 const REJECTED: &[(&str, &str)] = &[(
@@ -448,7 +493,7 @@ const REJECTED: &[(&str, &str)] = &[(
 const IGNORED: &[(&str, &str)] = &[
     ("`<dataObject>` / `<dataObjectReference>`", "Modelling-only; process data lives in `<q:variables>`."),
     ("`<dataStore>` / `<dataStoreReference>`", "Not a flow node, but `<dataStoreReference>` DOES carry `<q:store>`, which binds it to a durable key in a data store."),
-    ("`<laneSet>` / `<lane>`, artifacts, `<documentation>`", "Inert process children."),
+    ("`<laneSet>` / `<lane>`, artifacts, `<documentation>`", "Inert process children. An `<association>` from a compensation boundary event to its handler is read."),
 ];
 
 fn render() -> String {
@@ -491,6 +536,15 @@ fn render() -> String {
         ));
     }
 
+    s.push_str("\n## End events that throw\n\n");
+    s.push_str(
+        "These load into `Node::EndEvent`, which carries the throw: it runs, then the path ends.\n\n",
+    );
+    s.push_str("| BPMN 2.0 XML | What it does |\n|---|---|\n");
+    for (xml, what) in END_THROWS {
+        s.push_str(&format!("| {xml} | {what} |\n"));
+    }
+
     s.push_str("\n## Rejected flow nodes\n\n");
     s.push_str(&format!(
         "The loader fails closed on these rather than ignoring them — diagnostic `{}`.\n\n",
@@ -509,8 +563,8 @@ fn render() -> String {
 
     s.push_str("\n## Scope constraints\n\n");
     s.push_str(
-        "A sub-process and a called process run within one step, so nothing inside one can park a\n\
-         durable wait. The loader refuses the first rows. The rows marked *deploy* are refused by\n\
+        "A sub-process, a called process and a compensation handler run within one step, so nothing\n\
+         inside one can park a durable wait. The loader refuses the first rows. The rows marked *deploy* are refused by\n\
          `sutra lint`, `sutra package` and a new deploy; a package already stored still loads, and\n\
          an instance that reaches such a wait fails with\n\
          `SUTRA.DISPATCH.WAIT.UNSUPPORTED_CONTEXT`.\n\n",
@@ -546,9 +600,16 @@ fn render() -> String {
     ));
     s.push_str(&format!(
         "| *deploy*: a loop marker on a user task, a receive task, a catch event or any other \
-         element that is not an activity, on a transaction or an event sub-process, or on an \
-         activity directly inside an ad-hoc sub-process | `{}` |\n",
+         element that is not an activity, or on a transaction or an event sub-process | `{}` |\n",
         codes::CONFIG_BPMN_LOOP_NOT_APPLICABLE
+    ));
+    s.push_str(&format!(
+        "| *deploy*: a wait on the path of a compensation handler | `{}` |\n",
+        codes::CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE
+    ));
+    s.push_str(&format!(
+        "| *deploy*: a compensation boundary event with no handler | `{}` |\n",
+        codes::PARSE_BOUNDARY_EVENT_INVALID_REF
     ));
     s.push_str("\nModel the parking node at the top level of the process instead.\n");
 
@@ -679,6 +740,7 @@ fn wait_state_column_matches_engine() {
     let id = |s: &str| s.to_string();
     let samples: Vec<Node> = vec![
         Node::EndEvent {
+            throws: None,
             id: id("n"),
             name: None,
         },

@@ -13,13 +13,11 @@ use sutra_engine::{serve, DeploymentSourceKind, EngineConfig};
 fn money_transfer_deployments_dir() -> PathBuf {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../examples/money-transfer/deployments-src/default--money-transfer--1.0.0");
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "smoke-deployments-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("deployments dir");
@@ -59,6 +57,7 @@ fn config_for(deployments_dir: PathBuf) -> EngineConfig {
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: Default::default(),
     }
 }
 
@@ -286,4 +285,47 @@ async fn refuses_to_boot_on_a_missing_deployments_dir() {
         serve(config).await.is_err(),
         "fail-closed on a missing deployments directory"
     );
+}
+
+/// One POST of `body` with the key of the money-transfer channels; the status.
+fn http_post(addr: SocketAddr, path: &str, body: &str) -> u16 {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: transfer-demo-key\r\n\
+         Content-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("response");
+    response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status code")
+}
+
+/// Each engine of a process serves with its own body ceiling, whichever started last.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_engines_in_one_process_keep_their_own_body_ceiling() {
+    let mut small = config_for(money_transfer_deployments_dir());
+    small.http_max_body_bytes = 1024;
+    let mut large = config_for(money_transfer_deployments_dir());
+    large.http_max_body_bytes = 1024 * 1024;
+    let first = serve(small).await.expect("the first engine boots");
+    let second = serve(large).await.expect("the second engine boots");
+
+    let body = "x".repeat(4096);
+    let (a, b) = (first.local_addr, second.local_addr);
+    let (refused, taken) = tokio::task::spawn_blocking(move || {
+        (
+            http_post(a, "/channels/balance", &body),
+            http_post(b, "/channels/balance", &body),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(refused, 413, "the first engine's ceiling is 1 KiB");
+    assert_ne!(taken, 413, "the second engine's ceiling is 1 MiB");
 }

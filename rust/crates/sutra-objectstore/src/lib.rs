@@ -31,7 +31,7 @@ use std::pin::Pin;
 use sha2::{Digest, Sha256};
 
 pub use memory::MemoryObjectStore;
-pub use registry::{MediaRefError, NamedStore, ObjectRef, StoreSettings};
+pub use registry::{MediaRefError, NamedStore, ObjectRef, ObjectStores, StoreSettings};
 pub use s3::{S3Config, S3ObjectStore, S3_LIST_PAGE_SIZE};
 
 /// A boxed, sendable future (the seam stays free of an async-trait dependency).

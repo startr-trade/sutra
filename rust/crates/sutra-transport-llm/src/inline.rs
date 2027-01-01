@@ -5,26 +5,37 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sutra_channels::{
-    BoxFuture, Diagnostic, InlineCaller, InlineChunkSink, InlineFailure, InlineResponse,
-    OutboundMessage, SendOutcome,
+    BoxFuture, Diagnostic, EngineScope, InlineCaller, InlineChunkSink, InlineFailure,
+    InlineResponse, OutboundMessage, SendOutcome,
 };
 use sutra_llm_spi::codes;
+use sutra_objectstore::ObjectStores;
 
 use crate::config::ChannelTable;
 use crate::request::{parse_destination, parse_request_body};
 use crate::sink::{
     failure_outcome, reply_body, route, route_streaming, MODEL_HEADER, PROVIDER_HEADER,
 };
-use crate::TRANSPORT;
+use crate::{LlmParts, TRANSPORT};
 
 /// Serves synchronous `llm://` calls from a [`ChannelTable`].
 pub struct LlmInlineCaller {
     table: Arc<ChannelTable>,
+    stores: Option<Arc<ObjectStores>>,
 }
 
 impl LlmInlineCaller {
     pub fn new(table: Arc<ChannelTable>) -> LlmInlineCaller {
-        LlmInlineCaller { table }
+        LlmInlineCaller {
+            table,
+            stores: None,
+        }
+    }
+
+    /// Read media references from `stores`; `None` reads the process's set.
+    pub fn with_object_stores(mut self, stores: Option<Arc<ObjectStores>>) -> LlmInlineCaller {
+        self.stores = stores;
+        self
     }
 
     /// Serve one call; with `on_chunk`, the provider streams the answer text to it as it is
@@ -57,7 +68,7 @@ impl LlmInlineCaller {
         let mut call = parse_request_body(&message.body).map_err(|d| {
             InlineFailure::Permanent(d.with_attribute("channel", channel.name.clone()))
         })?;
-        crate::media::resolve_media(&mut call, &channel)
+        crate::media::resolve_media_from(&mut call, &channel, self.stores.as_deref())
             .await
             .map_err(|failure| match failure {
                 crate::media::MediaFailure::Permanent(d) => InlineFailure::Permanent(d),
@@ -124,6 +135,13 @@ impl LlmInlineCaller {
 impl InlineCaller for LlmInlineCaller {
     fn schemes(&self) -> Vec<String> {
         vec![TRANSPORT.to_string()]
+    }
+
+    fn for_engine(&self, scope: &EngineScope) -> Option<Arc<dyn InlineCaller>> {
+        Some(Arc::new(
+            LlmInlineCaller::new(scope.part::<LlmParts>().table.clone())
+                .with_object_stores(scope.find_part::<ObjectStores>()),
+        ))
     }
 
     fn call<'a>(

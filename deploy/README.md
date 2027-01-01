@@ -10,6 +10,7 @@ OpenTofu (open-source Terraform fork) modules for deploying sutra to Kubernetes.
 |---|---|
 | [`modules/sutra/`](modules/sutra/) | Engine Deployment, Service, ServiceAccount, RBAC (Lease watch for timer leader election), PDB, NetworkPolicy, KEDA ScaledObject. Health probes, drain hook, distroless pod-security, topology spread. Optional pre-deploy migration Job using the `sutra-migrate` image (single `sutra_schema_history` table, matches the engine's in-process startup migration). |
 | [`modules/efk-stack/`](modules/efk-stack/) | Optional. ECK operator → Elasticsearch + Kibana, OTel Collector (OTLP → ES exporter), Fluent Bit DaemonSet (stdout + audit-JSONL tailing + optional forward listener). The Fluent Bit parser-filter decodes the inner JSON payload from the Docker log envelope so `level` / `loggerName` / `service.name` become first-class fields in ES. ILM policies for logs/metrics/traces/audit. |
+| [`observability/`](observability/) | Not an OpenTofu module: a Docker Compose stack of one image (OpenTelemetry collector, Loki, Tempo, Prometheus, Grafana) that takes the audit and the telemetry export. For development and tests. |
 
 ## The tier-3 IT harness
 

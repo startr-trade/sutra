@@ -7,9 +7,13 @@ use std::collections::BTreeMap;
 use sqlx::Connection;
 use sutra_persistence::snapshot::InstanceSnapshot;
 use sutra_persistence::step::{
-    commit_step_with_timers, write_step_with_timers_in, StepTimerWait, StepWait, StepWrite,
+    commit_step_with_timers, write_step_with_timers_in, StepInstanceRow, StepTimerWait, StepWait,
+    StepWrite,
 };
-use sutra_persistence::stores::{PgWaitStateStore, WaitStateStore, WaitingFilter, STATUS_RESOLVED};
+use sutra_persistence::stores::{
+    InstanceStore, PgInstanceStore, PgWaitStateStore, WaitStateStore, WaitingFilter,
+    STATUS_RESOLVED, STATUS_WAITING,
+};
 use time::Duration;
 use uuid::Uuid;
 
@@ -40,6 +44,7 @@ fn park_step(instance_id: Uuid) -> StepWrite {
         outbox: vec![],
         withdrawn_call_nodes: Vec::new(),
         inbox_seen: Vec::new(),
+        instance_row: StepInstanceRow::New,
     }
 }
 
@@ -161,7 +166,7 @@ async fn defer_pushes_due_at_forward_and_resolve_stops_firing() {
     // Defer: no longer claimable now, claimable at the new due-at.
     let later = now_micros() + Duration::seconds(60);
     store
-        .defer_timer(&dep_a(), instance, "T1", later)
+        .defer_timer(&dep_a(), instance, "T1", due, later)
         .await
         .unwrap();
     assert!(store
@@ -234,10 +239,104 @@ async fn re_recording_a_timer_resets_status_and_due_at() {
 
     // A fresh park of the same node re-arms it with a NEW due-at.
     let due2 = now_micros() + Duration::seconds(10);
-    commit_step_with_timers(&pool, &park_step(instance), &[timer("T1", due2)])
+    assert!(PgInstanceStore::new(pool.clone())
+        .claim(&dep_a(), instance, "host-a")
+        .await
+        .unwrap());
+    let again = StepWrite {
+        instance_row: StepInstanceRow::Stored {
+            claim_owner: "host-a".to_owned(),
+            read_at: None,
+        },
+        ..park_step(instance)
+    };
+    commit_step_with_timers(&pool, &again, &[timer("T1", due2)])
         .await
         .unwrap();
     let claimed = store.claim_due_timers(&dep_a(), due2, 10).await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].due_at, due2);
+}
+
+/// A fire that was claimed for one wait comes back late, after the node was left and reached
+/// again: neither its deferral nor its end touches the new wait.
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_late_defer_leaves_a_newer_wait_alone() {
+    let pool = fresh_pool().await;
+    let instance = Uuid::new_v4();
+    let first_due = now_micros() - Duration::seconds(1);
+
+    commit_step_with_timers(&pool, &park_step(instance), &[timer("T1", first_due)])
+        .await
+        .unwrap();
+    let store = PgWaitStateStore::new(pool.clone());
+    let claimed = store
+        .claim_due_timers(&dep_a(), now_micros(), 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+
+    // The wait ends and the instance comes to the node again.
+    store.resolve(&dep_a(), instance, "T1").await.unwrap();
+    let next_due = now_micros() + Duration::hours(1);
+    let mut tx = sutra_persistence::scope::begin_deployment_tx(&pool, &dep_a())
+        .await
+        .unwrap();
+    PgWaitStateStore::record_timer_waiting_in(
+        &mut tx,
+        &dep_a(),
+        instance,
+        "call-flow",
+        "T1",
+        next_due,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let waits_for_the_hour = || async {
+        let rows = store.list_for_instance(&dep_a(), instance).await.unwrap();
+        let row = rows.iter().find(|w| w.node_id == "T1").expect("the row");
+        assert_eq!(
+            (row.status.as_str(), row.timer_due_at),
+            (STATUS_WAITING, Some(next_due))
+        );
+    };
+
+    store
+        .defer_timer(
+            &dep_a(),
+            instance,
+            "T1",
+            first_due,
+            now_micros() + Duration::seconds(5),
+        )
+        .await
+        .unwrap();
+    waits_for_the_hour().await;
+    store
+        .resolve_timer(&dep_a(), instance, "T1", first_due)
+        .await
+        .unwrap();
+    waits_for_the_hour().await;
+
+    // The read tells the two waits apart, and the end of the one that waits takes effect.
+    for (due, waits) in [(first_due, false), (next_due, true)] {
+        assert_eq!(
+            store
+                .timer_waits(&dep_a(), instance, "T1", due)
+                .await
+                .unwrap(),
+            waits
+        );
+    }
+    store
+        .resolve_timer(&dep_a(), instance, "T1", next_due)
+        .await
+        .unwrap();
+    assert!(!store
+        .timer_waits(&dep_a(), instance, "T1", next_due)
+        .await
+        .unwrap());
 }

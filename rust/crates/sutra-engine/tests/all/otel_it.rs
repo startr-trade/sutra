@@ -43,10 +43,10 @@ use sutra_engine::{serve, DeploymentSourceKind, EngineConfig, TelemetryConfig};
 // ---- in-process OTLP gRPC receiver --------------------------------------------------
 
 #[derive(Clone, Default)]
-struct Collector {
+pub(crate) struct Collector {
     traces: Arc<Mutex<Vec<ExportTraceServiceRequest>>>,
     metrics: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
-    logs: Arc<Mutex<Vec<ExportLogsServiceRequest>>>,
+    pub(crate) logs: Arc<Mutex<Vec<ExportLogsServiceRequest>>>,
 }
 
 #[tonic::async_trait]
@@ -82,7 +82,7 @@ impl LogsService for Collector {
     }
 }
 
-async fn otlp_receiver() -> (SocketAddr, Collector) {
+pub(crate) async fn otlp_receiver() -> (SocketAddr, Collector) {
     let collector = Collector::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -324,6 +324,7 @@ async fn one_sync_post_exports_traces_metrics_and_logs_over_otlp() {
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: Default::default(),
     })
     .await
     .expect("engine boots");

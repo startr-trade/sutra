@@ -28,16 +28,42 @@ mod amqp_intake_bench;
 mod amqp_parallel_intake_it;
 #[path = "all/archive_activation_conformance.rs"]
 mod archive_activation_conformance;
+#[path = "all/audit_admin_support.rs"]
+mod audit_admin_support;
+#[path = "all/audit_faults_it.rs"]
+mod audit_faults_it;
+#[path = "all/audit_hand_over_it.rs"]
+mod audit_hand_over_it;
+#[path = "all/audit_isolation_it.rs"]
+mod audit_isolation_it;
+#[path = "all/audit_point_ship_it.rs"]
+mod audit_point_ship_it;
+#[path = "all/audit_points_it.rs"]
+mod audit_points_it;
+#[path = "all/audit_position_it.rs"]
+mod audit_position_it;
+#[path = "all/audit_redaction_it.rs"]
+mod audit_redaction_it;
 #[path = "all/call_log_csv_e2e.rs"]
 mod call_log_csv_e2e;
 #[path = "all/call_log_load_it.rs"]
 mod call_log_load_it;
+#[path = "all/cancel_and_resume_it.rs"]
+mod cancel_and_resume_it;
 #[path = "all/channel_call_retry_it.rs"]
 mod channel_call_retry_it;
+#[path = "all/claim_keeper_it.rs"]
+mod claim_keeper_it;
+#[path = "all/commit_answer_it.rs"]
+mod commit_answer_it;
+#[path = "all/commit_cut.rs"]
+mod commit_cut;
 #[path = "all/concurrency_cluster_it.rs"]
 mod concurrency_cluster_it;
 #[path = "all/connectivity_events_it.rs"]
 mod connectivity_events_it;
+#[path = "all/coverage_cycle_it.rs"]
+mod coverage_cycle_it;
 #[path = "all/draining_version_it.rs"]
 mod draining_version_it;
 #[path = "all/endpoint_claims_it.rs"]
@@ -56,6 +82,10 @@ mod key_anchor_it;
 mod leadership_it;
 #[path = "all/load_support.rs"]
 mod load_support;
+#[path = "all/log_capture.rs"]
+mod log_capture;
+#[path = "all/open_work_it.rs"]
+mod open_work_it;
 #[path = "all/otel_it.rs"]
 mod otel_it;
 #[path = "all/outbox_burst_it.rs"]
@@ -66,6 +96,8 @@ mod outbox_e2e;
 mod outbox_it;
 #[path = "all/pool_exhaustion_soak_it.rs"]
 mod pool_exhaustion_soak_it;
+#[path = "all/process_settings.rs"]
+mod process_settings;
 #[path = "all/rls_bypass_it.rs"]
 mod rls_bypass_it;
 #[path = "all/shard_scale_out_it.rs"]
@@ -86,8 +118,12 @@ mod timer_channel_call_conformance;
 mod timer_fire_lag_it;
 #[path = "all/timer_start_conformance.rs"]
 mod timer_start_conformance;
+#[path = "all/transaction_scopes_it.rs"]
+mod transaction_scopes_it;
 #[path = "all/transport_audit_it.rs"]
 mod transport_audit_it;
+#[path = "all/two_engines_it.rs"]
+mod two_engines_it;
 #[path = "all/typed_snapshot_it.rs"]
 mod typed_snapshot_it;
 #[path = "all/wait_loop_it.rs"]

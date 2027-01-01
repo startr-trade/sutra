@@ -363,6 +363,18 @@ URL or the environment reference it resolves from). The same code with a differe
 store opened but the read failed; the underlying error is in the message. See
 [Coverage](../building/coverage.md#where-coverage-is-stored).
 
+## Warnings of a shared audit database
+
+| Code | What it means | What to do |
+|---|---|---|
+| `SUTRA.AUDIT.ROWS_WITHOUT_ENGINE` | Records without an engine (written before 0.9.4), or of an engine not seen for 30 days, are in the audit database. No history, age retention or removal of clear records reaches them | For records without an engine set `sutra.audit.sql.adopt-unowned: true`. For an engine that is gone, `POST /admin/audit/engines/remove` |
+| `SUTRA.AUDIT.ADOPTION_REFUSED` | The setting is on and the adoption may not run yet: an engine older than 0.9.4 wrote within two hours, or another engine has not finished its first retention sweep. The warning names which | Upgrade or stop the named engine. The engine asks again every ten minutes and then adopts without a restart |
+| `SUTRA.AUDIT.ADOPTION_SETTING_UNUSED` | The setting is on and the adoption was completed earlier | Take the key out. If the warning counts records that came since, start once without the key and then with it |
+| `SUTRA.AUDIT.ENGINE_MOVED` | The engine database has a new name (it was loaded from a dump), and records of its former name are there | `POST /admin/audit/engines/adopt` with that name |
+| `SUTRA.AUDIT.ENGINE_NAME_SHARED` | Two servers use one engine database name in turn: a copy of the engine database runs beside its original, and each acts on the other's records | Give the copy an audit database of its own |
+
+The steps are in [Several engines on one audit database](several-engines-one-audit-database.md).
+
 ## Next
 
 - **[Reference: the `sutra` CLI](../reference/cli.md)** — every flag on every command above.

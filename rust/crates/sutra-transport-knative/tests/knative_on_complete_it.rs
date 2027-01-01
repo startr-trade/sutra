@@ -40,10 +40,9 @@ use sutra_bpmn::BpmnModelLoader;
 use sutra_channels::config::{ChannelBinding, ChannelDefinition, Namespace};
 use sutra_channels::http::{spawn_engine, EngineHandle};
 use sutra_channels::{
-    AliasRecord, ChannelEngine, CodecRegistry, DeferredAckListener, DeferredAckRegistry,
-    DeploymentId, Diagnostic, DispatchOutcome, DrainingSink, FormatRegistry, InboundChain,
-    InboundMessage, InstanceBridge, OutboxEmission, SuspendedInstance, TimerWaitRecord,
-    ValidatorRegistry,
+    AliasRecord, ChannelEngine, CodecRegistry, DeferredAckRegistry, DeploymentId, Diagnostic,
+    DispatchOutcome, DrainingSink, FormatRegistry, InboundChain, InboundMessage, InstanceBridge,
+    OutboxEmission, SuspendedInstance, TimerWaitRecord, ValidatorRegistry,
 };
 use sutra_executor::{TaskError, TaskRegistry, TokenExecutor};
 // Force-link the builtin formats so `CodecRegistry::with_builtins()` sees `raw-text` (the
@@ -274,9 +273,9 @@ fn definition(channel: &str, subscription: &str, props: &[(&str, &str)]) -> Chan
     }
 }
 
-/// The production wiring shape in miniature: ONE `Arc` registry, on the executor's listener
-/// bus (terminal events settle entries) AND on the `ChannelEngine` (the park arm registers
-/// the router's settle callbacks).
+/// The production wiring shape in miniature: ONE `Arc` registry on the `ChannelEngine`, whose
+/// park arm registers the router's settle callbacks and whose dispatcher settles them after the
+/// commit that ends the instance.
 fn build_engine(
     bpmn: &'static str,
     bridge: Rc<ParkingBridge>,
@@ -298,7 +297,6 @@ fn build_engine(
     let executor = TokenExecutor::builder(tasks)
         .with_feel()
         .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>)
-        .with_listener(Rc::new(DeferredAckListener::new(Arc::clone(&registry))))
         .build();
     let mut builder = ChannelEngine::builder(
         executor,
@@ -434,8 +432,8 @@ async fn on_complete_holds_the_push_response_until_the_instance_completes() {
         "the push response must NOT be answered while the instance is parked"
     );
 
-    // The relay resumes the instance to COMPLETED — the executor listener bus fires the
-    // registry's ack, which releases the held response.
+    // The relay resumes the instance to COMPLETED — the dispatcher fires the registry's ack
+    // after the terminal commit, which releases the held response.
     let outcome = harness.relay("K-100").await.expect("relay resumes");
     assert!(matches!(outcome, DispatchOutcome::Completed { .. }));
 

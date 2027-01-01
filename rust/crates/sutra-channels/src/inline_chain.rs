@@ -121,10 +121,6 @@ pub(crate) enum InlineCallResult {
 pub(crate) struct InlineContinuation {
     pub(crate) chain: Box<InlineChain>,
     pub(crate) calls: Vec<InlineCall>,
-    /// For a chain driving a STORED instance: the claim's key `(deployment, instance)`, which
-    /// the router side keeps fresh (a re-claim by the same owner restamps the heartbeat) for
-    /// as long as the calls take.
-    pub(crate) heartbeat: Option<(crate::DeploymentId, String)>,
 }
 
 /// The opaque payload of [`crate::DispatchOutcome::InlineCalls`]. Taken exactly once by the

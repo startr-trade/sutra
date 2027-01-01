@@ -43,9 +43,6 @@ static DB_SEQ: AtomicU32 = AtomicU32::new(0);
 fn container_port() -> u16 {
     static PORT: OnceLock<u16> = OnceLock::new();
     let port = PORT.get_or_init(|| {
-        // Snappy REAL poller tick — the virtual clock only moves when a test advances it;
-        // the tick is how fast the poller NOTICES the jump.
-        std::env::set_var("SUTRA_TIMER_TICK_MS", "20");
         std::thread::spawn(|| {
             let container: Container<Postgres> = Postgres::default()
                 .with_tag("16-alpine")
@@ -316,6 +313,12 @@ async fn boot(deployments_dir: PathBuf, datasource_url: String, clock: TestClock
         object_stores: Vec::new(),
         now_override: Some(clock),
         connectivity_events_channel: None,
+        boot: sutra_engine::config::BootSettings {
+            // Snappy REAL poller tick — the virtual clock only moves when a test advances it;
+            // the tick is how fast the poller NOTICES the jump.
+            timer_tick: Some(std::time::Duration::from_millis(20)),
+            ..Default::default()
+        },
     })
     .await
     .expect("engine boots")

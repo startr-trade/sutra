@@ -15,16 +15,17 @@ use crate::duration::parse_iso8601_duration;
 use crate::error::SutraError;
 use crate::model::{
     Assignment, BoundaryKind, BpmnDataSpelling, BpmnImport, CoveragePath, DataMapping,
-    DeclaredVariable, FieldType, Node, ParamBinding, ProcessAudit, ProcessDefinition,
+    DeclaredVariable, EndThrow, FieldType, Node, ParamBinding, ProcessAudit, ProcessDefinition,
     ProcessModule, SequenceFlow, ShadowedBpmnVariable, StoreAggregateFunction, StoreQuery,
     StoreQueryAggregate, StoreQueryMode, StoreRead, StoreWrite, ThrowKind, CHANNEL_CALL_PREFIX,
     STORE_QUERY_DEFAULT_LIMIT, STORE_QUERY_MAX_LIMIT,
 };
 use crate::qbindings::{
-    AckMode, AliasBinding, AliasConflict, AuditBinding, AuditCapture, AuditEventScope, CaseEntry,
-    DataClass, DispatchTable, HeaderAttr, NodeBindings, OnNoMatch, OnValidationBinding,
-    OnValidationMode, OutboundAuthScheme, OutputBinding, ReplyBinding, ReplyMode, RetryBinding,
-    SendBinding, SimpleValidator, SourceBinding, TimeoutBinding,
+    AckMode, AliasBinding, AliasConflict, AuditBinding, AuditCapture, AuditEventScope,
+    AuditFieldBinding, AuditPointBinding, CaseEntry, DataClass, DispatchTable, HeaderAttr,
+    NodeBindings, OnNoMatch, OnValidationBinding, OnValidationMode, OutboundAuthScheme,
+    OutputBinding, ReplyBinding, ReplyMode, RetryBinding, SendBinding, SimpleValidator,
+    SourceBinding, TimeoutBinding,
 };
 use crate::xml::{self, XmlElement};
 
@@ -284,6 +285,7 @@ impl BpmnModelLoader {
                         }
                     }
                     reject_audit_sink_attributes(audit, id)?;
+                    reject_process_audit_point(audit, id)?;
                     if audit_by_process_id.contains_key(id) {
                         continue;
                     }
@@ -478,7 +480,7 @@ impl BpmnModelLoader {
             .get(&id)
             .cloned()
             .unwrap_or_default();
-        let paths = validate_coverage_paths(&id, paths, process.flows())?;
+        let paths = validate_coverage_paths(&id, paths, &process)?;
         let process = if paths.is_empty() {
             process
         } else {
@@ -530,6 +532,8 @@ impl BpmnModelLoader {
         let mut flows: Vec<SequenceFlow> = Vec::new();
         let mut activity_ids: HashSet<String> = HashSet::new();
         let mut boundaries_pending: Vec<&XmlElement> = Vec::new();
+        let mut associations: Vec<&XmlElement> = Vec::new();
+        let mut marked_for_compensation: Vec<String> = Vec::new();
 
         // Index the data objects VISIBLE HERE by id → variable name: the enclosing container's
         // first, this container's own overlaid on top so a nested redeclaration shadows rather
@@ -577,7 +581,12 @@ impl BpmnModelLoader {
                         timer,
                     });
                 }
-                "endEvent" => nodes.push(build_end_or_error_event(fe, &scan.error_code_by_id)?),
+                "endEvent" => nodes.push(build_end_or_error_event(
+                    fe,
+                    &scan.error_code_by_id,
+                    &scan.escalation_code_by_id,
+                    &scan.signal_name_by_id,
+                )?),
                 // `<implicitThrowEvent>` is the same throw with the same payload shape; the
                 // spec distinguishes how it is REACHED, not what it does.
                 "intermediateThrowEvent" | "implicitThrowEvent" => {
@@ -641,6 +650,8 @@ impl BpmnModelLoader {
                     activity_ids.insert(fe.attr_or_empty("id").to_string());
                 }
                 "boundaryEvent" => boundaries_pending.push(fe),
+                // Read below, where it joins a compensation boundary to its handler.
+                "association" => associations.push(fe),
                 "serviceTask" => {
                     let node = build_service_task(fe, &var_name_by_data_id, scan)?;
                     nodes.push(wrap_maybe_loop(fe, node)?);
@@ -825,6 +836,11 @@ impl BpmnModelLoader {
             if has_loop_marker(fe) && !wrapped {
                 ignored_loop_markers.push(fe.attr_or_empty("id").to_string());
             }
+            if fe.attr(None, "isForCompensation") == Some("true")
+                && activity_ids.contains(fe.attr_or_empty("id"))
+            {
+                marked_for_compensation.push(fe.attr_or_empty("id").to_string());
+            }
         }
 
         for be in boundaries_pending {
@@ -836,6 +852,13 @@ impl BpmnModelLoader {
                 &scan.escalation_code_by_id,
             )?);
         }
+
+        flows.extend(compensation_flows(
+            &nodes,
+            &activity_ids,
+            &flows,
+            &associations,
+        ));
 
         // A `<q:timeout duration>` on a channel-call task is the
         // attribute form of an interrupting timer boundary: synthesize the boundary node
@@ -869,7 +892,11 @@ impl BpmnModelLoader {
                 .cloned()
                 .unwrap_or_default(),
         )
-        .map(|process| process.with_ignored_loop_markers(ignored_loop_markers))
+        .map(|process| {
+            process
+                .with_ignored_loop_markers(ignored_loop_markers)
+                .with_compensation_activities(marked_for_compensation)
+        })
     }
 
     /// Build an embedded / transaction / ad-hoc / (error-triggered) event sub-process
@@ -1005,6 +1032,8 @@ impl BpmnModelLoader {
 fn build_end_or_error_event(
     e: &XmlElement,
     error_code_by_id: &HashMap<String, String>,
+    escalation_code_by_id: &HashMap<String, String>,
+    signal_name_by_id: &HashMap<String, String>,
 ) -> Result<Node, SutraError> {
     let end_id = required(e.attr_or_empty("id"), "endEvent", "id")?;
     let name = non_blank(e.attr_or_empty("name"));
@@ -1022,7 +1051,11 @@ fn build_end_or_error_event(
     if has_event_definition(e, "cancelEventDefinition") {
         return Ok(Node::CancelEndEvent { id: end_id, name });
     }
-    Ok(Node::EndEvent { id: end_id, name })
+    Ok(Node::EndEvent {
+        id: end_id,
+        name,
+        throws: read_throw(e, escalation_code_by_id, signal_name_by_id)?,
+    })
 }
 
 fn build_intermediate_throw_event(
@@ -1031,10 +1064,30 @@ fn build_intermediate_throw_event(
     signal_name_by_id: &HashMap<String, String>,
 ) -> Result<Node, SutraError> {
     let ite_id = required(ite.attr_or_empty("id"), "intermediateThrowEvent", "id")?;
+    let (kind, activity_ref, reference) =
+        match read_throw(ite, escalation_code_by_id, signal_name_by_id)? {
+            Some(throw) => (throw.kind, throw.activity_ref, throw.reference),
+            None => (ThrowKind::None, None, None),
+        };
+    Ok(Node::IntermediateThrowEvent {
+        id: ite_id,
+        name: non_blank(ite.attr_or_empty("name")),
+        kind,
+        activity_ref,
+        reference,
+    })
+}
+
+/// The throw definition of an intermediate throw or end event; of several the last counts.
+fn read_throw(
+    el: &XmlElement,
+    escalation_code_by_id: &HashMap<String, String>,
+    signal_name_by_id: &HashMap<String, String>,
+) -> Result<Option<EndThrow>, SutraError> {
     let mut kind = ThrowKind::None;
     let mut activity_ref = None;
     let mut reference: Option<String> = None;
-    for d in &ite.children {
+    for d in &el.children {
         if d.ns.as_deref() != Some(BPMN_NS) {
             continue;
         }
@@ -1058,14 +1111,16 @@ fn build_intermediate_throw_event(
                 kind = ThrowKind::Escalation;
                 reference = resolve_ref(d, d.attr_or_empty("escalationRef"), escalation_code_by_id);
             }
-            "linkEventDefinition" => {
+            // BPMN has no link end event: the definition is ignored there.
+            "linkEventDefinition" if el.local != "endEvent" => {
                 kind = ThrowKind::Link;
+                let id = el.attr_or_empty("id");
                 let name = d.attr_or_empty("name").trim();
                 if name.is_empty() {
                     return Err(err(
                         codes::PARSE_LINK_EVENT_NO_NAME,
                         format!(
-                            "<intermediateThrowEvent> {ite_id} has a <linkEventDefinition> with no \
+                            "<intermediateThrowEvent> {id} has a <linkEventDefinition> with no \
                              @name; a link throw must name the link it jumps to."
                         ),
                     ));
@@ -1075,13 +1130,11 @@ fn build_intermediate_throw_event(
             _ => {}
         }
     }
-    Ok(Node::IntermediateThrowEvent {
-        id: ite_id,
-        name: non_blank(ite.attr_or_empty("name")),
+    Ok((kind != ThrowKind::None).then_some(EndThrow {
         kind,
         activity_ref,
         reference,
-    })
+    }))
 }
 
 fn build_link_catch_event(ice: &XmlElement) -> Result<Node, SutraError> {
@@ -1442,6 +1495,60 @@ fn validate_duration(duration: &str, host_id: &str, host_kind: &str) -> Result<(
         )
     })?;
     Ok(())
+}
+
+/// The flows an `<association>` stands for. BPMN joins a compensation boundary event to its
+/// handler with one rather than with a sequence flow: for each compensation boundary without an
+/// outgoing sequence flow, each association with that boundary at one end and an activity of the
+/// same container at the other becomes a flow from the boundary to the activity. `#` cannot occur
+/// in an XML id, so the ids made here collide with none of the model's.
+fn compensation_flows(
+    nodes: &[Node],
+    activity_ids: &HashSet<String>,
+    flows: &[SequenceFlow],
+    associations: &[&XmlElement],
+) -> Vec<SequenceFlow> {
+    let mut out = Vec::new();
+    for node in nodes {
+        let Node::BoundaryEvent {
+            id,
+            kind: BoundaryKind::Compensation,
+            ..
+        } = node
+        else {
+            continue;
+        };
+        if flows.iter().any(|f| &f.source_ref == id) {
+            continue;
+        }
+        let mut count = 0;
+        for association in associations {
+            let end = |name: &str| association.resolve_qname(association.attr_or_empty(name)).1;
+            let (source, target) = (end("sourceRef"), end("targetRef"));
+            let handler = if &source == id {
+                target
+            } else if &target == id {
+                source
+            } else {
+                continue;
+            };
+            if !activity_ids.contains(&handler) {
+                continue;
+            }
+            count += 1;
+            out.push(SequenceFlow {
+                id: if count == 1 {
+                    format!("{id}#compensation")
+                } else {
+                    format!("{id}#compensation-{count}")
+                },
+                source_ref: id.clone(),
+                target_ref: handler,
+                condition: None,
+            });
+        }
+    }
+    out
 }
 
 fn build_boundary_event(
@@ -2582,6 +2689,7 @@ fn collect_node_bindings(
     if host_id.trim().is_empty() {
         return Ok(());
     }
+    check_node_audit_points(el, host_id)?;
     for ext in el.children_ns(BPMN_NS, "extensionElements") {
         let b = NodeBindings {
             sources: parse_sources(ext, host_id)?,
@@ -3197,7 +3305,145 @@ fn parse_per_node_audit(
     reject_audit_sink_attributes(a, host_id)?;
     Ok(Some(AuditBinding {
         capture: parse_audit_capture(a.attr_or_empty("capture"))?,
+        point: parse_audit_point(a, host_id)?,
     }))
+}
+
+/// The most `<q:field>` children one audit point may declare.
+const MAX_AUDIT_FIELDS: usize = 64;
+
+/// Checks every `<q:audit>` of one flow node: each is well formed, and a node that has more than
+/// one names no point, because only the first would be read.
+fn check_node_audit_points(el: &XmlElement, host_id: &str) -> Result<(), SutraError> {
+    let mut count = 0usize;
+    let mut point = None;
+    for ext in el.children_ns(BPMN_NS, "extensionElements") {
+        for audit in ext.children_ns(Q_NS, "audit") {
+            count += 1;
+            let parsed = parse_audit_point(audit, host_id)?;
+            point = point.or(parsed);
+        }
+    }
+    match point {
+        Some(point) if count > 1 => Err(err(
+            codes::BPMN_AUDIT_POINT_INVALID,
+            format!(
+                "node '{host_id}': {count} q:audit elements, one of them naming the point \
+                 '{}'; a node with an audit point has exactly one q:audit",
+                point.name
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The audit point of a node-level `<q:audit>`: `point`, `key` and the `<q:field>` children.
+fn parse_audit_point(
+    audit: &XmlElement,
+    host_id: &str,
+) -> Result<Option<AuditPointBinding>, SutraError> {
+    let invalid = |detail: String| {
+        err(
+            codes::BPMN_AUDIT_POINT_INVALID,
+            format!("node '{host_id}': {detail}"),
+        )
+    };
+    let key = audit.attr(None, "key");
+    let declared: Vec<&XmlElement> = audit.children_ns(Q_NS, "field").collect();
+    let Some(name) = audit.attr(None, "point") else {
+        if key.is_some() {
+            return Err(invalid("q:audit key needs a point".to_string()));
+        }
+        if let Some(field) = declared.first() {
+            return Err(invalid(format!(
+                "q:field '{}' needs a point on its q:audit",
+                field.attr_or_empty("name")
+            )));
+        }
+        return Ok(None);
+    };
+    if !is_audit_name(name, 128, "._-") {
+        return Err(invalid(format!(
+            "q:audit point='{name}' is not a letter followed by at most 127 letters, digits, \
+             '.', '_' or '-'"
+        )));
+    }
+    if key.is_some_and(|k| k.trim().is_empty()) {
+        return Err(invalid(format!(
+            "the key of audit point '{name}' is a blank expression"
+        )));
+    }
+    if declared.len() > MAX_AUDIT_FIELDS {
+        return Err(invalid(format!(
+            "audit point '{name}' declares {} fields; field '{}' is past the limit of \
+             {MAX_AUDIT_FIELDS}",
+            declared.len(),
+            declared[MAX_AUDIT_FIELDS].attr_or_empty("name")
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut fields = Vec::with_capacity(declared.len());
+    for field in declared {
+        let field_name = field.attr_or_empty("name");
+        if !is_audit_name(field_name, 64, "_") {
+            return Err(invalid(format!(
+                "audit point '{name}': field name '{field_name}' is not a letter followed by at \
+                 most 63 letters, digits or '_'"
+            )));
+        }
+        if !seen.insert(field_name) {
+            return Err(invalid(format!(
+                "audit point '{name}': field '{field_name}' is declared twice"
+            )));
+        }
+        let expression = field.attr_or_empty("expression");
+        if expression.trim().is_empty() {
+            return Err(invalid(format!(
+                "audit point '{name}': field '{field_name}' has a blank expression"
+            )));
+        }
+        fields.push(AuditFieldBinding {
+            name: field_name.to_string(),
+            expression: expression.to_string(),
+        });
+    }
+    Ok(Some(AuditPointBinding {
+        name: name.to_string(),
+        key: key.map(str::to_string),
+        fields,
+    }))
+}
+
+/// An ASCII letter followed by ASCII letters, digits or `punctuation`, `max` characters at most.
+fn is_audit_name(name: &str, max: usize, punctuation: &str) -> bool {
+    name.len() <= max
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || punctuation.contains(c))
+}
+
+/// An audit point belongs to a flow node: `point`, `key` and `<q:field>` on the process-level
+/// `<q:audit>` are refused rather than ignored.
+fn reject_process_audit_point(audit: &XmlElement, process_id: &str) -> Result<(), SutraError> {
+    let refused = |what: String| {
+        Err(err(
+            codes::BPMN_AUDIT_POINT_INVALID,
+            format!(
+                "process '{process_id}': {what} on the process-level q:audit; an audit point is \
+                 declared on a flow node"
+            ),
+        ))
+    };
+    for attr in ["point", "key"] {
+        if audit.attr(None, attr).is_some() {
+            return refused(format!("q:audit {attr}="));
+        }
+    }
+    if let Some(field) = audit.children_ns(Q_NS, "field").next() {
+        return refused(format!("q:field '{}'", field.attr_or_empty("name")));
+    }
+    Ok(())
 }
 
 /// `sink` and `target` on `<q:audit>` were removed in 0.9 (the storage choice is the
@@ -3378,12 +3624,13 @@ fn merge_contract(nb: NodeBindings, contract: &ProcessContract) -> NodeBindings 
 fn validate_coverage_paths(
     process_id: &str,
     paths: Vec<CoveragePath>,
-    flows: &[SequenceFlow],
+    process: &ProcessDefinition,
 ) -> Result<Vec<CoveragePath>, SutraError> {
     if paths.is_empty() {
         return Ok(paths);
     }
-    let by_id: HashMap<&str, &SequenceFlow> = flows.iter().map(|f| (f.id.as_str(), f)).collect();
+    let by_id: HashMap<&str, &SequenceFlow> =
+        process.flows().iter().map(|f| (f.id.as_str(), f)).collect();
     let mut seen_path_ids = HashSet::new();
     for p in &paths {
         if !seen_path_ids.insert(p.id.as_str()) {
@@ -3419,7 +3666,7 @@ fn validate_coverage_paths(
         for w in p.flows.windows(2) {
             let a = by_id[w[0].as_str()];
             let b = by_id[w[1].as_str()];
-            if !crate::model::flows_contiguous(a, b) {
+            if !process.flow_follows(a, b) {
                 return Err(err(
                     codes::CONFIG_COVERAGE_INVALID_ROUTE,
                     format!(
@@ -4034,4 +4281,69 @@ fn required(value: &str, element: &str, attr: &str) -> Result<String, SutraError
 
 fn err(code: &str, message: impl Into<String>) -> SutraError {
     SutraError::new(code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODEL: &str = r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="p">
+    <bpmn:startEvent id="S"/>
+    <bpmn:manualTask id="A"/>
+    <bpmn:boundaryEvent id="BA" attachedToRef="A"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>
+    <bpmn:manualTask id="UndoA" isForCompensation="true"/>
+    <bpmn:manualTask id="AlsoA" isForCompensation="true"/>
+    <bpmn:association id="a1" sourceRef="BA" targetRef="UndoA"/>
+    <bpmn:association id="a2" sourceRef="AlsoA" targetRef="BA"/>
+    <bpmn:manualTask id="B"/>
+    <bpmn:boundaryEvent id="BB" attachedToRef="B"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>
+    <bpmn:manualTask id="UndoB"/>
+    <bpmn:sequenceFlow id="drawn" sourceRef="BB" targetRef="UndoB"/>
+    <bpmn:association id="a3" sourceRef="BB" targetRef="UndoA"/>
+    <bpmn:manualTask id="C"/>
+    <bpmn:boundaryEvent id="BC" attachedToRef="C"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>
+    <bpmn:textAnnotation id="Note"><bpmn:text>undo</bpmn:text></bpmn:textAnnotation>
+    <bpmn:association id="a4" sourceRef="BC" targetRef="Note"/>
+    <bpmn:association id="a5" sourceRef="BC" targetRef="Inner"/>
+    <bpmn:subProcess id="Sub">
+      <bpmn:startEvent id="InS"/>
+      <bpmn:manualTask id="Inner"/>
+      <bpmn:sequenceFlow id="i1" sourceRef="InS" targetRef="Inner"/>
+    </bpmn:subProcess>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="B"/>
+    <bpmn:sequenceFlow id="f3" sourceRef="B" targetRef="C"/>
+    <bpmn:sequenceFlow id="f4" sourceRef="C" targetRef="Sub"/>
+    <bpmn:sequenceFlow id="f5" sourceRef="Sub" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+
+    #[test]
+    fn a_compensation_flow_is_added_only_where_one_is_missing() {
+        let module = BpmnModelLoader::new()
+            .load(MODEL.as_bytes())
+            .expect("loads");
+        let process = module.process("p").expect("process");
+        let behind = |boundary: &str| -> Vec<(String, String)> {
+            process
+                .outgoing(boundary)
+                .iter()
+                .map(|f| (f.id.clone(), f.target_ref.clone()))
+                .collect()
+        };
+        let pair = |id: &str, target: &str| (id.to_string(), target.to_string());
+        assert_eq!(
+            behind("BA"),
+            [
+                pair("BA#compensation", "UndoA"),
+                pair("BA#compensation-2", "AlsoA")
+            ]
+        );
+        assert_eq!(behind("BB"), [pair("drawn", "UndoB")]);
+        assert!(behind("BC").is_empty());
+        assert_eq!(process.compensation_activities, ["UndoA", "AlsoA"]);
+    }
 }

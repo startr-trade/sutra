@@ -64,6 +64,54 @@ pub struct CoverageFragment {
     pub trace_id: Option<String>,
 }
 
+/// The compliance cycle an instance counts for, fixed when it starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CoverageCycle {
+    /// Not known: an instance of an older engine, or the cycle could not be read. Marks go to the
+    /// active cycle.
+    #[default]
+    Unknown,
+    /// No cycle was active at the start: the plain rows.
+    None,
+    /// The cycle of this label.
+    Label(String),
+}
+
+/// The header that hands the cycle to the instances a delivery inside the engine starts. The
+/// label is percent-encoded. It is on `local://` deliveries only: it never goes over a wire and
+/// is never read from one.
+pub const COVERAGE_CYCLE_HEADER: &str = "x-sutra-coverage-cycle";
+
+/// The value of [`COVERAGE_CYCLE_HEADER`] for `label`: every byte that is not unreserved in a URI
+/// is percent-encoded, so any label survives a header.
+pub fn encode_coverage_cycle(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Reads [`encode_coverage_cycle`]. `None`: not a percent-encoded UTF-8 text.
+pub fn decode_coverage_cycle(value: &str) -> Option<String> {
+    let mut bytes = value.bytes();
+    let mut out = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            out.push(u8::try_from(high * 16 + low).ok()?);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The reserved URN prefix a coverage-route / injected-sub-path id carries
 /// (`urn:sutra:coverage:<file>:<route>[#<process>]`). An intra-process `<q:coverage>`
 /// path id is an author mnemonic that never starts with this, so it is the discriminator
@@ -82,6 +130,8 @@ pub const COVERAGE_URN_PREFIX: &str = "urn:sutra:coverage:";
 pub struct CoverageCorrelation {
     pub trace_id: Option<String>,
     pub business_key: Option<String>,
+    /// The cycle named by the inbound [`COVERAGE_CYCLE_HEADER`], decoded.
+    pub cycle: Option<String>,
 }
 
 /// Split a coverage `path_id` into `(route_urn, segment_process)` IFF it is a cross-process
@@ -223,15 +273,63 @@ pub trait CoverageMetricStore {
         &self,
         deployment_id: &str,
     ) -> Result<Vec<CoverageFragment>, StoreError>;
+
+    /// Whether the deployment has a coverage store that could be opened. Reads no database.
+    fn keeps_coverage(&self, _deployment_id: &str) -> bool {
+        true
+    }
+
+    /// The deployment's active compliance cycle, if any.
+    async fn active_cycle(&self, _deployment_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(None)
+    }
+
+    /// Whether `label` is a cycle declared on the deployment.
+    async fn cycle_is_declared(
+        &self,
+        _deployment_id: &str,
+        _label: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// [`Self::mark_path_covered`] on the rows of `cycle`, active or not;
+    /// [`CoverageCycle::Unknown`] is the active cycle.
+    async fn mark_path_covered_in(
+        &self,
+        deployment_id: &str,
+        _cycle: &CoverageCycle,
+        path_urn: &str,
+    ) -> Result<bool, StoreError> {
+        self.mark_path_covered(deployment_id, path_urn).await
+    }
+
+    /// [`Self::write_fragment`] on the rows of `cycle`.
+    async fn write_fragment_in(
+        &self,
+        deployment_id: &str,
+        _cycle: &CoverageCycle,
+        fragment: &CoverageFragment,
+    ) -> Result<(), StoreError> {
+        self.write_fragment(deployment_id, fragment).await
+    }
 }
 
-/// In-memory [`CoverageMetricStore`] for tests.
+/// A flag's key in [`InMemoryCoverageStore`]: deployment, cycle, path.
+type InMemoryMetricKey = (String, Option<String>, String);
+
+/// In-memory [`CoverageMetricStore`] for tests. Rows are kept by cycle; the methods that name no
+/// cycle address the active one.
 #[derive(Debug, Default)]
 pub struct InMemoryCoverageStore {
-    /// Typed metric flags, keyed `(deployment_id, path_urn) → covered`.
-    metrics: RefCell<BTreeMap<(String, String), bool>>,
-    /// Reconstruction fragments in insertion order, tagged by deployment.
-    fragments: RefCell<Vec<(String, CoverageFragment)>>,
+    /// Typed metric flags, keyed `(deployment_id, cycle, path_urn) → covered`.
+    metrics: RefCell<BTreeMap<InMemoryMetricKey, bool>>,
+    /// Reconstruction fragments in insertion order, tagged by deployment and cycle.
+    fragments: RefCell<Vec<(String, Option<String>, CoverageFragment)>>,
+    /// Declared cycles, `(deployment_id, label)`.
+    declared: RefCell<BTreeSet<(String, String)>>,
+    /// The active cycle of each deployment that has one.
+    active: RefCell<BTreeMap<String, String>>,
 }
 
 impl InMemoryCoverageStore {
@@ -239,13 +337,63 @@ impl InMemoryCoverageStore {
         InMemoryCoverageStore::default()
     }
 
-    /// Whether a metric flag exists AND is `covered = true` (test assertion helper).
+    /// Declare a cycle and make it the active one.
+    pub fn activate_cycle(&self, deployment_id: &str, label: &str) {
+        self.declared
+            .borrow_mut()
+            .insert((deployment_id.to_string(), label.to_string()));
+        self.active
+            .borrow_mut()
+            .insert(deployment_id.to_string(), label.to_string());
+    }
+
+    /// End the deployment's active cycle; it stays declared.
+    pub fn close_cycle(&self, deployment_id: &str) {
+        self.active.borrow_mut().remove(deployment_id);
+    }
+
+    /// Whether a metric flag of the active cycle exists AND is `covered = true` (test assertion
+    /// helper).
     pub fn is_covered(&self, deployment_id: &str, path_urn: &str) -> bool {
+        self.is_covered_in(
+            deployment_id,
+            self.current(deployment_id).as_deref(),
+            path_urn,
+        )
+    }
+
+    /// [`Self::is_covered`] for the rows of `cycle`, `None` being the plain rows.
+    pub fn is_covered_in(&self, deployment_id: &str, cycle: Option<&str>, path_urn: &str) -> bool {
         self.metrics
             .borrow()
-            .get(&(deployment_id.to_string(), path_urn.to_string()))
+            .get(&Self::key(deployment_id, cycle, path_urn))
             .copied()
             .unwrap_or(false)
+    }
+
+    fn key(dep: &str, cycle: Option<&str>, urn: &str) -> InMemoryMetricKey {
+        (dep.to_string(), cycle.map(str::to_string), urn.to_string())
+    }
+
+    fn current(&self, deployment_id: &str) -> Option<String> {
+        self.active.borrow().get(deployment_id).cloned()
+    }
+
+    fn scope(&self, deployment_id: &str, cycle: &CoverageCycle) -> Option<String> {
+        match cycle {
+            CoverageCycle::Unknown => self.current(deployment_id),
+            CoverageCycle::None => None,
+            CoverageCycle::Label(label) => Some(label.clone()),
+        }
+    }
+
+    fn mark(&self, deployment_id: &str, cycle: Option<&str>, path_urn: &str) -> bool {
+        let was = self
+            .metrics
+            .borrow_mut()
+            .insert(Self::key(deployment_id, cycle, path_urn), true);
+        // Newly covered iff there was no row, or the row was still false.
+        !was.unwrap_or(false)
     }
 }
 
@@ -256,11 +404,12 @@ impl CoverageMetricStore for InMemoryCoverageStore {
         deployment_id: &str,
         path_urns: &[String],
     ) -> Result<(), StoreError> {
+        let cycle = self.current(deployment_id);
         let mut metrics = self.metrics.borrow_mut();
         for urn in path_urns {
             // ON CONFLICT DO NOTHING — never clobber an already-seeded (or already-covered) flag.
             metrics
-                .entry((deployment_id.to_string(), urn.clone()))
+                .entry(Self::key(deployment_id, cycle.as_deref(), urn))
                 .or_insert(false);
         }
         Ok(())
@@ -271,12 +420,8 @@ impl CoverageMetricStore for InMemoryCoverageStore {
         deployment_id: &str,
         path_urn: &str,
     ) -> Result<bool, StoreError> {
-        let was = self
-            .metrics
-            .borrow_mut()
-            .insert((deployment_id.to_string(), path_urn.to_string()), true);
-        // Newly covered iff there was no row, or the row was still false.
-        Ok(!was.unwrap_or(false))
+        let cycle = self.current(deployment_id);
+        Ok(self.mark(deployment_id, cycle.as_deref(), path_urn))
     }
 
     async fn covered_among(
@@ -284,15 +429,9 @@ impl CoverageMetricStore for InMemoryCoverageStore {
         deployment_id: &str,
         path_urns: &[String],
     ) -> Result<BTreeSet<String>, StoreError> {
-        let metrics = self.metrics.borrow();
         Ok(path_urns
             .iter()
-            .filter(|urn| {
-                metrics
-                    .get(&(deployment_id.to_string(), (*urn).clone()))
-                    .copied()
-                    .unwrap_or(false)
-            })
+            .filter(|urn| self.is_covered(deployment_id, urn))
             .cloned()
             .collect())
     }
@@ -303,9 +442,10 @@ impl CoverageMetricStore for InMemoryCoverageStore {
         path_urns: &[String],
     ) -> Result<u64, StoreError> {
         let wanted: BTreeSet<&String> = path_urns.iter().collect();
+        let cycle = self.current(deployment_id);
         let mut cleared = 0u64;
-        for ((dep, urn), is_covered) in self.metrics.borrow_mut().iter_mut() {
-            if dep == deployment_id && *is_covered && wanted.contains(urn) {
+        for ((dep, of, urn), is_covered) in self.metrics.borrow_mut().iter_mut() {
+            if dep == deployment_id && *of == cycle && *is_covered && wanted.contains(urn) {
                 *is_covered = false;
                 cleared += 1;
             }
@@ -318,19 +458,18 @@ impl CoverageMetricStore for InMemoryCoverageStore {
         deployment_id: &str,
         fragment: &CoverageFragment,
     ) -> Result<(), StoreError> {
-        self.fragments
-            .borrow_mut()
-            .push((deployment_id.to_string(), fragment.clone()));
-        Ok(())
+        self.write_fragment_in(deployment_id, &CoverageCycle::Unknown, fragment)
+            .await
     }
 
     async fn read_metrics(&self, deployment_id: &str) -> Result<CoverageMetrics, StoreError> {
+        let cycle = self.current(deployment_id);
         let metrics = self.metrics.borrow();
         let mut total = 0u64;
         let mut covered = 0u64;
         let mut uncovered = Vec::new();
-        for ((dep, urn), is_covered) in metrics.iter() {
-            if dep != deployment_id {
+        for ((dep, of, urn), is_covered) in metrics.iter() {
+            if dep != deployment_id || *of != cycle {
                 continue;
             }
             total += 1;
@@ -349,14 +488,15 @@ impl CoverageMetricStore for InMemoryCoverageStore {
     }
 
     async fn reset(&self, deployment_id: &str) -> Result<(), StoreError> {
-        for ((dep, _), is_covered) in self.metrics.borrow_mut().iter_mut() {
-            if dep == deployment_id {
+        let cycle = self.current(deployment_id);
+        for ((dep, of, _), is_covered) in self.metrics.borrow_mut().iter_mut() {
+            if dep == deployment_id && *of == cycle {
                 *is_covered = false;
             }
         }
         self.fragments
             .borrow_mut()
-            .retain(|(dep, _)| dep != deployment_id);
+            .retain(|(dep, of, _)| dep != deployment_id || *of != cycle);
         Ok(())
     }
 
@@ -364,13 +504,52 @@ impl CoverageMetricStore for InMemoryCoverageStore {
         &self,
         deployment_id: &str,
     ) -> Result<Vec<CoverageFragment>, StoreError> {
+        let cycle = self.current(deployment_id);
         Ok(self
             .fragments
             .borrow()
             .iter()
-            .filter(|(dep, _)| dep == deployment_id)
-            .map(|(_, f)| f.clone())
+            .filter(|(dep, of, _)| dep == deployment_id && *of == cycle)
+            .map(|(_, _, f)| f.clone())
             .collect())
+    }
+
+    async fn active_cycle(&self, deployment_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.current(deployment_id))
+    }
+
+    async fn cycle_is_declared(
+        &self,
+        deployment_id: &str,
+        label: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .declared
+            .borrow()
+            .contains(&(deployment_id.to_string(), label.to_string())))
+    }
+
+    async fn mark_path_covered_in(
+        &self,
+        deployment_id: &str,
+        cycle: &CoverageCycle,
+        path_urn: &str,
+    ) -> Result<bool, StoreError> {
+        let cycle = self.scope(deployment_id, cycle);
+        Ok(self.mark(deployment_id, cycle.as_deref(), path_urn))
+    }
+
+    async fn write_fragment_in(
+        &self,
+        deployment_id: &str,
+        cycle: &CoverageCycle,
+        fragment: &CoverageFragment,
+    ) -> Result<(), StoreError> {
+        let cycle = self.scope(deployment_id, cycle);
+        self.fragments
+            .borrow_mut()
+            .push((deployment_id.to_string(), cycle, fragment.clone()));
+        Ok(())
     }
 }
 
@@ -659,6 +838,30 @@ mod tests {
     }
 
     // ---- seed-set derivation + injected-sub-path split ------------------------------------
+
+    #[test]
+    fn a_label_with_any_character_survives_the_header() {
+        for label in [
+            "2026-12",
+            "Q4 / 2026",
+            "a%2Fb",
+            "line\r\nbreak",
+            "caf\u{e9} \u{1F600}",
+            "",
+        ] {
+            let header = encode_coverage_cycle(label);
+            assert!(
+                header
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && b != b'\r' && b != b'\n'),
+                "{header}"
+            );
+            assert_eq!(decode_coverage_cycle(&header).as_deref(), Some(label));
+        }
+        for malformed in ["%", "%4", "%zz", "%FF"] {
+            assert_eq!(decode_coverage_cycle(malformed), None, "{malformed}");
+        }
+    }
 
     #[test]
     fn split_injected_sub_path_parses_route_and_process() {

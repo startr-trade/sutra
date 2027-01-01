@@ -319,3 +319,40 @@ async fn a_data_task_after_the_send_stores_what_was_sent() {
     assert_eq!(field(&stored, "body"), Some(&string("<Doc/>|sig")));
     assert_eq!(field(&stored, "outboxKey"), Some(&string(&key)));
 }
+
+#[tokio::test]
+async fn the_cycle_header_is_not_in_the_sent_view() {
+    let process = proc(
+        &send_then_record(
+            r#"<q:send destination="local://acme/pay/v1/in" contentType="text/plain"/>"#,
+            "",
+        ),
+        "p1",
+    );
+    let store = Rc::new(sutra_executor::InMemoryCoverageStore::new());
+    store.activate_cycle(DeploymentId::unresolved().value(), "2026-12");
+    let sink = Rc::new(CollectingSink::new());
+    let result =
+        TokenExecutor::builder(recording_registry())
+            .with_emission_sink(Rc::clone(&sink) as Rc<dyn EmissionSink>)
+            .with_coverage_metric_store(
+                Rc::clone(&store) as Rc<dyn sutra_executor::CoverageMetricStore>
+            )
+            .build()
+            .execute_sync(&process, vars(&[("payload.body", string("hello"))]))
+            .await
+            .unwrap();
+
+    assert_eq!(
+        sink.emissions()[0]
+            .headers
+            .get(sutra_executor::COVERAGE_CYCLE_HEADER)
+            .map(String::as_str),
+        Some("2026-12")
+    );
+    let recorded = result.output("recorded").expect("the record step saw sent");
+    assert!(
+        !format!("{recorded:?}").contains(sutra_executor::COVERAGE_CYCLE_HEADER),
+        "{recorded:?}"
+    );
+}

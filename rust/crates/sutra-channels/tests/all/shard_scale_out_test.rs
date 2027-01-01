@@ -24,9 +24,9 @@ use std::sync::{Arc, Mutex};
 use sutra_bpmn::BpmnModelLoader;
 use sutra_channels::{
     codes, shard_index_of, spawn_engine_sharded, AliasRecord, AuditListener, ChannelBinding,
-    ChannelEngine, CodecRegistry, DeferredAckListener, DeferredAckRegistry, DeferredDispatch,
-    DeferredSettle, Diagnostic, DispatchOutcome, DrainingSink, EngineHandle, EngineShard,
-    InboundChain, InboundMessage, InstanceBridge, InstanceClaimOutcome, Namespace, OutboxEmission,
+    ChannelEngine, CodecRegistry, DeferredAckRegistry, DeferredDispatch, DeferredSettle,
+    Diagnostic, DispatchOutcome, DrainingSink, EngineHandle, EngineShard, InboundChain,
+    InboundMessage, InstanceBridge, InstanceClaimOutcome, Namespace, OutboxEmission,
     ResolvedResume, ShardLaneMetrics, SuspendedInstance, TimerWaitRecord, ValidatorRegistry,
 };
 use sutra_executor::{DeploymentId, TaskRegistry, TokenExecutor, Variables};
@@ -392,10 +392,6 @@ fn build_lane(
     let mut executor_builder = TokenExecutor::builder(TaskRegistry::new())
         .with_feel()
         .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>);
-    if let Some(registry) = &parts.deferred {
-        executor_builder =
-            executor_builder.with_listener(Rc::new(DeferredAckListener::new(Arc::clone(registry))));
-    }
     let audit_listener = parts.audit_tx.as_ref().map(|tx| {
         Rc::new(AuditListener::new(tx.clone(), || {
             "2026-08-06T00:00:00Z".to_string()
@@ -653,7 +649,7 @@ async fn concurrent_relays_to_one_instance_stay_strictly_serial_at_n4() {
     let mut seqs = Vec::new();
     for record in spool
         .reader(0)
-        .next_batch(100_000, spool.durable_through())
+        .next_batch(100_000, spool.durable_through(), usize::MAX)
         .expect("audit spool reads")
     {
         if record.event.instance_id == id {
@@ -805,7 +801,7 @@ async fn audit_seqs_stay_contiguous_when_listeners_forget_parked_instances() {
     spool.sender().barrier().await.expect("audit spool syncs");
     for record in spool
         .reader(0)
-        .next_batch(100_000, spool.durable_through())
+        .next_batch(100_000, spool.durable_through(), usize::MAX)
         .expect("audit spool reads")
     {
         by_instance
@@ -1370,4 +1366,153 @@ async fn a_lane_killed_by_a_build_panic_is_reported_dead_and_the_rest_keep_servi
         "lane 0 answered from a running engine: {}",
         error.code
     );
+}
+
+// =======================================================================================
+// 8. The stop of the lanes
+// =======================================================================================
+
+/// Lanes over the shared bridge whose first park is held at the returned gate. The returned
+/// probe is kept by the router's build closure for as long as a lane thread is alive.
+fn held_router(lanes: u32) -> (EngineHandle, Arc<ParkGate>, Arc<()>) {
+    let gate = Arc::new(ParkGate::default());
+    let parts = LaneParts {
+        state: Arc::new(Mutex::new(BridgeState::default())),
+        deferred: None,
+        audit_tx: None,
+        park_gate: Some(Arc::clone(&gate)),
+        with_v2_flow: false,
+    };
+    let probe = Arc::new(());
+    let held_by_lanes = Arc::clone(&probe);
+    let handle = spawn_engine_sharded(
+        lanes,
+        None,
+        tokio::runtime::Handle::current(),
+        move |shard, metrics| {
+            let _ = &held_by_lanes;
+            build_lane(&parts, shard, metrics)
+        },
+    );
+    (handle, gate, probe)
+}
+
+fn dispatch_on(
+    handle: &EngineHandle,
+    channel: &'static str,
+    key: &'static str,
+) -> tokio::task::JoinHandle<Result<DispatchOutcome, Diagnostic>> {
+    let handle = handle.clone();
+    tokio::spawn(async move { handle.dispatch(inbound(channel, key.as_bytes(), key)).await })
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_lanes_finish_what_they_hold() {
+    let (handle, gate, probe) = held_router(2);
+    // Arrival is round robin: lane 0 is held, lane 1 serves one, the next waits on lane 0.
+    let held = dispatch_on(&handle, "start-in", "stop-held");
+    let (_, lane) = gate.wait_entered().await;
+    assert_eq!(lane, 0);
+    completed_instance(
+        dispatch_on(&handle, "flow-in", "stop-other")
+            .await
+            .expect("task")
+            .expect("served by the free lane"),
+    );
+    let queued = dispatch_on(&handle, "flow-in", "stop-queued");
+    until("the third message is queued", || {
+        handle.shard_metrics().lanes()[0]
+            .queue_depth
+            .load(Ordering::Relaxed)
+            == 1
+    })
+    .await;
+
+    let stopping = {
+        let handle = handle.clone();
+        tokio::spawn(async move { handle.stop_lanes(std::time::Duration::from_secs(5)).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!stopping.is_finished(), "the stop waits for the held step");
+    gate.release();
+
+    held.await
+        .expect("task")
+        .expect("the held dispatch is answered");
+    completed_instance(
+        queued
+            .await
+            .expect("task")
+            .expect("the queued dispatch is answered"),
+    );
+    assert_eq!(stopping.await.expect("stop"), 0);
+    until("no lane thread is left", || Arc::strong_count(&probe) == 1).await;
+    assert_eq!(handle.dead_lanes(), vec![0, 1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_router_refuses_new_work() {
+    let (handle, _gate, _probe) = held_router(2);
+    assert_eq!(
+        handle.stop_lanes(std::time::Duration::from_secs(5)).await,
+        0
+    );
+    // A second stop is harmless.
+    assert_eq!(
+        handle.stop_lanes(std::time::Duration::from_secs(5)).await,
+        0
+    );
+
+    let refused = handle
+        .dispatch(inbound("flow-in", b"x", "late"))
+        .await
+        .expect_err("a dispatch is refused");
+    assert_eq!(refused.code, codes::RUNTIME_UNEXPECTED);
+    let refused = handle
+        .fire_timer(sutra_executor::TimerFire {
+            deployment: deployment(),
+            instance_id: "inst-late".to_string(),
+            node_id: "T".to_string(),
+            due_at: "2026-08-06T10:00:00Z".to_string(),
+            fired_at: "2026-08-06T10:00:00Z".to_string(),
+        })
+        .await
+        .expect_err("a timer fire is refused");
+    assert_eq!(refused.code, codes::RUNTIME_UNEXPECTED);
+    let refused = handle
+        .update(|| Box::new(|_: &mut ChannelEngine| panic!("a refused update is not applied")))
+        .await
+        .expect_err("an update is refused");
+    assert_eq!(refused.code, codes::RUNTIME_UNEXPECTED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lane_that_does_not_end_is_counted() {
+    let (handle, gate, probe) = held_router(2);
+    let held = dispatch_on(&handle, "start-in", "stop-stuck");
+    gate.wait_entered().await;
+
+    let began = std::time::Instant::now();
+    assert_eq!(
+        handle
+            .stop_lanes(std::time::Duration::from_millis(200))
+            .await,
+        1
+    );
+    assert!(began.elapsed() < std::time::Duration::from_secs(1));
+
+    gate.release();
+    held.await.expect("task").expect("answered once let go");
+    until("the lane ends after its step", || {
+        Arc::strong_count(&probe) == 1
+    })
+    .await;
 }

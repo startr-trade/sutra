@@ -1,10 +1,9 @@
 //! Capacity pools — the production backing for [`sutra_channels::CapacityPoolStore`] and the
-//! process-wide set of declared pools.
+//! pools an engine declares.
 //!
-//! The pools are engine configuration (`sutra.capacity-pools.<name>.*`), installed once at boot
-//! with [`install_configured_pools`] so the deployment planner can refuse a channel that names an
-//! undeclared pool (or one its tenant may not use) without threading the configuration through
-//! every archive-preparation path.
+//! The pools are engine configuration (`sutra.capacity-pools.<name>.*`). Each engine builds its
+//! [`DeclaredPools`] once from it and hands them to the deployment planner, which refuses a channel
+//! that names an undeclared pool (or one its tenant may not use).
 //!
 //! [`PersistedCapacityPools`] wraps [`PgCapacitySlotStore`] (the V703 `capacity_pool` /
 //! `capacity_slot` tables): acquisition counts under a row lock on the pool's own row, so the
@@ -12,7 +11,7 @@
 //! [`sutra_channels::InMemoryCapacityPools`] (per process only), with a WARN.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use sqlx::PgPool;
 use tracing::warn;
@@ -26,22 +25,12 @@ use sutra_executor::DeploymentId;
 use sutra_persistence::stores::{PgCapacitySlotStore, SlotClaim, SlotGrant, SlotSelection};
 use sutra_persistence::DeploymentId as PersistDeploymentId;
 
-fn configured() -> &'static RwLock<Arc<BTreeMap<String, CapacityPool>>> {
-    static POOLS: std::sync::OnceLock<RwLock<Arc<BTreeMap<String, CapacityPool>>>> =
-        std::sync::OnceLock::new();
-    POOLS.get_or_init(|| RwLock::new(Arc::new(BTreeMap::new())))
-}
+/// The pools one engine declares, by name.
+pub type DeclaredPools = BTreeMap<String, CapacityPool>;
 
-/// Install the engine's declared pools (boot, from [`crate::EngineConfig::capacity_pools`]).
-/// Replaces any earlier set.
-pub fn install_configured_pools(pools: &[CapacityPool]) {
-    let map = pools.iter().map(|p| (p.name.clone(), p.clone())).collect();
-    *configured().write().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
-}
-
-/// The declared pools.
-pub fn configured_pools() -> Arc<BTreeMap<String, CapacityPool>> {
-    Arc::clone(&configured().read().unwrap_or_else(|e| e.into_inner()))
+/// The declared pools of `pools`, from [`crate::EngineConfig::capacity_pools`].
+pub fn declared_pools(pools: &[CapacityPool]) -> DeclaredPools {
+    pools.iter().map(|p| (p.name.clone(), p.clone())).collect()
 }
 
 /// The load-time check of a deployment's `pool:` references: every named pool is declared,
@@ -49,8 +38,8 @@ pub fn configured_pools() -> Arc<BTreeMap<String, CapacityPool>> {
 pub fn validate_pool_references(
     definitions: &[ChannelDefinition],
     deployment: &DeploymentId,
+    pools: &DeclaredPools,
 ) -> Result<(), String> {
-    let pools = configured_pools();
     for def in definitions {
         let Some(name) = def.binding.pool.as_deref() else {
             continue;
@@ -78,28 +67,13 @@ pub fn validate_pool_references(
     Ok(())
 }
 
-type SharedStore = RwLock<Option<Arc<dyn CapacityPoolStore>>>;
-
-fn shared() -> &'static SharedStore {
-    static STORE: std::sync::OnceLock<SharedStore> = std::sync::OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(None))
-}
-
-/// Install the store the runtime's lanes share (built once per runtime by
-/// [`build_capacity_store`]); every lane built afterwards — including an activation flip's
-/// rebuild — draws from it, so one count governs them all.
-pub fn install_shared_store(store: Option<Arc<dyn CapacityPoolStore>>) {
-    *shared().write().unwrap_or_else(|e| e.into_inner()) = store;
-}
-
-/// The installed shared store, if any pool is declared.
-pub fn shared_store() -> Option<Arc<dyn CapacityPoolStore>> {
-    shared().read().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// The store every lane and the outbox dispatcher share — `None` when no pool is declared.
-pub fn build_capacity_store(pool: Option<PgPool>) -> Option<Arc<dyn CapacityPoolStore>> {
-    let pools = configured_pools();
+/// The store an engine's lanes and its outbox dispatcher share (built once per runtime) —
+/// `None` when no pool is declared. `holder` is the engine's replica id, recorded on every slot.
+pub fn build_capacity_store(
+    pools: &DeclaredPools,
+    pool: Option<PgPool>,
+    holder: &str,
+) -> Option<Arc<dyn CapacityPoolStore>> {
     if pools.is_empty() {
         return None;
     }
@@ -108,7 +82,7 @@ pub fn build_capacity_store(pool: Option<PgPool>) -> Option<Arc<dyn CapacityPool
         Some(pool) => Arc::new(PersistedCapacityPools::new(
             PgCapacitySlotStore::new(pool),
             declared,
-            sutra_channels::replica_id().to_string(),
+            holder.to_string(),
         )),
         None => {
             warn!(
@@ -332,9 +306,6 @@ impl CapacityPoolStore for PersistedCapacityPools {
     }
 }
 
-/// A unit test rather than an integration module: the declared pools are process-wide, and every
-/// engine boot installs its own. In the integration binary, a test booting an engine alongside this
-/// one emptied the pools mid-assertion.
 #[cfg(test)]
 mod tests {
     use sutra_channels::load_channel_definitions;
@@ -349,28 +320,27 @@ mod tests {
             .expect("channels load")
     }
 
-    /// One test, because the declared pools are process-wide engine configuration. Without a
-    /// datasource the pools are counted in memory, per process.
+    /// Without a datasource the pools are counted in memory, per process.
     #[test]
     fn a_channel_naming_an_undeclared_or_disallowed_pool_fails_to_load() {
         let dep = DeploymentId::of("dep-0000000000000000000000e1").unwrap();
-        install_configured_pools(&[
+        let pools = declared_pools(&[
             CapacityPool::new("trunk-main", 30).with_tenants(vec!["default".to_string()]),
             CapacityPool::new("seats", 5),
         ]);
-        assert_eq!(configured_pools().len(), 2);
+        assert_eq!(pools.len(), 2);
 
         // Declared, tenant allowed (and a pool with no allow-list admits every tenant).
-        validate_pool_references(&channels("default", "trunk-main"), &dep).expect("loads");
-        validate_pool_references(&channels("acme", "seats"), &dep).expect("loads");
+        validate_pool_references(&channels("default", "trunk-main"), &dep, &pools).expect("loads");
+        validate_pool_references(&channels("acme", "seats"), &dep, &pools).expect("loads");
 
-        let undeclared = validate_pool_references(&channels("default", "nowhere"), &dep)
+        let undeclared = validate_pool_references(&channels("default", "nowhere"), &dep, &pools)
             .expect_err("undeclared pool");
         assert!(
             undeclared.contains("SUTRA.CONFIG.CHANNEL.POOL_UNDECLARED"),
             "{undeclared}"
         );
-        let disallowed = validate_pool_references(&channels("acme", "trunk-main"), &dep)
+        let disallowed = validate_pool_references(&channels("acme", "trunk-main"), &dep, &pools)
             .expect_err("tenant outside the allow-list");
         assert!(
             disallowed.contains("SUTRA.CONFIG.CHANNEL.POOL_TENANT_NOT_ALLOWED"),
@@ -378,12 +348,12 @@ mod tests {
         );
 
         // No datasource: an in-memory store over the declared pools.
-        let store = build_capacity_store(None).expect("pools are declared");
+        let store = build_capacity_store(&pools, None, "host-1-1-a").expect("pools are declared");
         assert_eq!(store.pool("seats").map(|p| p.slots), Some(5));
 
         // No pools declared: no store, and any `pool:` reference fails to load.
-        install_configured_pools(&[]);
-        assert!(build_capacity_store(None).is_none());
-        assert!(validate_pool_references(&channels("acme", "seats"), &dep).is_err());
+        let none = declared_pools(&[]);
+        assert!(build_capacity_store(&none, None, "host-1-1-a").is_none());
+        assert!(validate_pool_references(&channels("acme", "seats"), &dep, &none).is_err());
     }
 }

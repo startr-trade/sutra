@@ -210,6 +210,7 @@ async fn cross_process_injected_subpath_writes_a_fragment_with_correlation() {
             CoverageCorrelation {
                 trace_id: Some("tA".to_string()),
                 business_key: Some("txn-1".to_string()),
+                cycle: None,
             },
         )
         .await
@@ -386,6 +387,75 @@ async fn coverage_not_marked_across_suspend_resume_without_threaded_cursor() {
         !marked,
         "without the threaded cursor the divergent final replay must leave viaB unmarked"
     );
+}
+
+#[tokio::test]
+async fn a_resume_marks_only_the_flows_the_instance_took() {
+    use std::collections::BTreeMap;
+    use sutra_executor::{DeploymentId, StatefulExecResult};
+
+    // `viaC` is the branch the instance does not take; a third wait lets its cursor be seen.
+    let bpmn = WAIT_COVERAGE_BPMN
+        .replace(
+            r#"<q:coverage path="viaB" flows="f1 f2 f3 f5 f7"/>"#,
+            r#"<q:coverage path="viaC" flows="f4"/>"#,
+        )
+        .replace(
+            r#"<bpmn:endEvent id="E"/>"#,
+            r#"<bpmn:userTask id="U3"/><bpmn:endEvent id="E"/><bpmn:sequenceFlow id="f8" sourceRef="U3" targetRef="E"/>"#,
+        )
+        .replace(
+            r#"id="f7" sourceRef="U2" targetRef="E""#,
+            r#"id="f7" sourceRef="U2" targetRef="U3""#,
+        );
+    let process = proc(&bpmn, "wcov");
+    let store = Rc::new(InMemoryCoverageStore::new());
+    let exec = wait_coverage_executor(Rc::clone(&store));
+    let dep = DeploymentId::of("dep-000000000000000000000071").unwrap();
+
+    let mut pass = exec
+        .execute_stateful_from(
+            &process,
+            vars(&[("takeB", boolean(true))]),
+            dep.clone(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    for (wait, take_b) in [("U1", true), ("U2", false), ("U3", false)] {
+        let StatefulExecResult::Suspended {
+            waiting_nodes,
+            completed_nodes,
+            variables,
+            coverage_progress,
+            ..
+        } = pass
+        else {
+            panic!("expected a park before {wait}");
+        };
+        assert_eq!(coverage_progress.get("viaC").copied().unwrap_or(0), 0);
+        pass = exec
+            .resume(
+                &process,
+                "11111111-2222-4333-8444-555555555555",
+                &completed_nodes,
+                variables,
+                wait,
+                &vars(&[("takeB", boolean(take_b))]),
+                dep.clone(),
+                BTreeMap::new(),
+                None,
+                &waiting_nodes,
+                &coverage_progress,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(pass.is_completed());
+    assert!(!store.is_covered(dep.value(), "viaC"));
 }
 
 // ---- CoverageAdminTest ----------------------------------------------------------------
@@ -591,4 +661,281 @@ async fn report_without_a_coverage_store_fails_loudly_instead_of_reporting_zero(
             && rendered.contains("'coverage' data store the deployment declares"),
         "diagnostic names the CAUSE (no declared coverage store): {rendered}"
     );
+}
+
+#[tokio::test]
+async fn a_path_over_a_boundary_event_is_marked() {
+    let xml = r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:q="urn:sutra:q:1.0">
+          <bpmn:process id="p">
+            <bpmn:extensionElements><q:coverage path="ko" flows="in ko"/></bpmn:extensionElements>
+            <bpmn:startEvent id="S"/>
+            <bpmn:serviceTask id="Task" implementation="raiser"/>
+            <bpmn:boundaryEvent id="Failed" attachedToRef="Task">
+              <bpmn:errorEventDefinition/>
+            </bpmn:boundaryEvent>
+            <bpmn:endEvent id="EOk"/>
+            <bpmn:endEvent id="EKo"/>
+            <bpmn:sequenceFlow id="in" sourceRef="S" targetRef="Task"/>
+            <bpmn:sequenceFlow id="ok" sourceRef="Task" targetRef="EOk"/>
+            <bpmn:sequenceFlow id="ko" sourceRef="Failed" targetRef="EKo"/>
+          </bpmn:process>
+        </bpmn:definitions>"#;
+    let store = Rc::new(InMemoryCoverageStore::new());
+    store.seed_declared(DEP, &urns(&["ko"])).await.unwrap();
+    let registry = TaskRegistry::new().register("raiser", |_, _| {
+        Err(sutra_executor::TaskError::BpmnError("E_BOOM".into()))
+    });
+    let exec = TokenExecutor::builder(registry)
+        .with_coverage_metric_store(Rc::clone(&store) as Rc<dyn CoverageMetricStore>)
+        .build();
+
+    exec.execute_sync(&proc(xml, "p"), vars(&[])).await.unwrap();
+
+    assert!(store.is_covered(DEP, "ko"));
+}
+
+// ---- the compliance cycle belongs to the instance ------------------------------------------
+
+mod cycle {
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use async_trait::async_trait;
+    use sutra_executor::{
+        CarriedState, CoverageCycle, CoverageFragment, CoverageMetrics, DeploymentId,
+        StatefulExecResult, StoreError, Variables,
+    };
+
+    use super::*;
+
+    const ONE_WAIT_PATH: &str = r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:q="urn:sutra:q:1.0">
+          <bpmn:process id="wait">
+            <bpmn:extensionElements>
+              <q:coverage path="p" flows="f1 f2"/>
+            </bpmn:extensionElements>
+            <bpmn:startEvent id="S"/>
+            <bpmn:userTask id="U"/>
+            <bpmn:endEvent id="E"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="U"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="U" targetRef="E"/>
+          </bpmn:process>
+        </bpmn:definitions>"#;
+
+    const INSTANCE: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn dep() -> DeploymentId {
+        DeploymentId::of("dep-0000000000000000000000cc").unwrap()
+    }
+
+    struct Parked {
+        waiting: Vec<String>,
+        completed: Vec<String>,
+        variables: Variables,
+        coverage: BTreeMap<String, u64>,
+        carried: CarriedState,
+    }
+
+    async fn start(exec: &TokenExecutor, named: Option<&str>) -> Parked {
+        let result = exec
+            .execute_stateful_from_correlated(
+                &proc(ONE_WAIT_PATH, "wait"),
+                vars(&[]),
+                dep(),
+                BTreeMap::new(),
+                None,
+                CoverageCorrelation {
+                    cycle: named.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let StatefulExecResult::Suspended {
+            waiting_nodes,
+            completed_nodes,
+            variables,
+            coverage_progress,
+            carried,
+            ..
+        } = result
+        else {
+            panic!("parks at U");
+        };
+        Parked {
+            waiting: waiting_nodes,
+            completed: completed_nodes,
+            variables,
+            coverage: coverage_progress,
+            carried,
+        }
+    }
+
+    async fn finish(exec: &TokenExecutor, at: &Parked, carried: &CarriedState) {
+        let done = exec
+            .resume_correlated(
+                &proc(ONE_WAIT_PATH, "wait"),
+                INSTANCE,
+                &at.completed,
+                at.variables.clone(),
+                "U",
+                &Variables::new(),
+                dep(),
+                BTreeMap::new(),
+                None,
+                &at.waiting,
+                &at.coverage,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                CoverageCorrelation::default(),
+                carried,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(done, StatefulExecResult::Completed { .. }));
+    }
+
+    fn covered(store: &InMemoryCoverageStore, cycle: Option<&str>) -> bool {
+        store.is_covered_in(dep().value(), cycle, "p")
+    }
+
+    #[tokio::test]
+    async fn an_instance_marks_the_cycle_it_started_in() {
+        for close in [false, true] {
+            let store = Rc::new(InMemoryCoverageStore::new());
+            store.activate_cycle(dep().value(), "2026-11");
+            let exec = coverage_executor(Rc::clone(&store));
+            let at = start(&exec, None).await;
+            assert_eq!(
+                at.carried.cycle,
+                CoverageCycle::Label("2026-11".to_string())
+            );
+
+            if close {
+                store.close_cycle(dep().value());
+            } else {
+                store.activate_cycle(dep().value(), "2026-12");
+            }
+            finish(&exec, &at, &at.carried).await;
+
+            assert!(covered(&store, Some("2026-11")), "close={close}");
+            assert!(!covered(&store, Some("2026-12")), "close={close}");
+            assert!(!covered(&store, None), "close={close}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_instance_started_without_a_cycle_marks_none() {
+        let store = Rc::new(InMemoryCoverageStore::new());
+        let exec = coverage_executor(Rc::clone(&store));
+        let at = start(&exec, None).await;
+        assert_eq!(at.carried.cycle, CoverageCycle::None);
+
+        store.activate_cycle(dep().value(), "2026-12");
+        finish(&exec, &at, &at.carried).await;
+
+        assert!(covered(&store, None));
+        assert!(!covered(&store, Some("2026-12")));
+    }
+
+    #[tokio::test]
+    async fn an_instance_of_an_older_engine_marks_the_active_cycle() {
+        let store = Rc::new(InMemoryCoverageStore::new());
+        store.activate_cycle(dep().value(), "2026-11");
+        let exec = coverage_executor(Rc::clone(&store));
+        let at = start(&exec, None).await;
+
+        store.activate_cycle(dep().value(), "2026-12");
+        let unknown = CarriedState {
+            cycle: CoverageCycle::Unknown,
+            ..at.carried.clone()
+        };
+        finish(&exec, &at, &unknown).await;
+
+        assert!(covered(&store, Some("2026-12")));
+        assert!(!covered(&store, Some("2026-11")));
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_cycle_on_a_message_is_ignored() {
+        let store = Rc::new(InMemoryCoverageStore::new());
+        store.activate_cycle(dep().value(), "2026-11");
+        store.activate_cycle(dep().value(), "2026-12");
+        let exec = coverage_executor(Rc::clone(&store));
+
+        let ignored = start(&exec, Some("never-declared")).await;
+        assert_eq!(
+            ignored.carried.cycle,
+            CoverageCycle::Label("2026-12".to_string())
+        );
+        // A declared cycle is taken, also when it is no longer the active one.
+        let taken = start(&exec, Some("2026-11")).await;
+        assert_eq!(
+            taken.carried.cycle,
+            CoverageCycle::Label("2026-11".to_string())
+        );
+    }
+
+    /// A store of a deployment that keeps no coverage: every read of the cycle is counted.
+    #[derive(Default)]
+    struct NoCoverage {
+        reads: Cell<u32>,
+    }
+
+    #[async_trait(?Send)]
+    impl CoverageMetricStore for NoCoverage {
+        async fn seed_declared(&self, _: &str, _: &[String]) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn mark_path_covered(&self, _: &str, _: &str) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+        async fn covered_among(
+            &self,
+            _: &str,
+            _: &[String],
+        ) -> Result<BTreeSet<String>, StoreError> {
+            Ok(BTreeSet::new())
+        }
+        async fn clear_paths(&self, _: &str, _: &[String]) -> Result<u64, StoreError> {
+            Ok(0)
+        }
+        async fn write_fragment(&self, _: &str, _: &CoverageFragment) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn read_metrics(&self, _: &str) -> Result<CoverageMetrics, StoreError> {
+            Ok(CoverageMetrics::default())
+        }
+        async fn reset(&self, _: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn read_fragments(&self, _: &str) -> Result<Vec<CoverageFragment>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn keeps_coverage(&self, _: &str) -> bool {
+            false
+        }
+        async fn active_cycle(&self, _: &str) -> Result<Option<String>, StoreError> {
+            self.reads.set(self.reads.get() + 1);
+            Err(StoreError::new("none declared".to_string()))
+        }
+        async fn cycle_is_declared(&self, _: &str, _: &str) -> Result<bool, StoreError> {
+            self.reads.set(self.reads.get() + 1);
+            Err(StoreError::new("none declared".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_without_a_coverage_store_reads_no_cycle() {
+        let store = Rc::new(NoCoverage::default());
+        let exec = TokenExecutor::builder(TaskRegistry::new())
+            .with_coverage_metric_store(Rc::clone(&store) as Rc<dyn CoverageMetricStore>)
+            .build();
+        let at = start(&exec, Some("2026-12")).await;
+        assert_eq!(at.carried.cycle, CoverageCycle::Unknown);
+        assert_eq!(store.reads.get(), 0);
+    }
 }

@@ -24,7 +24,7 @@
 use sutra_executor::variables::feel_to_json;
 use sutra_executor::Variables;
 use sutra_feel::FeelValue;
-use sutra_redactor_spi::{ContentRedactor, RedactionLocator};
+use sutra_redactor_spi::{ContentRedactor, RedactionClass, RedactionLocator};
 use sutra_templates::HandlebarsTemplateEngine;
 
 /// Reason code recorded for every locator this redactor emits.
@@ -62,6 +62,23 @@ impl ContentRedactor for HbsContentRedactor {
         "template"
     }
 
+    /// One class, [`REDACT_TEMPLATE`]. A template with no expression renders the same lines for
+    /// every message, so they are the class's paths; otherwise the paths are known only per
+    /// message and the list is empty.
+    fn classes(&self) -> Vec<RedactionClass> {
+        let source = String::from_utf8_lossy(&self.source);
+        let paths = if source.contains("{{") {
+            Vec::new()
+        } else {
+            pointer_lines(&source).map(str::to_string).collect()
+        };
+        vec![RedactionClass {
+            code: REDACT_TEMPLATE.into(),
+            description: "The values the redactor template names.".into(),
+            paths,
+        }]
+    }
+
     /// Render the template against `feel_to_json(payload)`; split the output on `\n`, trim each
     /// line, and skip empty/whitespace-only lines. Each remaining line becomes a
     /// [`RedactionLocator`] at that JSON-Pointer path with reason code [`REDACT_TEMPLATE`].
@@ -75,13 +92,17 @@ impl ContentRedactor for HbsContentRedactor {
             .engine
             .render(TEMPLATE_ID, &self.source, &model)
             .map_err(|e| e.to_string())?;
-        Ok(rendered
-            .split('\n')
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
+        Ok(pointer_lines(&rendered)
             .map(|line| RedactionLocator::new(line, REDACT_TEMPLATE))
             .collect())
     }
+}
+
+/// The non-blank lines of `text`, trimmed: one JSON pointer each.
+fn pointer_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
 }
 
 #[cfg(test)]
@@ -142,6 +163,20 @@ mod tests {
         let payload = map(&[("card", s("4111"))]);
         let err = r.locate(&payload, &Variables::new()).unwrap_err();
         assert!(err.contains("unresolved template reference"), "{err}");
+    }
+
+    #[test]
+    fn a_literal_template_declares_its_paths() {
+        let literal = HbsContentRedactor::new("\n /card \n/party/id\n").unwrap();
+        let classes = literal.classes();
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].code, REDACT_TEMPLATE);
+        assert_eq!(classes[0].paths, vec!["/card", "/party/id"]);
+
+        let computed = HbsContentRedactor::new("{{#each this}}/{{@key}}\n{{/each}}").unwrap();
+        let classes = computed.classes();
+        assert_eq!(classes[0].code, REDACT_TEMPLATE);
+        assert!(classes[0].paths.is_empty());
     }
 
     #[test]

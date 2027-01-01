@@ -5,6 +5,10 @@ mod common;
 
 #[path = "all/audit_plan_runtime.rs"]
 mod audit_plan_runtime;
+#[path = "all/audit_point_budget.rs"]
+mod audit_point_budget;
+#[path = "all/audit_point_runtime.rs"]
+mod audit_point_runtime;
 #[path = "all/channel_call_retry_test.rs"]
 mod channel_call_retry_test;
 #[path = "all/channel_call_timer_test.rs"]
@@ -35,6 +39,8 @@ mod inline_scope_waits_test;
 mod integration_examples_test;
 #[path = "all/message_decode_test.rs"]
 mod message_decode_test;
+#[path = "all/message_variables_test.rs"]
+mod message_variables_test;
 #[path = "all/render_model_test.rs"]
 mod render_model_test;
 #[path = "all/retry_policy_test.rs"]

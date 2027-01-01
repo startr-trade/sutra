@@ -172,13 +172,24 @@ pub struct PgOutboxStore {
     pool: PgPool,
 }
 
-const SQL_INSERT: &str = "INSERT INTO outbox_entry \
+/// The insert of one row, as [`SQL_INSERT`] and [`SQL_INSERT_ANSWERING`] share it.
+macro_rules! outbox_insert {
+    () => {
+        "INSERT INTO outbox_entry \
      (entry_id, deployment_id, instance_id, body, content_type, destination, \
       headers_json, required, mode, outbox_key, cloud_event_json, auth_ref_json, \
       created_at, next_attempt_at, attempt_count, last_diagnostic_json, traceparent, \
       labels_json, node_id) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-      $19)";
+      $19)"
+    };
+}
+
+const SQL_INSERT: &str = outbox_insert!();
+
+/// [`SQL_INSERT`], answering with the id of the writing transaction.
+const SQL_INSERT_ANSWERING: &str =
+    concat!(outbox_insert!(), " RETURNING pg_current_xact_id()::text");
 
 const SQL_CLAIM_DUE: &str = "SELECT entry_id, deployment_id, instance_id, body, content_type, \
       destination, headers_json, required, mode, outbox_key, cloud_event_json, auth_ref_json, \
@@ -317,7 +328,33 @@ impl PgOutboxStore {
 
     /// INSERT on a caller-supplied connection (the transactional-step building block).
     pub async fn enqueue_in(conn: &mut PgConnection, entry: &OutboxEntry) -> Result<()> {
-        sqlx::query(SQL_INSERT)
+        Self::insert_query(SQL_INSERT, entry)
+            .execute(conn)
+            .await
+            .map_err(PersistenceError::db("outbox enqueue"))?;
+        Ok(())
+    }
+
+    /// [`Self::enqueue_in`], answering with the id of the transaction that wrote the row, in the
+    /// same statement. A caller whose `COMMIT` gets no answer asks the database about that id.
+    pub async fn enqueue_answering_in(
+        conn: &mut PgConnection,
+        entry: &OutboxEntry,
+    ) -> Result<String> {
+        let row = Self::insert_query(SQL_INSERT_ANSWERING, entry)
+            .fetch_one(conn)
+            .await
+            .map_err(PersistenceError::db("outbox enqueue"))?;
+        row.try_get(0)
+            .map_err(PersistenceError::db("outbox enqueue transaction id"))
+    }
+
+    /// `sql` (an insert of [`outbox_insert`]) with the columns of `entry` bound.
+    fn insert_query<'q>(
+        sql: &'q str,
+        entry: &'q OutboxEntry,
+    ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+        sqlx::query(sql)
             .bind(entry.entry_id)
             .bind(entry.deployment.as_str())
             .bind(entry.instance_id)
@@ -337,10 +374,6 @@ impl PgOutboxStore {
             .bind(entry.traceparent.as_deref())
             .bind(headers_json(&entry.labels))
             .bind(entry.node_id.as_deref())
-            .execute(conn)
-            .await
-            .map_err(PersistenceError::db("outbox enqueue"))?;
-        Ok(())
     }
 
     /// [`SQL_WITHDRAW_FOR_NODE`] on a caller-supplied connection (the backoff-park step

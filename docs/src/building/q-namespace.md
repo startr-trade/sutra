@@ -32,7 +32,7 @@ and the same XSD drives the `sutra-modeler-plugin` property panels.
 | `q:variables` / `q:variable` | `bpmn:process` | Declared process variables — type or schema, `transient` / `sensitive` / `source`. |
 | `q:onValidation` | `bpmn:process` | The structural-failure policy (`route` / `reject` / `error`). |
 | `q:process` | `bpmn:process` | The retry-safety (idempotency) assertion. |
-| `q:audit` | `bpmn:process` | Declares that the process is audited: `events` (`points` / `all`) and `capture` (`none` / `metadata` / `payload` / `media`), plus data-class tagging. See [Declaring audit](#declaring-audit-qaudit). |
+| `q:audit` | `bpmn:process`, flow nodes | Declares that the process is audited: `events` (`points` / `all`) and `capture` (`none` / `metadata` / `payload` / `media`), plus data-class tagging. On a flow node it can declare a [named audit point](#named-audit-points) (0.9.4). See [Declaring audit](#declaring-audit-qaudit). |
 | `q:coverage` | `bpmn:process` | An opt-in tracked compliance path. |
 
 ```mermaid
@@ -721,6 +721,60 @@ A process with no `<q:audit>` is deployed and runs, silent; deploy logs one info
 (`SUTRA.DEPLOY.AUDIT.NOT_DECLARED`) per such process. `sutra lint --fix audit` adds the tag. See
 [Upgrading to 0.9](../operating/upgrading-0-9.md) and [Recording audit
 points](recording-audit-points.md).
+
+### Named audit points
+
+From 0.9.4 a node of an audited process can declare a **point**: a name, a lookup key and a few
+fields, recorded in the audit event of that node. An observer outside the engine reads them from the
+configured audit store; see [Recording audit points](recording-audit-points.md#named-audit-points).
+
+```xml
+<bpmn:serviceTask id="Size">
+  <bpmn:extensionElements>
+    <q:audit point="document.sized" key="doc.docId + &quot;|sized&quot;">
+      <q:field name="docId" expression="doc.docId"/>
+      <q:field name="size"  expression="size"/>
+    </q:audit>
+  </bpmn:extensionElements>
+</bpmn:serviceTask>
+```
+
+| Part | Rule |
+|---|---|
+| `point` | The name: a letter, then letters, digits, `.`, `_` or `-`, 128 characters at most. One name may be used on several nodes; a node has at most one point. |
+| `key` | Optional FEEL expression. It names the fact, so that a later record of the same key replaces an earlier one for a reader. Cut at 512 characters. |
+| `q:field` | Up to 64, each with a unique `name` (a letter, then letters, digits or `_`, 64 characters at most) and a FEEL `expression`. |
+| Where | On a flow node. `key` and `q:field` need `point`, and none of the three belongs on the process's own `q:audit`. |
+
+A point that breaks these rules is the load error `SUTRA.BPMN.AUDIT.POINT_INVALID`; an expression
+that does not parse is the FEEL parser's error, at package check and at deploy.
+
+**Who is recorded.** With `events="points"` (the default) a node that declares a point is recorded
+whatever its element type; with `events="all"` every element is recorded anyway. A node with
+`capture="none"`, or a process that is not audited, records no point
+(`SUTRA.LINT.AUDIT.POINT_NOT_RECORDED`). `sutra lint --audit` prints `explicit: <point>` for each.
+
+**When it is evaluated.** When the token leaves the node, over the variables as the node left them.
+A wait node records its point when the wait ends, over what the arriving message bound. A boundary
+event records its own point, not the host's. A looped or multi-instance activity records one, when
+the whole activity is left. A node that fails or is retried records nothing until it is left, and a
+resume records nothing twice. The record has the event type `POINT` in place of `NODE_LEFT`.
+
+**Values.** A string is cut at 4,096 bytes; a boolean and a whole number keep their JSON type; any
+other number, date, time or duration is recorded as its FEEL text. A list, a map or a failing
+expression is recorded as `null` and noted in the record's diagnostic
+(`SUTRA.AUDIT.POINT.FIELD_FAILED`). A point never fails its step. A field or key that reads a
+sensitive variable is masked in every store (`SUTRA.LINT.AUDIT.POINT_MASKED`).
+
+**Message text.** A field named `message` holds message text. It is recorded only when
+`sutra.audit.message-text` (`SUTRA_AUDIT_MESSAGE_TEXT`) is `on`; with the default `off` its
+expression is not evaluated, and deploy logs `SUTRA.DEPLOY.AUDIT.MESSAGE_NOT_RECORDED`. A text longer
+than `sutra.audit.message-text-max-bytes` (256 KiB by default, 1 KiB to 4 MiB) is cut, and the
+fields `messageBytes` and `messageCut` are added, so a package declares neither name itself. Where
+the instance holds a redactor projection or its process declares a sensitive variable, the whole
+text is replaced by the mask.
+
+A package with points still deploys on 0.9.3, which records those nodes as `NODE_LEFT`.
 
 ## `q:variables`, `q:audit`, `q:coverage`
 

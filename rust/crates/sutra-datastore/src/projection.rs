@@ -91,6 +91,20 @@ pub struct ProjectedField {
     pub facets: FieldFacets,
 }
 
+impl ProjectedField {
+    /// Why a column cannot hold this field, or `None`. An optional field needs a column that
+    /// admits NULL; a DEFAULT does not help, because an absent value is written as NULL.
+    pub fn nullability_fault(&self, column_admits_null: bool) -> Option<String> {
+        (self.nullable && !column_admits_null).then(|| {
+            format!(
+                "declared field '{}' is optional, so its column must admit NULL — an absent value \
+                 is written as NULL, and a DEFAULT does not apply",
+                self.field
+            )
+        })
+    }
+}
+
 /// A declared structure resolved to an ordered column list — the flat row shape of a projected
 /// store.
 ///

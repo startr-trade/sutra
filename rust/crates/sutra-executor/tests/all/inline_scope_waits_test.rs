@@ -368,3 +368,133 @@ async fn a_called_process_without_waits_still_runs() {
         other => panic!("expected completion, got {other:?}"),
     }
 }
+
+// ---- waits inside an ad-hoc sub-process and a compensation handler ---------------------------
+
+#[tokio::test]
+async fn a_wait_the_flow_does_not_reach_inside_an_ad_hoc_does_not_fail() {
+    let choice = format!(
+        r#"<bpmn:exclusiveGateway id="G" default="f_G_a"/>
+           <bpmn:userTask id="W"/>{}{}{}"#,
+        task("a"),
+        never_flow("G", "W"),
+        flow("G", "a")
+    );
+    let in_sub = format!(
+        r#"<bpmn:subProcess id="Sub">{}{choice}{}</bpmn:subProcess>"#,
+        start("InS"),
+        flow("InS", "G")
+    );
+    for (case, body) in [("directly", choice.clone()), ("in a sub-process", in_sub)] {
+        let bpmn = definitions(&process_xml(
+            "p1",
+            &format!(
+                "{}{}{}{}",
+                start("S"),
+                element("adHocSubProcess", "Ah", &body),
+                end("E"),
+                seq(&["S", "Ah", "E"])
+            ),
+        ));
+        let harness = harness(&bpmn);
+        let outcome = harness.run().await;
+        assert!(
+            matches!(outcome, Ok(StatefulExecResult::Completed { .. })),
+            "{case}: {outcome:?}"
+        );
+        assert_eq!(harness.ran(), ["a"], "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_wait_in_a_compensation_handler_fails_the_instance() {
+    let timer = "<bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition>";
+    let message = r#"<bpmn:extensionElements><q:source channel="in" name="m"/></bpmn:extensionElements><bpmn:messageEventDefinition/>"#;
+    let cases = [
+        ("user task", r#"<bpmn:userTask id="W"/>"#.to_string()),
+        (
+            "message catch",
+            element("intermediateCatchEvent", "W", message),
+        ),
+        ("timer", element("intermediateCatchEvent", "W", timer)),
+        (
+            "event gateway",
+            format!(
+                r#"<bpmn:eventBasedGateway id="W"/>{}{}{}{}"#,
+                element("intermediateCatchEvent", "M", message),
+                element("intermediateCatchEvent", "T", timer),
+                flow("W", "M"),
+                flow("W", "T")
+            ),
+        ),
+    ];
+    let mut passed = Vec::new();
+    for (case, wait) in cases {
+        let bpmn = definitions(&process_xml(
+            "p1",
+            &format!(
+                "{}{}{}{wait}{}{}{}{}",
+                start("S"),
+                task("a"),
+                boundary("BC", "a", COMPENSATE),
+                flow("BC", "W"),
+                throw("Throw", COMPENSATE),
+                end("E"),
+                seq(&["S", "a", "Throw", "E"])
+            ),
+        ));
+        match harness(&bpmn).run().await {
+            Ok(_) => passed.push(case),
+            Err(e) => assert_eq!(e.code(), UNSUPPORTED_WAIT, "{case}: {e}"),
+        }
+    }
+    assert!(passed.is_empty(), "the flow went past the wait: {passed:?}");
+}
+
+#[tokio::test]
+async fn a_continue_reply_in_an_ad_hoc_sub_process_fails_the_instance() {
+    let directly = around(
+        "p1",
+        &format!(r#"<bpmn:adHocSubProcess id="Step">{CONTINUE_REPLY}</bpmn:adHocSubProcess>"#),
+    );
+    expect_failure(
+        run(&executor(vec![]), &directly, "p1").await,
+        UNSUPPORTED_WAIT,
+        "directly in an ad-hoc sub-process",
+    );
+    let handler = definitions(&format!(
+        r#"<bpmn:process id="p1">
+             <bpmn:startEvent id="S"/>
+             <bpmn:manualTask id="A"/>
+             <bpmn:boundaryEvent id="BC" attachedToRef="A"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>
+             {CONTINUE_REPLY}
+             <bpmn:intermediateThrowEvent id="Throw"><bpmn:compensateEventDefinition/></bpmn:intermediateThrowEvent>
+             <bpmn:endEvent id="E"/>
+             <bpmn:sequenceFlow id="h1" sourceRef="BC" targetRef="W"/>
+             <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+             <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="Throw"/>
+             <bpmn:sequenceFlow id="f3" sourceRef="Throw" targetRef="E"/>
+           </bpmn:process>"#
+    ));
+    expect_failure(
+        run(&executor(vec![]), &handler, "p1").await,
+        UNSUPPORTED_WAIT,
+        "on a compensation handler's path",
+    );
+}
+
+#[tokio::test]
+async fn a_wait_reached_in_a_sub_process_of_an_ad_hoc_fails_the_instance() {
+    let bpmn = around(
+        "p1",
+        &format!(
+            r#"<bpmn:adHocSubProcess id="Step"><bpmn:subProcess id="Sub">{}</bpmn:subProcess></bpmn:adHocSubProcess>"#,
+            scope_body(USER_TASK)
+        ),
+    );
+    expect_failure(
+        run(&executor(vec![]), &bpmn, "p1").await,
+        UNSUPPORTED_WAIT,
+        "a sub-process of an ad-hoc sub-process",
+    );
+}

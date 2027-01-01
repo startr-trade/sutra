@@ -15,6 +15,7 @@
 
 pub mod artifact_urn;
 pub mod audit_correlation;
+pub mod audit_point;
 pub mod codes;
 pub mod coverage;
 pub mod datastore;
@@ -22,7 +23,10 @@ pub mod deployment;
 pub mod emission;
 pub mod error;
 pub mod executor;
+pub mod failure_text;
+pub mod gateway_state;
 pub mod listener;
+pub mod protected_values;
 pub mod registry;
 pub mod telemetry;
 pub mod test_clock;
@@ -31,9 +35,11 @@ pub mod variables;
 pub use artifact_urn::{
     archive_key, builtin_key, logical_of, logical_urn, resolve_scoped, BUILTIN_SCOPE,
 };
+pub use audit_point::{AuditPointRecord, ClearPoint, MessageTextPolicy};
 pub use coverage::{
-    metric_flag_urn, CoverageCorrelation, CoverageFragment, CoverageMetricStore, CoverageMetrics,
-    InMemoryCoverageStore,
+    decode_coverage_cycle, encode_coverage_cycle, metric_flag_urn, CoverageCorrelation,
+    CoverageCycle, CoverageFragment, CoverageMetricStore, CoverageMetrics, InMemoryCoverageStore,
+    COVERAGE_CYCLE_HEADER,
 };
 pub use datastore::{
     DataStore, DataStoreTx, InMemoryDataStore, StoreAggregateCell, StoreAggregateValue, StoreError,
@@ -43,10 +49,12 @@ pub use deployment::{ArtifactType, DeploymentId};
 pub use emission::{CollectingSink, Emission, EmissionKind, EmissionSink};
 pub use error::ExecError;
 pub use executor::{
-    channel_call_failure_is_caught, ExecResult, MessageDecodeFailure, MessageDecodeFailureKind,
-    MessageDecodeOutcome, MessageDecodeSeam, OutboundSealRequest, OutboundSealSeam,
-    StatefulExecResult, TimerWait, TokenExecutor, CALL_FAILURE_VARIABLE,
+    channel_call_failure_is_caught, ExecResult, MaskedProjection, MessageDecodeFailure,
+    MessageDecodeFailureKind, MessageDecodeOutcome, MessageDecodeSeam, OutboundSealRequest,
+    OutboundSealSeam, RedactionWindowSeam, StatefulExecResult, TimerWait, TokenExecutor,
+    CALL_FAILURE_VARIABLE,
 };
+pub use gateway_state::{CarriedState, GatewayState};
 pub use listener::{TimerEvent, TimerFire};
 pub use registry::{
     AuthRef, DecisionEngine, DecisionEngineRegistry, DecisionRegistry, DmnEngine,

@@ -50,6 +50,8 @@ mod tc_masking;
 mod tc_money_transfer;
 #[path = "all/tc_multi_replica.rs"]
 mod tc_multi_replica;
+#[path = "all/tc_observability.rs"]
+mod tc_observability;
 #[path = "all/tc_outbox_relay.rs"]
 mod tc_outbox_relay;
 #[path = "all/tc_password_sign_in.rs"]
@@ -60,6 +62,8 @@ mod tc_raw_message;
 mod tc_reply_status;
 #[path = "all/tc_shard_lanes.rs"]
 mod tc_shard_lanes;
+#[path = "all/tc_shared_host_name.rs"]
+mod tc_shared_host_name;
 #[path = "all/tc_snapshot_upgrade.rs"]
 mod tc_snapshot_upgrade;
 #[path = "all/tc_store_features.rs"]

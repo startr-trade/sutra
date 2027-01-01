@@ -1,0 +1,9 @@
+# Deployment package for the named-audit-points conformance tests: one process with two named
+# points, each with a key and a field `message`. It names no audit store: the engine that mounts it
+# has exactly one, the OTLP one.
+labels:
+  "module": "points"
+  "tenant": "default"
+  "version": "1.0.0"
+engine:
+  minContract: 1

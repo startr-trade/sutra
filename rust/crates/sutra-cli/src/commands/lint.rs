@@ -294,10 +294,9 @@ fn seal_for_check(
     args: &LintArgs,
     manifest: Option<&crate::manifest::DeploymentManifest>,
 ) -> Option<Vec<u8>> {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
+    // Numbered, not timed: two calls in one process can read the same clock tick.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let out = std::env::temp_dir().join(format!("sutra-lint-{}-{unique}", std::process::id()));
     let sealed = match manifest {
         Some(m) => crate::commands::package::seal_manifest(m, &out),

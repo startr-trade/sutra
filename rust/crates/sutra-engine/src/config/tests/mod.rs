@@ -326,6 +326,39 @@ fn instance_sweep_knobs_default_and_parse_from_env_or_file() {
     );
 }
 
+#[test]
+fn the_max_pass_duration_defaults_to_an_hour_and_may_be_switched_off() {
+    let mut file = BTreeMap::new();
+    file.insert("sutra.deployments.dir".to_string(), "/r".to_string());
+    let limit = |file: &BTreeMap<String, String>| {
+        EngineConfig::from_sources(file, &|_| None).map(|c| c.instance_sweep.max_pass_duration)
+    };
+
+    assert_eq!(
+        limit(&file).unwrap(),
+        Some(std::time::Duration::from_secs(3600))
+    );
+    file.insert(
+        "sutra.instance.max-pass-duration".to_string(),
+        "PT0S".to_string(),
+    );
+    assert_eq!(limit(&file).unwrap(), None, "no limit");
+    file.insert(
+        "sutra.instance.max-pass-duration".to_string(),
+        "PT5M".to_string(),
+    );
+    assert_eq!(
+        limit(&file).unwrap(),
+        Some(std::time::Duration::from_secs(300)),
+        "the claim timeout itself is accepted"
+    );
+    file.insert(
+        "sutra.instance.max-pass-duration".to_string(),
+        "PT4M".to_string(),
+    );
+    assert!(limit(&file).is_err(), "below the claim timeout");
+}
+
 // Phase-2 note (execution scale-out §8): the Phase-1 refusal of `shards > 1`
 // (`SUTRA.CONFIG.ENGINE.SHARDS_UNSUPPORTED`) was a DESIGNED interim posture — this
 // test's refusal leg is the one planned expectation change of the N-lane landing;
@@ -873,6 +906,27 @@ fn audit_jsonl_path_is_off_by_default_and_parses_from_env_or_file() {
     assert_eq!(c.audit.sql.legacy_flag, Some(true));
 }
 
+#[test]
+fn the_setting_is_read_from_the_file_and_the_environment() {
+    const KEY: &str = "sutra.audit.sql.adopt-unowned";
+    let read = |pairs: &[(&str, &str)], env: Option<&str>| {
+        EngineConfig::from_sources(&audit_file(pairs), &|name| {
+            env.filter(|_| name == "SUTRA_AUDIT_SQL_ADOPT_UNOWNED")
+                .map(str::to_string)
+        })
+    };
+    assert!(!read(&[], None).unwrap().audit.sql_adopt_unowned);
+    assert!(
+        read(&[(KEY, "true")], None)
+            .unwrap()
+            .audit
+            .sql_adopt_unowned
+    );
+    assert!(read(&[], Some("true")).unwrap().audit.sql_adopt_unowned);
+    let err = read(&[(KEY, "once")], None).unwrap_err();
+    assert!(err.0.contains(KEY), "{}", err.0);
+}
+
 fn audit_file(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     let mut file = BTreeMap::new();
     file.insert("sutra.deployments.dir".to_string(), "/r".to_string());
@@ -1250,4 +1304,252 @@ fn admin_oidc_defaults_are_fail_closed_and_keys_parse() {
     );
     let err = EngineConfig::from_sources(&file, &|_| None).unwrap_err();
     assert!(err.0.contains("dev-disabled"), "{}", err.0);
+}
+
+/// What [`warn_unbounded_audit_stores`] logs for the configuration `keys`, one line per store.
+fn retention_warnings(keys: &[(&str, &str)]) -> Vec<String> {
+    #[derive(Clone, Default)]
+    struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut file = BTreeMap::new();
+    file.insert("sutra.deployments.dir".to_string(), "/d".to_string());
+    for (key, value) in keys {
+        file.insert(key.to_string(), value.to_string());
+    }
+    let config = EngineConfig::from_sources(&file, &|_| None).unwrap();
+
+    let lines = Lines::default();
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || warn_unbounded_audit_stores(&config.audit));
+    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    text.lines().map(str::to_string).collect()
+}
+
+#[test]
+fn a_store_without_retention_is_named_at_start() {
+    let sql = ("sutra.audit.sql.url", "postgres://audit-host/audit");
+    let dir = ("sutra.audit.jsonl.dir", "/data/audit");
+
+    for (keys, store, key) in [
+        (sql, "store=\"sql\"", "key=\"sutra.audit.retention\""),
+        (
+            dir,
+            "store=\"jsonl\"",
+            "key=\"sutra.audit.jsonl.retention\"",
+        ),
+        (
+            ("sutra.audit.jsonl.path", "/data/audit.jsonl"),
+            "store=\"jsonl\"",
+            "key=\"sutra.audit.jsonl.dir\"",
+        ),
+    ] {
+        let warnings = retention_warnings(&[keys]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        for part in ["WARN", AUDIT_NO_RETENTION, store, key, "full"] {
+            assert!(warnings[0].contains(part), "{part}: {}", warnings[0]);
+        }
+    }
+
+    // Both stores without a period: one line each.
+    assert_eq!(retention_warnings(&[sql, dir]).len(), 2);
+    // With the periods set, and with no audit store, nothing is said.
+    let bounded = retention_warnings(&[
+        sql,
+        dir,
+        ("sutra.audit.retention", "P90D"),
+        ("sutra.audit.jsonl.retention", "P90D"),
+    ]);
+    assert!(bounded.is_empty(), "{bounded:?}");
+    assert!(retention_warnings(&[]).is_empty());
+}
+
+fn redaction_file(pairs: &[(&str, &str)]) -> Result<AuditRedactionConfig, ConfigError> {
+    EngineConfig::from_sources(&audit_file(pairs), &|_| None).map(|c| c.audit.redaction)
+}
+
+fn from_now(ahead: time::Duration) -> String {
+    (time::OffsetDateTime::now_utc() + ahead)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}
+
+#[test]
+fn redaction_off_refused_without_until() {
+    let err = redaction_file(&[
+        ("sutra.audit.redaction", "off"),
+        ("sutra.audit.redaction.off-reason", "tracing a fault"),
+    ])
+    .unwrap_err();
+    assert!(err.0.contains(AUDIT_REDACTION_UNTIL_REQUIRED), "{}", err.0);
+    for until in ["tomorrow", "2030-01-01T00:00:00"] {
+        let err = redaction_file(&[
+            ("sutra.audit.redaction", "off"),
+            ("sutra.audit.redaction.off-until", until),
+            ("sutra.audit.redaction.off-reason", "tracing a fault"),
+        ])
+        .unwrap_err();
+        assert!(err.0.contains(AUDIT_REDACTION_INVALID), "{}", err.0);
+    }
+    let err = redaction_file(&[("sutra.audit.redaction", "false")]).unwrap_err();
+    assert!(err.0.contains(AUDIT_REDACTION_INVALID), "{}", err.0);
+}
+
+#[test]
+fn redaction_off_refused_without_reason() {
+    let until = from_now(time::Duration::hours(1));
+    let off = [
+        ("sutra.audit.redaction", "off"),
+        ("sutra.audit.redaction.off-until", until.as_str()),
+    ];
+    let err = redaction_file(&off).unwrap_err();
+    assert!(err.0.contains(AUDIT_REDACTION_REASON_REQUIRED), "{}", err.0);
+    let long = "r".repeat(501);
+    let err =
+        redaction_file(&[off[0], off[1], ("sutra.audit.redaction.off-reason", &long)]).unwrap_err();
+    assert!(err.0.contains(AUDIT_REDACTION_INVALID), "{}", err.0);
+    let longest = "r".repeat(500);
+    let redaction = redaction_file(&[
+        off[0],
+        off[1],
+        ("sutra.audit.redaction.off-reason", &longest),
+        (
+            "sutra.audit.redaction.deployments",
+            " dep-a, acme/orders/1.0.0 ,",
+        ),
+    ])
+    .unwrap();
+    let window = redaction.off.expect("a window");
+    assert_eq!(window.reason, longest);
+    assert_eq!(
+        window.deployments.into_iter().collect::<Vec<_>>(),
+        ["acme/orders/1.0.0", "dep-a"]
+    );
+}
+
+#[test]
+fn redaction_off_refused_beyond_seven_days() {
+    let pairs = |until: &str| {
+        redaction_file(&[
+            ("sutra.audit.redaction", "off"),
+            ("sutra.audit.redaction.off-until", until),
+            ("sutra.audit.redaction.off-reason", "tracing a fault"),
+        ])
+    };
+    let err = pairs(&from_now(
+        time::Duration::days(7) + time::Duration::minutes(5),
+    ))
+    .unwrap_err();
+    assert!(err.0.contains(AUDIT_REDACTION_UNTIL_TOO_FAR), "{}", err.0);
+    let inside = from_now(time::Duration::days(7) - time::Duration::minutes(5));
+    assert!(pairs(&inside).unwrap().off.is_some());
+}
+
+#[test]
+fn an_expired_window_starts_redacted() {
+    let passed = from_now(-time::Duration::minutes(1));
+    let redaction = redaction_file(&[
+        ("sutra.audit.redaction", "off"),
+        ("sutra.audit.redaction.off-until", &passed),
+        ("sutra.audit.redaction.off-reason", "tracing a fault"),
+    ])
+    .unwrap();
+    assert_eq!(redaction.off, None);
+    assert_eq!(redaction.passed_until.as_deref(), Some(passed.as_str()));
+
+    // Without `off` the other keys do nothing, and are named.
+    let redaction = redaction_file(&[("sutra.audit.redaction.off-until", &passed)]).unwrap();
+    assert_eq!(redaction.off, None);
+    assert_eq!(redaction.ignored_keys, ["sutra.audit.redaction.off-until"]);
+    assert_eq!(redaction_file(&[]).unwrap(), Default::default());
+}
+
+#[test]
+fn message_text_is_off_by_default() {
+    let mut file = BTreeMap::new();
+    file.insert("sutra.deployments.dir".to_string(), "/r".to_string());
+    let audit = EngineConfig::from_sources(&file, &|_| None).unwrap().audit;
+    assert!(!audit.message_text.keep);
+    assert_eq!(audit.message_text.max_bytes, 262_144);
+    assert_eq!(audit.otel_max_record_bytes, 2_097_152);
+
+    let audit = EngineConfig::from_sources(&file, &|name| match name {
+        "SUTRA_AUDIT_MESSAGE_TEXT" => Some("on".to_string()),
+        "SUTRA_AUDIT_MESSAGE_TEXT_MAX_BYTES" => Some("4194304".to_string()),
+        _ => None,
+    })
+    .unwrap()
+    .audit;
+    assert!(audit.message_text.keep);
+    assert_eq!(audit.message_text.max_bytes, 4_194_304);
+
+    // Outside the bounds, or another word, is a startup error naming the key.
+    for (key, bad) in [
+        ("sutra.audit.message-text", "true"),
+        ("sutra.audit.message-text-max-bytes", "1023"),
+        ("sutra.audit.message-text-max-bytes", "4194305"),
+        ("sutra.audit.otel.max-record-bytes", "65535"),
+        ("sutra.audit.otel.max-record-bytes", "2097153"),
+        ("sutra.audit.otel.max-record-bytes", "2MB"),
+    ] {
+        let mut broken = file.clone();
+        broken.insert(key.to_string(), bad.to_string());
+        let err = EngineConfig::from_sources(&broken, &|_| None).unwrap_err();
+        assert!(err.0.contains(key), "{key}={bad}: {}", err.0);
+    }
+}
+
+#[test]
+fn hand_over_keys_have_defaults_and_bounds() {
+    let mut file = BTreeMap::new();
+    file.insert("sutra.deployments.dir".to_string(), "/r".to_string());
+    let audit = EngineConfig::from_sources(&file, &|_| None).unwrap().audit;
+    assert!(audit.hand_over.enabled);
+    assert_eq!(audit.hand_over.max_bytes, 1_073_741_824);
+    assert_eq!(audit.spool.spool.idle_sync.as_millis(), 100);
+
+    let audit = EngineConfig::from_sources(&file, &|name| match name {
+        "SUTRA_AUDIT_HAND_OVER_ENABLED" => Some("false".to_string()),
+        "SUTRA_AUDIT_HAND_OVER_MAX_BYTES" => Some("16777216".to_string()),
+        "SUTRA_AUDIT_SPOOL_IDLE_SYNC_MS" => Some("1000".to_string()),
+        _ => None,
+    })
+    .unwrap()
+    .audit;
+    assert!(!audit.hand_over.enabled);
+    assert_eq!(audit.hand_over.max_bytes, 16_777_216);
+    assert_eq!(audit.spool.spool.idle_sync.as_millis(), 1_000);
+
+    let mut zero = file.clone();
+    zero.insert(
+        "sutra.audit.spool.idle-sync-ms".to_string(),
+        "0".to_string(),
+    );
+    let audit = EngineConfig::from_sources(&zero, &|_| None).unwrap().audit;
+    assert!(audit.spool.spool.idle_sync.is_zero());
+
+    for (key, bad) in [
+        ("sutra.audit.hand-over.enabled", "maybe"),
+        ("sutra.audit.hand-over.max-bytes", "16777215"),
+        ("sutra.audit.hand-over.max-bytes", "1GiB"),
+        ("sutra.audit.spool.idle-sync-ms", "1001"),
+        ("sutra.audit.spool.idle-sync-ms", "-1"),
+    ] {
+        let mut broken = file.clone();
+        broken.insert(key.to_string(), bad.to_string());
+        let err = EngineConfig::from_sources(&broken, &|_| None).unwrap_err();
+        assert!(err.0.contains(key), "{key}={bad}: {}", err.0);
+    }
 }

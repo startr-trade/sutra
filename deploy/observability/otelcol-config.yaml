@@ -1,0 +1,28 @@
+# Collector configuration of the single-image observability stack (see README.md).
+#
+# It differs from the image's own file mainly in the log pipeline, which has no batch processor, no
+# sending queue and no retry: the sender gets the log store's own answer. With the image's pipeline a
+# record is answered "accepted" before the store has seen it, so one the store refuses, or one in a
+# collector that stops, is lost after the engine has already checked it off as shipped.
+receivers:
+  otlp:
+    protocols:
+      grpc: { endpoint: 0.0.0.0:4317, max_recv_msg_size_mib: 16 }
+      http: { endpoint: 0.0.0.0:4318, max_request_body_size: 16777216 }
+extensions:
+  health_check: { endpoint: 0.0.0.0:13133, path: /ready }
+processors: { batch: {} }
+exporters:
+  otlp_http/metrics: { endpoint: http://127.0.0.1:9090/api/v1/otlp, tls: { insecure: true } }
+  otlp_http/traces: { endpoint: http://127.0.0.1:4418, tls: { insecure: true } }
+  otlp_http/logs:
+    endpoint: http://127.0.0.1:3100/otlp
+    tls: { insecure: true }
+    sending_queue: { enabled: false }     # the sender gets the store's answer
+    retry_on_failure: { enabled: false }  # the sender retries
+service:
+  extensions: [health_check]
+  pipelines:
+    traces: { receivers: [otlp], processors: [batch], exporters: [otlp_http/traces] }
+    metrics: { receivers: [otlp], processors: [batch], exporters: [otlp_http/metrics] }
+    logs: { receivers: [otlp], exporters: [otlp_http/logs] }

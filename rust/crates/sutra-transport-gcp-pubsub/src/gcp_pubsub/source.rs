@@ -396,10 +396,13 @@ async fn run_session(
                         code = codes::INBOUND_AUTH_REJECTED,
                         "gcp-pubsub channel rejected a message — credential did not match expected"
                     );
-                    DeliveryDropRecord::of(&inbound).audit(&Diagnostic::error(
-                        codes::INBOUND_AUTH_REJECTED,
-                        "the credential did not match the expected key",
-                    ));
+                    DeliveryDropRecord::of(&inbound).audit(
+                        &intake.transport_audit(),
+                        &Diagnostic::error(
+                            codes::INBOUND_AUTH_REJECTED,
+                            "the credential did not match the expected key",
+                        ),
+                    );
                     settle(config, &message, AckDecision::NackDrop).await;
                     continue;
                 }

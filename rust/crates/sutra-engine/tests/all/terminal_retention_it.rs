@@ -132,6 +132,7 @@ fn suspended() -> SuspendedInstance {
         subjects: Vec::new(),
         retry_attempts: Default::default(),
         retry_backoff: Default::default(),
+        carried: Default::default(),
     }
 }
 
@@ -317,6 +318,8 @@ fn the_retained_snapshot_keeps_the_state_the_engine_last_knew() {
     let pool = rt.block_on(fresh_pool());
     let bridge = PersistenceBridge::new(pool.clone());
     let id = rt.block_on(park(&bridge));
+    rt.block_on(bridge.claim_instance(&deployment(), &id))
+        .expect("claim");
     rt.block_on(bridge.commit_complete(&deployment(), &id, &[]))
         .expect("terminal step commits");
 
@@ -361,6 +364,8 @@ fn zero_retention_deletes_the_row_in_the_terminal_transaction() {
     let id = rt.block_on(park(&bridge));
     let uuid = Uuid::parse_str(&id).unwrap();
 
+    rt.block_on(bridge.claim_instance(&deployment(), &id))
+        .expect("claim");
     rt.block_on(bridge.commit_complete(&deployment(), &id, &[emission(&id)]))
         .expect("terminal step commits");
 
@@ -389,11 +394,11 @@ fn zero_retention_deletes_the_row_in_the_terminal_transaction() {
     );
 }
 
-/// Racing an admin cancel: the row is gone before the terminal step reaches it. The step must
-/// still commit its other effects rather than fail the whole quiescent point over a missing row.
+/// An erasure or a zero-retention cancel: the row is gone before the terminal step reaches it.
+/// The instance has been reported as ended, so the step writes nothing and sends nothing.
 #[ignore = "docker"]
 #[test]
-fn commit_complete_tolerates_a_row_that_vanished_under_it() {
+fn a_completing_step_whose_row_is_gone_writes_nothing() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -402,12 +407,16 @@ fn commit_complete_tolerates_a_row_that_vanished_under_it() {
     let bridge = PersistenceBridge::new(pool.clone());
     let id = rt.block_on(park(&bridge));
     let uuid = Uuid::parse_str(&id).unwrap();
+    rt.block_on(bridge.claim_instance(&deployment(), &id))
+        .expect("claim");
 
     rt.block_on(PgInstanceStore::new(pool.clone()).delete(&persist_dep(), uuid))
         .expect("simulate a concurrent cancel/erasure");
 
-    rt.block_on(bridge.commit_complete(&deployment(), &id, &[emission(&id)]))
-        .expect("a vanished row is a race, not a failure of the terminal step");
+    let refused = rt
+        .block_on(bridge.commit_complete(&deployment(), &id, &[emission(&id)]))
+        .expect_err("the instance has ended");
+    assert_eq!(refused.code, "SUTRA.RUNTIME.RESUME.NOT_SUSPENDED");
 
     assert!(rt.block_on(read_row(&pool, uuid)).is_none());
     assert_eq!(
@@ -416,7 +425,15 @@ fn commit_complete_tolerates_a_row_that_vanished_under_it() {
             "SELECT COUNT(*) FROM outbox_entry WHERE deployment_id = $1 AND instance_id = $2",
             uuid
         )),
-        1,
-        "the emissions still commit — losing the history record must not lose a send"
+        0,
+        "nothing of the refused step is sent"
     );
+    for untouched in [
+        "SELECT COUNT(*) FROM waiting_event WHERE deployment_id = $1 AND instance_id = $2 \
+         AND status = 'WAITING'",
+        "SELECT COUNT(*) FROM alias_index WHERE deployment_id = $1 AND instance_id = $2 \
+         AND live",
+    ] {
+        assert_eq!(rt.block_on(count(&pool, untouched, uuid)), 1, "{untouched}");
+    }
 }

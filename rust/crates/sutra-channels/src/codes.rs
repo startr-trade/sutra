@@ -1,6 +1,10 @@
 //! Stable diagnostic-code strings — the exact `SUTRA.*` diagnostic codes
 //! this crate raises.
 
+/// A redactor that declares the classes it targets located a span under a code that is not among
+/// them. The span is masked. Logged at WARN once for each deployment, redactor and code.
+pub const REDACT_UNDECLARED_CODE: &str = "SUTRA.REDACT.UNDECLARED_CODE";
+
 pub const RESOLVE_CHANNEL_UNKNOWN: &str = "SUTRA.RESOLVE.CHANNEL.UNKNOWN";
 pub const RESOLVE_MODULE_NOT_FOUND: &str = "SUTRA.RESOLVE.MODULE.NOT_FOUND";
 
@@ -217,13 +221,16 @@ pub const RUNTIME_RESUME_NOT_WAITING: &str = "SUTRA.RUNTIME.RESUME.NOT_WAITING";
 /// (The sibling condition — a READABLE pin whose definition is no longer registered — keeps
 /// the long-standing `SUTRA.RESOLVE.MODULE.NOT_FOUND` the timer path already raised.)
 pub const RUNTIME_RESUME_PIN_UNRESOLVABLE: &str = "SUTRA.RUNTIME.RESUME.PIN_UNRESOLVABLE";
-/// Another replica holds this instance's ownership claim, so this resume refuses to
-/// rehydrate it (two replicas advancing one instance is the failure this prevents). RETRY-SAFE
-/// and stamped as such: nothing was loaded, nothing executed, nothing committed. The relay path
-/// tags the diagnostic [`crate::ACK_DISPOSITION_REQUEUE`] so the broker redelivers under its own
-/// backoff; the timer path defers the due row and re-fires later. The claim is bounded by
-/// `sutra.instance.claim-timeout` — a crashed owner's claim is cleared by the
-/// `StuckInstanceScanner`, never held forever.
+/// Another replica holds this instance's ownership claim (two replicas advancing one instance is
+/// the failure this prevents). It is answered in two cases. A resume that finds the claim taken
+/// refuses to rehydrate: nothing was loaded, executed or committed. A pass that lost its claim
+/// while it ran (its step found another owner, or an instance that had moved on) has run, and its
+/// result is discarded: nothing of it was written, though what its tasks did outside the engine
+/// stands. Both are RETRY-SAFE and stamped as such. The relay path tags the diagnostic
+/// [`crate::ACK_DISPOSITION_REQUEUE`] so the broker redelivers under its own backoff; the timer
+/// path defers the due row and re-fires later. A running pass keeps its claim for at most
+/// `sutra.instance.max-pass-duration`; a crashed owner's claim is cleared by the
+/// `StuckInstanceScanner` after `sutra.instance.claim-timeout`, never held forever.
 pub const RUNTIME_RESUME_CLAIM_HELD: &str = "SUTRA.RUNTIME.RESUME.CLAIM_HELD";
 /// A park has values to encrypt, or subject keys to index, and no key anchor: neither the
 /// snapshot nor the deployment carries a tenant label to derive the key from. Nothing is written,

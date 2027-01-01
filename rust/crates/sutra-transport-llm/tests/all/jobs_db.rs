@@ -47,7 +47,7 @@ fn port() -> u16 {
         .1
 }
 
-async fn fresh_pool() -> PgPool {
+pub(crate) async fn fresh_pool() -> PgPool {
     let url = |db: &str| format!("postgres://postgres:postgres@127.0.0.1:{}/{db}", port());
     let admin = PgPoolOptions::new()
         .max_connections(1)

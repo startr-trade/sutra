@@ -625,6 +625,45 @@ async fn a_constraint_failure_is_reported_not_retried_as_a_duplicate() {
     assert!(store.get("after-conflict").await.unwrap().is_some());
 }
 
+// ---- savepoints: transactions inside a transaction ---------------------------
+
+#[ignore = "docker"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_savepoint_undoes_only_what_followed_it() {
+    let pg = PgContainer::start();
+    let store = projected_store("accounts", "accounts", &pg.url(), PROJECTED_DDL);
+    let full = account_record();
+    // Lacks columns the table declares `NOT NULL`, so its insert is refused.
+    let partial = json!({"accountId": "ACC-000123"});
+
+    let mut tx = store.begin().await.unwrap();
+    tx.put("a", &full).await.unwrap();
+    tx.savepoint(1).await.unwrap();
+    tx.put("b", &full).await.unwrap();
+    tx.savepoint(2).await.unwrap();
+    tx.put("refused", &partial).await.expect_err("refused");
+    tx.put("c", &full)
+        .await
+        .expect("the transaction survives the refused insert");
+    tx.rollback_to_savepoint(2).await.unwrap();
+    assert!(tx.get("b").await.unwrap().is_some());
+    assert!(tx.get("c").await.unwrap().is_none());
+    tx.release_savepoint(1).await.unwrap();
+
+    // Level 1 again, after it was left: going back to it keeps what its first use wrote.
+    tx.savepoint(1).await.unwrap();
+    tx.put("d", &full).await.unwrap();
+    tx.rollback_to_savepoint(1).await.unwrap();
+    tx.commit().await.unwrap();
+
+    for key in ["a", "b"] {
+        assert!(store.get(key).await.unwrap().is_some(), "{key} was kept");
+    }
+    for key in ["c", "d", "refused"] {
+        assert!(store.get(key).await.unwrap().is_none(), "{key} was undone");
+    }
+}
+
 // ---- 2. the REAL money-transfer module -------------------------------------
 
 #[ignore = "docker"]
@@ -1914,4 +1953,52 @@ async fn delete_and_conditional_delete_on_key_value_and_typed_stores() {
         &serde_json::Value::Object(changed),
     )
     .await;
+}
+
+// ---- the stop -------------------------------------------------------------
+
+/// The client sessions open on the test database, beside the one asking.
+fn sessions(pg: &PgContainer) -> u32 {
+    let out = docker(&[
+        "exec",
+        "-e",
+        "PGPASSWORD=sutra",
+        &pg.id,
+        "psql",
+        "-U",
+        "sutra",
+        "-d",
+        "postgres",
+        "-tAc",
+        "SELECT COUNT(*) FROM pg_stat_activity \
+         WHERE datname = 'sutra' AND backend_type = 'client backend'",
+    ]);
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("a count")
+}
+
+#[ignore = "docker"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_data_store_gives_no_connection() {
+    let pg = PgContainer::start();
+    let def = literal_def("ledger", &pg.url());
+    let store = PostgresDataStore::from_definition(&def, vec![CUTOVER_DDL.to_string()])
+        .expect("store builds");
+    let clone = store.clone();
+    store.put("k1", &json!(1)).await.expect("put");
+    assert!(sessions(&pg) > 0, "the pool holds its connection");
+
+    store.close().await;
+
+    clone
+        .get("k1")
+        .await
+        .expect_err("no clone of a closed store reads");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while sessions(&pg) > 0 {
+        assert!(std::time::Instant::now() < deadline, "a session is left");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }

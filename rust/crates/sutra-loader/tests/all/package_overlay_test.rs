@@ -48,7 +48,7 @@ fn write(dir: &Path, relative: &str, content: &str) {
 fn shared_layer(root: &Path) -> PathBuf {
     let dir = root.join("shared");
     write(&dir, "bpmn/solo.bpmn", &bpmn("solo", "shared"));
-    write(&dir, "bpmn/aux.bpmn", &bpmn("aux", "shared"));
+    write(&dir, "bpmn/helper.bpmn", &bpmn("helper", "shared"));
     dir
 }
 
@@ -65,7 +65,7 @@ fn variant_layer(root: &Path) -> PathBuf {
 fn hand_merged(root: &Path) -> PathBuf {
     let dir = root.join("merged").join("alpha");
     write(&dir, "bpmn/solo.bpmn", &bpmn("solo", "shared"));
-    write(&dir, "bpmn/aux.bpmn", &bpmn("aux", "shared"));
+    write(&dir, "bpmn/helper.bpmn", &bpmn("helper", "shared"));
     write(&dir, "package.yaml", PACKAGE_YAML);
     dir
 }

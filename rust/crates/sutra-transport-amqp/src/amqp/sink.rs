@@ -36,8 +36,8 @@
 //! settled the message; past the bound it waits for one, for at most the operation timeout. A
 //! connection that fails a send is dropped, and a send that failed on a reused connection is tried
 //! once more on a fresh one at once (a broker restart leaves every pooled connection dead, which
-//! is not an outage of the broker). One left idle for [`IDLE_CLOSE`] is closed. The transport's
-//! drain closes them all ([`drain_all_sinks`]). Opening a connection, a session and a link per
+//! is not an outage of the broker). One left idle for [`IDLE_CLOSE`] is closed. The sink's drain
+//! ([`MessageSink::drain`], called when its engine stops) closes them all. Opening a connection, a session and a link per
 //! message cost several broker round trips and, on IBM MQ, a channel instance per send.
 //! Engine-wide default credentials (from `SUTRA_SINK_AMQP_{USERNAME,
 //! PASSWORD}`) apply when the URI carries no userinfo (anonymous when both are empty).
@@ -58,7 +58,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sutra_channels::connectivity::{ConnectivityDirection, ConnectivityEvent, SendContext};
 
@@ -139,11 +139,7 @@ impl AmqpMessageSink {
     }
 
     fn new_pools(max_connections: usize) -> Arc<LanePools> {
-        let pools = Arc::new(LanePools::new(max_connections));
-        let mut live = lock(live_pools());
-        live.retain(|weak| weak.strong_count() > 0);
-        live.push(Arc::downgrade(&pools));
-        pools
+        Arc::new(LanePools::new(max_connections))
     }
 
     /// Keep at most `max` connections to each broker instead of [`DEFAULT_MAX_CONNECTIONS`]
@@ -226,6 +222,11 @@ impl MessageSink for AmqpMessageSink {
     fn schemes(&self) -> Vec<String> {
         // Distinct from rabbitmq's {"amqp","rabbitmq"} — AMQP 1.0 lives under `amqp10`.
         vec![SCHEME.to_string(), SCHEME_TLS.to_string()]
+    }
+
+    fn drain<'a>(&'a self) -> BoxFuture<'a, ()> {
+        // The method of the sink's own, not this one.
+        Box::pin(AmqpMessageSink::drain(self))
     }
 
     fn send<'a>(&'a self, message: &'a OutboundMessage) -> BoxFuture<'a, SendOutcome> {
@@ -541,26 +542,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Every live sink's pools, so the transport's drain can close their connections without the
-/// sink registry handing the sinks back.
-fn live_pools() -> &'static Mutex<Vec<Weak<LanePools>>> {
-    static LIVE: OnceLock<Mutex<Vec<Weak<LanePools>>>> = OnceLock::new();
-    LIVE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// Close the pooled connections of every AMQP 1.0 sink in the process (the transport's drain at
-/// shutdown). A send still running finishes on its own connection and then closes it.
-pub async fn drain_all_sinks(timeout: Duration) {
-    let pools: Vec<Arc<LanePools>> = {
-        let mut live = lock(live_pools());
-        live.retain(|weak| weak.strong_count() > 0);
-        live.iter().filter_map(Weak::upgrade).collect()
-    };
-    for pool in pools {
-        close_pool(&pool, timeout).await;
-    }
 }
 
 async fn close_pool(pool: &LanePools, timeout: Duration) {

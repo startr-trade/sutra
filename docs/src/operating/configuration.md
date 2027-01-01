@@ -111,6 +111,7 @@ poisoned delivery reachable as a `<q:retry>` failure — see
 |---|---|
 | `sutra.instance.sweep-interval` | `SUTRA_INSTANCE_SWEEP_INTERVAL` |
 | `sutra.instance.claim-timeout` | `SUTRA_INSTANCE_CLAIM_TIMEOUT` |
+| `sutra.instance.max-pass-duration` (0.9.4) | `SUTRA_INSTANCE_MAX_PASS_DURATION` |
 | `sutra.instance.retention` | `SUTRA_INSTANCE_RETENTION` |
 | `sutra.instance.retention-sweep-interval` | `SUTRA_INSTANCE_RETENTION_SWEEP_INTERVAL` |
 
@@ -118,11 +119,18 @@ Every resume claims the instance first, so two replicas can never advance one in
 concurrently; the stuck-instance sweep (`sweep-interval`, default `PT1M`) clears claims whose
 owner has been silent longer than `claim-timeout` (default `PT5M`).
 
+From 0.9.4 an engine keeps the claim of a pass that is still running fresh, for at most
+`max-pass-duration` (default `PT1H`). After that another replica may take the instance over once
+`claim-timeout` has passed. Set it above your longest task; `PT0S` sets no limit. A value below
+`claim-timeout` is a startup error, the default included, so raise both together. The gauge
+`sutra.instance.claims_overdue` counts passes over the limit.
+
 A finished instance is history, not a 404: terminal (completed/terminated) snapshots are
 retained for `sutra.instance.retention` (ISO-8601 duration, default `P7D`) and served by
 `GET /sutra/instances/{id}` and `GET /admin/instances/{id}/history`; a lease-gated sweeper
 purges rows past the window on the `retention-sweep-interval` cadence (default `PT1H`).
-`PT0S` restores delete-at-completion. Failed instances are always retained regardless of the
+`PT0S` restores delete-at-completion. From 0.9.4 the window also covers deployments that are no
+longer active. Failed instances are always retained regardless of the
 window — they need an operator before their deployment may retire; the operator action is
 [instance migration](instance-migration.md). See
 [Retries, history, and schedules](../building/retries-history-schedules.md) for what the
@@ -290,6 +298,7 @@ From 0.6.18 the gate also covers `GET /sutra/instances`, its `?alias=` search an
 when admin auth is configured. An engine with no admin configuration at all still answers them without a key,
 so keep such an engine where only operators can reach it. See [Upgrading to
 0.6.18](upgrading-0-6.md#reading-instances-takes-the-admin-key).
+From 0.9.4 the same holds for `POST /sutra/instances/{id}/cancel` and `GET /sutra/deployments/{id}/open-work`.
 
 ## Audit sinks
 
@@ -299,29 +308,38 @@ so keep such an engine where only operators can reach it. See [Upgrading to
 | `sutra.audit.sql.username` / `sutra.audit.sql.password` | the URL's | Override the URL's login; secret references (`env:`, `secret:`, …). |
 | `sutra.audit.sql.max-connections` | `4` | The audit pool's size. |
 | `sutra.audit.sql` | — | **Deprecated** boolean. `true` without `sutra.audit.sql.url` is the startup error `SUTRA.CONFIG.AUDIT.SQL_URL_REQUIRED`; `false` with a URL is `SUTRA.CONFIG.AUDIT.SQL_CONFLICT`. Set the URL and drop it. |
+| `sutra.audit.sql.adopt-unowned` | `false` | Whether the engine takes over the audit records that name no engine, which versions before 0.9.4 wrote (`SUTRA_AUDIT_SQL_ADOPT_UNOWNED`). It adopts them once, in the background, and says when it is done; take the key out then. Another value than a boolean is a start error; without a SQL audit store the key has no effect. See [Several engines on one audit database](several-engines-one-audit-database.md). |
 | `sutra.audit.jsonl.dir` | — (no file store) | Directory of the JSONL file store (`SUTRA_AUDIT_JSONL_DIR`): `audit-<spoolId>-<UTC time>.jsonl`, one event per line, readable by `sutra audit-replay --from-jsonl` and `jq`. Setting it turns the store on. |
 | `sutra.audit.jsonl.rotate-bytes` / `.rotate-interval` | `268435456` (256 MiB) / `PT1H` | A file rotates once it is that big or that old. |
-| `sutra.audit.jsonl.dedup-window` | `PT15M` | A step re-run after a crash re-emits its events; within this window the second copy is dropped. Readers dedupe on `(deploymentId, instanceId, seq)` beyond it. |
+| `sutra.audit.jsonl.dedup-window` | `PT15M` | A step re-run after a crash re-emits its events; within this window the second copy is dropped. Beyond it readers drop repeats by `spoolRef`. |
 | `sutra.audit.jsonl.retention` | — (keep all) | Closed files older than this are deleted (the open file never). |
 | `sutra.audit.jsonl.path` | — | **Deprecated** single-file form of the JSONL sink; setting it together with `sutra.audit.jsonl.dir` is a startup error. |
-| `sutra.audit.spool.dir` | `/var/lib/sutra/audit-spool` | The durable spool (`SUTRA_AUDIT_SPOOL_DIR`). Every audit event is appended and fsynced here before the step that produced it commits; a shipper then loads it into each configured store. **Mount it on persistent storage** (a volume per replica; a StatefulSet's PVC), or crash durability is only as good as the container's disk. Opened only when at least one store is configured. A second engine on the same directory fails with `SUTRA.AUDIT.SPOOL.LOCKED`. |
+| `sutra.audit.hand-over.enabled` | `true` | *(0.9.4)* Whether a step writes its audit records into the engine's database with its own transaction (`SUTRA_AUDIT_HAND_OVER_ENABLED`). A shipper moves them to each store and deletes them there. `false` sends every record over the spool; what still waits in the table is shipped. Needs the engine's datasource. See [How records reach a store](../building/recording-audit-points.md#how-records-reach-a-store). |
+| `sutra.audit.hand-over.max-bytes` | `1073741824` (1 GiB) | *(0.9.4)* How many bytes of records may wait in the engine's database for one store; at least 16 MiB. Above it new passes take the spool until the table has drained (`SUTRA_AUDIT_HAND_OVER_MAX_BYTES`). |
+| `sutra.audit.spool.dir` | `/var/lib/sutra/audit-spool` | The durable spool (`SUTRA_AUDIT_SPOOL_DIR`). It takes the records that are not handed over in the engine's database; those of a step are fsynced here before the step commits. A shipper then loads them into each configured store. **Mount it on persistent storage** (a volume per replica; a StatefulSet's PVC), or crash durability is only as good as the container's disk. Opened only when at least one store is configured. A second engine on the same directory fails with `SUTRA.AUDIT.SPOOL.LOCKED`. |
 | `sutra.audit.spool.segment-bytes` | `67108864` (64 MiB) | Size of a spool segment. |
 | `sutra.audit.spool.sync-linger-ms` | `5` | Group sync: how long the spool waits to batch fsyncs. `0` syncs at once. |
-| `sutra.audit.spool.max-bytes` | `8589934592` (8 GiB) | Unshipped bytes the spool accepts. Above it, readiness goes DOWN and step commits fail until the shipper catches up; events are never dropped. |
-| `sutra.audit.spool.sync-timeout` | `PT30S` | How long a commit waits for its events to be durable. A failed or timed-out sync fails the commit (readiness is DOWN while the spool is unhealthy), so an event is either durable or its step did not commit: audit is never lost. |
+| `sutra.audit.spool.idle-sync-ms` | `100` | *(0.9.4)* How long records that no step waits for (transport events, passes that write nothing to the database) may stay unsynced; 0 to 1,000. A machine that stops can lose those of this time. `5` is the behaviour of 0.9.3 (`SUTRA_AUDIT_SPOOL_IDLE_SYNC_MS`). |
+| `sutra.audit.spool.max-bytes` | `8589934592` (8 GiB) | Unshipped bytes the spool accepts. Above it, readiness goes DOWN and no pass that needs the spool starts or commits until the shipper catches up; events are never dropped. |
+| `sutra.audit.spool.sync-timeout` | `PT30S` | How long a step whose records take the spool waits for it in all. A failed or timed-out sync fails the step (readiness is DOWN while the spool is unhealthy), so an event is either durable or its step did not commit. |
 | `sutra.audit.spool.retain` | `PT1H` | How long a fully shipped segment is kept before it is deleted. Unshipped segments are never deleted. |
-| `sutra.audit.batch-max` / `sutra.audit.batch-linger-ms` | `256` / `5` | The shipper's batch: up to this many records, or what arrived within the linger. |
+| `sutra.audit.batch-max` / `sutra.audit.batch-linger-ms` | `256` / `5` | The batch of both shippers, of the spool and of the hand-over: up to this many records, or what arrived within the linger. A batch is also bounded by its bytes. |
 | `sutra.audit.default-sink` | the only configured store | The store a process audits into when neither its package nor its manifest names one. With several stores configured and none named, deploy warns (`SUTRA.DEPLOY.AUDIT.SINK_MISSING`) and the events are counted `sutra.audit.undeliverable`, never rerouted. |
-| `sutra.audit.shutdown-timeout` | `PT10S` | How long shutdown waits for each store to ship what the spool holds. |
-| `sutra.audit.retention` | — (keep all) | How long a row stays in the audit database; the audit sweeper deletes older ones. |
+| `sutra.audit.shutdown-timeout` | `PT10S` | How long shutdown waits for each store to ship what the spool and the hand-over hold. |
+| `sutra.audit.retention` | — (keep all) | How long a row stays in the audit database; the audit sweeper deletes older ones of this engine, from 0.9.4 also those of deployments that are no longer active. A store without a retention is named at start (`SUTRA.CONFIG.AUDIT.NO_RETENTION`). |
 | `sutra.audit.retention-sweep-interval` / `sutra.audit.retention-batch` | `PT10M` / `10000` | How often retention runs (also for the JSONL files), and rows deleted per statement. |
 | `sutra.audit.otel.endpoint` | — | The OTLP audit store. |
 | `sutra.audit.otel.service-name` | `sutra-audit` | `service.name` of the OTLP audit pipeline's resource (0.6.12). The rest of its resource is the engine telemetry's: `OTEL_RESOURCE_ATTRIBUTES` plus `sutra.telemetry.resource-attributes`. |
-| `sutra.admin.auth.*` / `sutra.admin.oidc.*` | fail-closed | The `/admin/*` gate, which also covers `GET /sutra/instances` and `GET /sutra/instances/{id}` once either is configured (those two stay open when admin auth is off): static key/secret (`auth.*`) or OIDC bearer-JWT (`oidc.*`); unconfigured ⇒ `/admin/*` is 503, never open; dev bypass only via the explicit `sutra.admin.oidc.dev-disabled=true`. |
+| `sutra.audit.otel.max-record-bytes` | `2097152` (2 MiB, also the most) | *(0.9.4)* The largest record the OTLP store exports, from 64 KiB. A longer message text is cut in this store only, and the record says so (`SUTRA_AUDIT_OTEL_MAX_RECORD_BYTES`). |
+| `sutra.audit.message-text` / `.message-text-max-bytes` | `off` / `262144` (256 KiB) | *(0.9.4)* Whether the field `message` of a [named audit point](../building/q-namespace.md#named-audit-points) is recorded, and up to how many bytes (1 KiB to 4 MiB). Env `SUTRA_AUDIT_MESSAGE_TEXT`, `SUTRA_AUDIT_MESSAGE_TEXT_MAX_BYTES`. |
+| `sutra.audit.redaction` | `on` | *(0.9.4)* `off` opens a window in which audit records and logs hold clear values (`SUTRA_AUDIT_REDACTION`). See [Turning redaction off for a while](../building/recording-audit-points.md#turning-redaction-off-for-a-while). |
+| `sutra.audit.redaction.off-until` / `.off-reason` | — (required with `off`) | The instant the window ends (RFC 3339 with an offset, at most 7 days ahead), and why it was opened (1 to 500 characters). |
+| `sutra.audit.redaction.deployments` | all | The deployments the window covers: a comma-separated list of ids or `tenant/module/version`. |
+| `sutra.admin.auth.*` / `sutra.admin.oidc.*` | fail-closed | The `/admin/*` gate, which also covers `GET /sutra/instances`, `GET /sutra/instances/{id}` and, from 0.9.4, `POST /sutra/instances/{id}/cancel` and `GET /sutra/deployments/{id}/open-work` once either is configured (those stay open when admin auth is off): static key/secret (`auth.*`) or OIDC bearer-JWT (`oidc.*`); unconfigured ⇒ `/admin/*` is 503, never open; dev bypass only via the explicit `sutra.admin.oidc.dev-disabled=true`. |
 
-Audit is declared in the BPMN (`<q:audit>`), and these keys say where it goes. Every event is made
-durable in the spool before its step commits, then shipped to each configured store. Audit never
-shares the engine's database. See [Upgrading to 0.9](upgrading-0-9.md) and [Recording audit
+Audit is declared in the BPMN (`<q:audit>`), and these keys say where it goes. A step's
+records become durable with the step, in the engine's database (from 0.9.4) or in the spool, and are
+then shipped to each configured store; none is kept in the engine's database. See [Upgrading to 0.9](upgrading-0-9.md) and [Recording audit
 points](../building/recording-audit-points.md).
 
 See [Logging and audit](logging.md).
@@ -343,6 +361,9 @@ is opt-in, never opt-out, and Sutra itself collects nothing regardless: see
 [No telemetry, no phone-home](../architecture/observability.md#no-telemetry-no-phone-home) for the
 exact guarantee, and [Observability](../architecture/observability.md) for what each signal
 actually carries once you do turn export on.
+
+Where several engines run in one process, the metrics of every engine after the first carry the
+attribute `engine.number`. See [Several engines in one process](several-engines-one-process.md).
 
 ## Secrets — never literal values
 

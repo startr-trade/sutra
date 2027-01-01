@@ -25,6 +25,8 @@ fn container_port() -> u16 {
         std::thread::spawn(|| {
             let container = Postgres::default()
                 .with_tag("16-alpine")
+                // Parallel maintenance of a large table takes more than Docker's 64 MB.
+                .with_shm_size(1 << 30)
                 .start()
                 .expect("start postgres:16-alpine (docker required)");
             sutra_testkit::reap_on_exit(container.id());
@@ -35,6 +37,17 @@ fn container_port() -> u16 {
         .expect("container bootstrap thread")
     });
     *port
+}
+
+/// The suite container's id, for tests that run the server's own tools in it.
+pub fn container_id() -> String {
+    container_port();
+    CONTAINER
+        .get()
+        .expect("the container runs")
+        .0
+        .id()
+        .to_owned()
 }
 
 fn admin_url() -> String {
@@ -125,6 +138,12 @@ pub async fn fresh_pool_named() -> (PgPool, String) {
 /// Creates a fresh database migrated with the AUDIT family only (V200–V299), as a separate audit
 /// database is, and returns a pool on it.
 pub async fn fresh_audit_pool() -> PgPool {
+    fresh_audit_pool_below(i64::MAX).await
+}
+
+/// Like [`fresh_audit_pool`], with only the audit scripts below `version` applied: a database as an
+/// earlier release left it. [`apply_audit_migrations`] then brings it up to date.
+pub async fn fresh_audit_pool_below(version: i64) -> PgPool {
     let admin = PgPoolOptions::new()
         .max_connections(1)
         .connect(&admin_url())
@@ -142,19 +161,29 @@ pub async fn fresh_audit_pool() -> PgPool {
         .connect(&db_url(&db))
         .await
         .expect("test db connect");
+    apply_audit_migrations(&pool, version).await;
+    pool
+}
+
+/// Applies the audit scripts below `version` that `pool`'s database has not recorded.
+pub async fn apply_audit_migrations(pool: &PgPool, version: i64) {
+    apply_audit_migrations_where(pool, |found| found < version).await;
+}
+
+/// Applies the audit scripts `wanted` answers true for that `pool`'s database has not recorded.
+pub async fn apply_audit_migrations_where(pool: &PgPool, wanted: impl Fn(i64) -> bool) {
     let roots = all_migration_roots();
     let refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
-    let scripts = sutra_persistence::migrate::collect_family(
+    let mut scripts = sutra_persistence::migrate::collect_family(
         &refs,
         sutra_persistence::migrate::MigrationFamily::Audit,
     )
     .expect("collect the audit family");
+    scripts.retain(|s| wanted(s.version));
     let mut conn = pool.acquire().await.expect("acquire for migration");
     apply_migrations(&mut conn, &scripts)
         .await
         .expect("apply audit migrations");
-    drop(conn);
-    pool
 }
 
 /// Creates a per-test unique `NOBYPASSRLS` application role (roles are cluster-scoped, so

@@ -85,6 +85,8 @@ pub const METRIC_AUDIT_TRANSPORT_DROPPED: &str = "sutra.audit.transport.dropped"
 
 /// Enqueue-to-delivery lag of each delivered outbox row, in milliseconds, by [`ATTR_SCHEME`].
 pub const METRIC_OUTBOX_DELIVERY_LAG: &str = "sutra.outbox.delivery.lag";
+/// Instances a running pass has held for longer than the claim timeout.
+pub const METRIC_INSTANCE_CLAIMS_OVERDUE: &str = "sutra.instance.claims_overdue";
 /// Outbox sends in progress right now.
 pub const METRIC_OUTBOX_IN_FLIGHT: &str = "sutra.outbox.in-flight";
 /// Outbox rows held in memory right now, in flight or queued for delivery.
@@ -136,6 +138,8 @@ pub const ATTR_MODULE: &str = "module";
 pub const ATTR_VERSION: &str = "version";
 /// The shard-lane index dimension on every `sutra.engine.shard.*` meter.
 pub const ATTR_SHARD: &str = "shard";
+/// Which engine of its process a figure is from; the first engine's figures carry none.
+pub const ATTR_ENGINE_NUMBER: &str = "engine.number";
 /// The destination URI scheme of an outbox delivery (`http`, `amqp`, …) — never the destination.
 pub const ATTR_SCHEME: &str = "scheme";
 /// The `sutra.engine.shard.claim-bounces` split dimension: `relay` | `timer`.

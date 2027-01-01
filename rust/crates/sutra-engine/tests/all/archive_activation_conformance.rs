@@ -282,6 +282,10 @@ pub(crate) fn archive_engine_config(
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: sutra_engine::config::BootSettings {
+            migration_roots: Some(crate::outbox_e2e::shipped_migration_roots()),
+            ..Default::default()
+        },
     }
 }
 
@@ -770,12 +774,6 @@ pub(crate) async fn boot_db_engine_with_pools(
     datasource_url: String,
     datasource_pools: sutra_engine::config::DatasourcePools,
 ) -> RunningEngine {
-    // The db source reads `deployment_archive` at boot — that table is the `deploy` migration
-    // family, so the engine must see the FULL shipped root list (same value every IT writes).
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     serve(EngineConfig {
         deployment_source: DeploymentSourceKind::Db,
         crypto_master_key: None,
@@ -811,6 +809,12 @@ pub(crate) async fn boot_db_engine_with_pools(
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: sutra_engine::config::BootSettings {
+            // The db source reads `deployment_archive` at boot — that table is the `deploy`
+            // migration family, so the engine must see the FULL shipped root list.
+            migration_roots: Some(crate::outbox_e2e::shipped_migration_roots()),
+            ..Default::default()
+        },
     })
     .await
     .expect("engine boots on the db deployment source")

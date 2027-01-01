@@ -91,7 +91,11 @@ fn fixture(root: &Path) -> PathBuf {
         "legacy.bpmn",
         &bpmn("legacy", "shared"),
     );
-    write(&root.join("app"), "bpmn/aux.bpmn", &bpmn("aux", "app"));
+    write(
+        &root.join("app"),
+        "bpmn/helper.bpmn",
+        &bpmn("helper", "app"),
+    );
     // The environment: its own copy of solo wins, and legacy is dropped.
     write(
         &root.join("envs/dev"),
@@ -120,7 +124,7 @@ fn hand_merged(root: &Path) -> PathBuf {
     let dir = root.join("merged/customer-a.dev");
     write(&dir, "package.yaml", GENERATED_PACKAGE_YAML);
     write(&dir, "bpmn/solo.bpmn", &bpmn("solo", "dev"));
-    write(&dir, "bpmn/aux.bpmn", &bpmn("aux", "app"));
+    write(&dir, "bpmn/helper.bpmn", &bpmn("helper", "app"));
     dir
 }
 
@@ -223,7 +227,10 @@ fn resolution_order_later_layers_win_and_lint_prints_the_stack() {
     let manifest = fixture(&root);
     let (archive, _) = seal(manifest.clone(), Vec::new());
     assert_eq!(process_layer(&archive, "solo.bpmn").as_deref(), Some("dev"));
-    assert_eq!(process_layer(&archive, "aux.bpmn").as_deref(), Some("app"));
+    assert_eq!(
+        process_layer(&archive, "helper.bpmn").as_deref(),
+        Some("app")
+    );
 
     let (code, out, err) = lint_out(manifest, Vec::new(), None);
     assert_eq!(code, exit::OK, "out: {out} err: {err}");

@@ -125,7 +125,7 @@ fe2o3-amqp = { workspace = true }
 testcontainers = { workspace = true }
 # `mysql` backs the datastore driver-dispatch lib test (assembly.rs); `postgres` + `kafka`
 # come from the workspace default. Dev-only — the binary is unaffected.
-testcontainers-modules = { workspace = true, features = ["mysql"] }
+testcontainers-modules = { workspace = true, features = ["mariadb", "mssql_server", "mysql"] }
 # Raw ZIP entry access for the archive-tampering conformance fixtures.
 zip = { workspace = true }
 # In-process OTLP gRPC receiver for the telemetry integration test.

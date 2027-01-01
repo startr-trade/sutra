@@ -9,6 +9,12 @@ mod support;
 mod async_lane_loop_test;
 #[path = "all/audit_files.rs"]
 mod audit_files;
+#[path = "all/audit_hand_over.rs"]
+mod audit_hand_over;
+#[path = "all/audit_point_listener.rs"]
+mod audit_point_listener;
+#[path = "all/audit_points.rs"]
+mod audit_points;
 #[path = "all/audit_shipper.rs"]
 mod audit_shipper;
 #[path = "all/audit_spool.rs"]

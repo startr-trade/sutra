@@ -767,3 +767,573 @@ fn an_uncoded_store_error_has_no_code() {
     assert_eq!(StoreError::new("connection reset").code(), None);
     assert_eq!(refused().code(), Some(CHECKSUM_CODE));
 }
+
+// ---- scopes inside a transaction join its store transaction ----------------------------------
+
+/// `InS -> <path> -> InE` with the ids of the two ends prefixed by `p`.
+fn scope(p: &str, body: &str, path: &[&str]) -> String {
+    let (from, to) = (format!("{p}S"), format!("{p}E"));
+    let mut ids = vec![from.as_str()];
+    ids.extend_from_slice(path);
+    ids.push(&to);
+    format!("{}{body}{}{}", start(&from), end(&to), seq(&ids))
+}
+
+/// Every shape that puts a write to `k` into a scope nested in a transaction: the element with
+/// id `Step`, and the further processes it needs.
+fn nested_writes() -> Vec<(&'static str, String, String)> {
+    let write = || write_task("Write", "1", "");
+    let sub = |id: &str, p: &str, body: &str, path: &[&str]| {
+        element("subProcess", id, &scope(p, body, path))
+    };
+    let looped = format!(
+        "<bpmn:multiInstanceLoopCharacteristics><bpmn:loopCardinality>2</bpmn:loopCardinality></bpmn:multiInstanceLoopCharacteristics>{}",
+        scope("In", &write(), &["Write"])
+    );
+    vec![
+        (
+            "sub-process",
+            sub("Step", "In", &write(), &["Write"]),
+            String::new(),
+        ),
+        (
+            "sub-process of a sub-process",
+            sub(
+                "Step",
+                "In",
+                &sub("Deep", "Deep", &write(), &["Write"]),
+                &["Deep"],
+            ),
+            String::new(),
+        ),
+        (
+            "called process",
+            r#"<bpmn:callActivity id="Step" calledElement="callee"/>"#.to_string(),
+            process_xml(
+                "callee",
+                &format!(
+                    r#"<bpmn:dataStore id="accounts" name="accounts"/>{}"#,
+                    scope("In", &write(), &["Write"])
+                ),
+            ),
+        ),
+        (
+            "looped sub-process",
+            element("subProcess", "Step", &looped),
+            String::new(),
+        ),
+        (
+            "nested transaction",
+            element("transaction", "Step", &scope("In", &write(), &["Write"])),
+            String::new(),
+        ),
+        (
+            "ad-hoc",
+            element("adHocSubProcess", "Step", &write()),
+            String::new(),
+        ),
+    ]
+}
+
+/// A process whose transaction `Tx` is `TxS -> <body path> -> <last>`, with `boundaries` on it.
+fn in_transaction(body: &str, path: &[&str], boundaries: &str, others: &str) -> String {
+    let mut ids = vec!["TxS"];
+    ids.extend_from_slice(path);
+    definitions(&format!(
+        r#"<bpmn:process id="p1">
+             <bpmn:dataStore id="accounts" name="accounts"/>
+             {}<bpmn:transaction id="Tx">{}{body}{}</bpmn:transaction>
+             {boundaries}{}{}
+           </bpmn:process>{others}"#,
+        start("S"),
+        start("TxS"),
+        seq(&ids),
+        end("E"),
+        seq(&["S", "Tx", "E"])
+    ))
+}
+
+fn on_transaction(definition: &str) -> String {
+    format!(
+        "{}{}{}",
+        boundary("BX", "Tx", definition),
+        end("Left"),
+        flow("BX", "Left")
+    )
+}
+
+async fn assert_left_with_an_untouched_store(cases: Vec<(&str, String)>) {
+    let mut failed = Vec::new();
+    for (case, bpmn) in cases {
+        let harness = harness(&bpmn);
+        let outcome = harness.run().await;
+        let left = matches!(
+            &outcome,
+            Ok(sutra_executor::StatefulExecResult::Completed { visited_nodes, .. })
+                if visited_nodes.contains("Left")
+        );
+        let stored = harness.store.get("k").await.unwrap();
+        if !left || stored.is_some() {
+            failed.push(format!("{case}: stored {stored:?}, {:?}", outcome.err()));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[tokio::test]
+async fn a_cancelled_transaction_rolls_back_every_nested_scope() {
+    let cancel = element("endEvent", "Cancel", CANCEL);
+    let mut cases: Vec<(&str, String)> = nested_writes()
+        .into_iter()
+        .map(|(case, step, others)| {
+            let bpmn = in_transaction(
+                &format!("{step}{cancel}"),
+                &["Step", "Cancel"],
+                &on_transaction(CANCEL),
+                &others,
+            );
+            (case, bpmn)
+        })
+        .collect();
+    let handler = format!(
+        r#"{}<bpmn:subProcess id="Handler" triggeredByEvent="true">
+             <bpmn:startEvent id="HS"><bpmn:errorEventDefinition errorRef="boom"/></bpmn:startEvent>
+             {}{cancel}{}
+           </bpmn:subProcess>{}"#,
+        task("raise"),
+        write_task("Write", "1", ""),
+        seq(&["HS", "Write", "Cancel"]),
+        end("TxE")
+    );
+    cases.push((
+        "event sub-process",
+        in_transaction(
+            &format!("{handler}{}", flow("raise", "TxE")),
+            &["raise"],
+            &on_transaction(CANCEL),
+            "",
+        ),
+    ));
+    assert_left_with_an_untouched_store(cases).await;
+}
+
+#[tokio::test]
+async fn an_error_that_leaves_a_transaction_rolls_back_its_sub_process() {
+    let cases = nested_writes()
+        .into_iter()
+        .map(|(case, step, others)| {
+            let bpmn = in_transaction(
+                &format!(
+                    "{step}{}{}{}",
+                    task("raise"),
+                    end("TxE"),
+                    flow("raise", "TxE")
+                ),
+                &["Step", "raise"],
+                &on_transaction(&error_def("boom")),
+                &others,
+            );
+            (case, bpmn)
+        })
+        .collect();
+    assert_left_with_an_untouched_store(cases).await;
+}
+
+#[tokio::test]
+async fn a_nested_scope_reads_what_its_transaction_wrote() {
+    let sub = element(
+        "subProcess",
+        "Sub",
+        &scope(
+            "In",
+            &format!(
+                "{}{}",
+                read_task("Read", "seen"),
+                write_task("Field", "2", r#"field="b""#)
+            ),
+            &["Read", "Field"],
+        ),
+    );
+    let bpmn = in_transaction(
+        &format!(
+            "{}{sub}{}",
+            write_task("Write", "{a: 1, b: 0}", ""),
+            end("TxE")
+        ),
+        &["Write", "Sub", "TxE"],
+        "",
+        "",
+    );
+    let harness = harness(&bpmn);
+    let (outputs, _) = harness.complete().await;
+    assert_eq!(
+        outputs.get("seen"),
+        Some(&fmap(&[("a", num(1)), ("b", num(0))]))
+    );
+    assert_eq!(
+        harness.store.get("k").await.unwrap(),
+        Some(fmap(&[("a", num(1)), ("b", num(2))]))
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_expectation_holds_across_scopes() {
+    let in_sub = |body: &str, id: &str| element("subProcess", "Sub", &scope("In", body, &[id]));
+    let write = write_task("Write", "2", r#"expect="unchanged""#);
+    let read = read_task("Read", "seen");
+    let cases = [
+        (
+            "read outside, write inside",
+            format!("{read}{}", in_sub(&write, "Write")),
+            ["Read", "Sub"],
+        ),
+        (
+            "read inside, write outside",
+            format!("{}{write}", in_sub(&read, "Read")),
+            ["Sub", "Write"],
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (case, body, path) in cases {
+        let bpmn = in_transaction(
+            &format!("{body}{}", end("TxE")),
+            &[path[0], path[1], "TxE"],
+            "",
+            "",
+        );
+        let harness = harness(&bpmn);
+        harness.store.put("k", num(1)).await.unwrap();
+        let outcome = harness.run().await;
+        let stored = harness.store.get("k").await.unwrap();
+        if outcome.is_err() || stored != Some(num(2)) {
+            failed.push(format!("{case}: stored {stored:?}, {:?}", outcome.err()));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[tokio::test]
+async fn a_transaction_cancelled_inside_an_ad_hoc_follows_its_cancel_boundary() {
+    let transaction = format!(
+        "{}{}{}{}{}{}{}{}",
+        start("TxS"),
+        write_task("Write", "1", ""),
+        task("book"),
+        boundary("BC", "book", COMPENSATE),
+        task("undo"),
+        flow("BC", "undo"),
+        element("endEvent", "Cancel", CANCEL),
+        seq(&["TxS", "Write", "book", "Cancel"])
+    );
+    let ad_hoc = format!(
+        "{}{}{}{}{}",
+        element("transaction", "Tx", &transaction),
+        boundary("BX", "Tx", CANCEL),
+        task("cancelled"),
+        flow("BX", "cancelled"),
+        task("next")
+    );
+    let bpmn = definitions(&process_xml(
+        "p1",
+        &format!(
+            r#"<bpmn:dataStore id="accounts" name="accounts"/>{}{}{}{}"#,
+            start("S"),
+            element("adHocSubProcess", "Ah", &ad_hoc),
+            end("E"),
+            seq(&["S", "Ah", "E"])
+        ),
+    ));
+    let harness = harness(&bpmn);
+    harness.complete().await;
+    assert_eq!(harness.ran(), ["book", "undo", "cancelled", "next"]);
+    assert_eq!(harness.store.get("k").await.unwrap(), None);
+}
+
+/// A transaction that runs `inner` and is cancelled, leaving through its cancel boundary to
+/// `after`.
+fn cancelled_inside(id: &str, inner: &str, path: &[&str], after: &str) -> String {
+    let cancel = format!("{id}Cancel");
+    let mut ids = path.to_vec();
+    ids.push(&cancel);
+    format!(
+        r#"<bpmn:transaction id="{id}">{}{inner}{}{}</bpmn:transaction>{}{}"#,
+        start(&format!("{id}S")),
+        element("endEvent", &cancel, CANCEL),
+        seq(&[&[format!("{id}S").as_str()], ids.as_slice()].concat()),
+        boundary(&format!("B{id}"), id, CANCEL),
+        flow(&format!("B{id}"), after)
+    )
+}
+
+#[tokio::test]
+async fn a_cancelled_nested_transaction_keeps_the_outer_writes() {
+    let outer = |key: &str, id: &str, value: &str| {
+        write_task(id, value, "").replace("'k'", &format!("'{key}'"))
+    };
+    let nested = cancelled_inside(
+        "Nested",
+        &format!(
+            "{}{}",
+            outer("first", "Over", "9"),
+            outer("inner", "Inner", "2")
+        ),
+        &["Over", "Inner"],
+        "Last",
+    );
+    let body = format!(
+        "{}{nested}{}{}",
+        outer("first", "First", "1"),
+        outer("last", "Last", "3"),
+        end("TxE")
+    );
+    let bpmn = in_transaction(
+        &format!("{body}{}", flow("Last", "TxE")),
+        &["First", "Nested"],
+        "",
+        "",
+    );
+    let harness = harness(&bpmn);
+    harness.complete().await;
+    assert_eq!(harness.store.get("first").await.unwrap(), Some(num(1)));
+    assert_eq!(harness.store.get("inner").await.unwrap(), None);
+    assert_eq!(harness.store.get("last").await.unwrap(), Some(num(3)));
+}
+
+#[tokio::test]
+async fn a_revision_read_in_a_rolled_back_transaction_is_forgotten() {
+    // The outer transaction reads `k`; the inner one writes it, reads its own write and is
+    // cancelled. The later `expect="unchanged"` write must expect the revision read before.
+    let inner = format!(
+        "{}{}",
+        write_task("Change", "5", ""),
+        read_task("Again", "again")
+    );
+    let nested = cancelled_inside("Nested", &inner, &["Change", "Again"], "Keep");
+    let body = format!(
+        "{}{nested}{}{}",
+        read_task("Read", "seen"),
+        write_task("Keep", "7", r#"expect="unchanged""#),
+        end("TxE")
+    );
+    let bpmn = in_transaction(
+        &format!("{body}{}", flow("Keep", "TxE")),
+        &["Read", "Nested"],
+        "",
+        "",
+    );
+    let harness = harness(&bpmn);
+    harness.store.put("k", num(1)).await.unwrap();
+    let outcome = harness.run().await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(harness.store.get("k").await.unwrap(), Some(num(7)));
+}
+
+// ---- what a failure says about protected values ------------------------------------------------
+
+/// A read keyed on a member of a variable declared sensitive.
+const SENSITIVE_KEY_BPMN: &str = r#"<?xml version="1.0"?>
+    <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                      xmlns:q="urn:sutra:q:1.0">
+      <bpmn:process id="lookup">
+        <bpmn:extensionElements>
+          <q:variables><q:variable name="customer" type="object" sensitive="true"/></q:variables>
+        </bpmn:extensionElements>
+        <bpmn:dataStore id="accounts" name="accounts"/>
+        <bpmn:dataObject id="doRow" name="row"/>
+        <bpmn:dataStoreReference id="read" dataStoreRef="accounts">
+          <bpmn:extensionElements><q:store key="customer.nationalId"/></bpmn:extensionElements>
+        </bpmn:dataStoreReference>
+        <bpmn:startEvent id="S"/>
+        <bpmn:serviceTask id="Load">
+          <bpmn:dataInputAssociation>
+            <bpmn:sourceRef>read</bpmn:sourceRef>
+            <bpmn:targetRef>doRow</bpmn:targetRef>
+          </bpmn:dataInputAssociation>
+        </bpmn:serviceTask>
+        <bpmn:endEvent id="E"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Load"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="Load" targetRef="E"/>
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+#[derive(Default)]
+struct FailureTexts(RefCell<Vec<String>>);
+
+impl sutra_executor::listener::ExecutionListener for FailureTexts {
+    fn on_instance_failed(
+        &self,
+        _event: &sutra_executor::listener::InstanceEvent,
+        diagnostic: &sutra_bpmn::SutraError,
+    ) {
+        self.0.borrow_mut().push(diagnostic.to_string());
+    }
+}
+
+#[tokio::test]
+async fn a_failure_text_does_not_show_a_sensitive_key() {
+    let process = proc(SENSITIVE_KEY_BPMN, "lookup");
+    let store: Rc<dyn DataStore> = Rc::new(RefusedStore);
+    let heard = Rc::new(FailureTexts::default());
+    let e = TokenExecutor::builder(TaskRegistry::new())
+        .with_feel()
+        .with_data_stores(move |_, name| (name == "accounts").then(|| Rc::clone(&store)))
+        .with_listener(Rc::clone(&heard) as Rc<dyn sutra_executor::listener::ExecutionListener>)
+        .build()
+        .execute_sync(
+            &process,
+            vars(&[("customer", fmap(&[("nationalId", string("NID-4471-RAW"))]))]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), CHECKSUM_CODE);
+    assert!(e.message().contains("'accounts'"), "{}", e.message());
+    assert!(!e.message().contains("NID-4471-RAW"), "{}", e.message());
+    assert!(e.message().contains("***REDACTED***"), "{}", e.message());
+    let heard = heard.0.borrow();
+    assert_eq!(heard.len(), 1);
+    assert!(!heard[0].contains("NID-4471-RAW"), "{heard:?}");
+}
+
+/// Calls the lookup above; declares nothing itself.
+const CALLING_BPMN: &str = r#"<?xml version="1.0"?>
+    <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+      <bpmn:process id="caller">
+        <bpmn:startEvent id="S"/>
+        <bpmn:callActivity id="Call" calledElement="lookup"/>
+        <bpmn:endEvent id="E"/>
+        <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Call"/>
+        <bpmn:sequenceFlow id="f2" sourceRef="Call" targetRef="E"/>
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+#[tokio::test]
+async fn a_called_processs_failure_is_masked_with_its_own_variables() {
+    let caller = proc(CALLING_BPMN, "caller");
+    let callee = std::sync::Arc::new(proc(SENSITIVE_KEY_BPMN, "lookup"));
+    let store: Rc<dyn DataStore> = Rc::new(RefusedStore);
+    let e = TokenExecutor::builder(TaskRegistry::new())
+        .with_feel()
+        .with_data_stores(move |_, name| (name == "accounts").then(|| Rc::clone(&store)))
+        .with_process_resolver(move |id| Ok((id == "lookup").then(|| callee.clone())))
+        .build()
+        .execute_sync(
+            &caller,
+            vars(&[("customer", fmap(&[("nationalId", string("NID-4471-RAW"))]))]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), CHECKSUM_CODE);
+    assert!(!e.message().contains("NID-4471-RAW"), "{}", e.message());
+}
+
+// ---- what a redaction-off window shows -----------------------------------------------------------
+
+/// The lookup above, audited with its payload, its key declared as a correlation alias.
+fn audited_lookup() -> sutra_bpmn::model::ProcessDefinition {
+    let bpmn = SENSITIVE_KEY_BPMN
+        .replace(
+            "<bpmn:extensionElements>\n          <q:variables>",
+            "<bpmn:extensionElements>\n          <q:audit capture=\"payload\" events=\"all\"/>\n          <q:variables>",
+        )
+        .replace(
+            r#"<bpmn:startEvent id="S"/>"#,
+            r#"<bpmn:startEvent id="S"><bpmn:extensionElements><q:alias name="holder" expression="customer.nationalId"/></bpmn:extensionElements></bpmn:startEvent>"#,
+        );
+    proc(&bpmn, "lookup")
+}
+
+#[derive(Default)]
+struct Recorded {
+    instances: RefCell<Vec<sutra_executor::listener::InstanceEvent>>,
+    tokens: RefCell<Vec<sutra_executor::listener::TokenEvent>>,
+}
+
+impl sutra_executor::listener::ExecutionListener for Recorded {
+    fn on_instance_started(&self, event: &sutra_executor::listener::InstanceEvent) {
+        self.instances.borrow_mut().push(event.clone());
+    }
+    fn on_instance_failed(
+        &self,
+        event: &sutra_executor::listener::InstanceEvent,
+        _diagnostic: &sutra_bpmn::SutraError,
+    ) {
+        self.instances.borrow_mut().push(event.clone());
+    }
+    fn on_token_entered(&self, event: &sutra_executor::listener::TokenEvent) {
+        self.tokens.borrow_mut().push(event.clone());
+    }
+}
+
+async fn run_audited_lookup(open_for: &'static str) -> (Recorded, sutra_executor::ExecError) {
+    let process = audited_lookup();
+    let store: Rc<dyn DataStore> = Rc::new(RefusedStore);
+    let heard = Rc::new(Recorded::default());
+    let e = TokenExecutor::builder(TaskRegistry::new())
+        .with_feel()
+        .with_data_stores(move |_, name| (name == "accounts").then(|| Rc::clone(&store)))
+        .with_listener(Rc::clone(&heard) as Rc<dyn sutra_executor::listener::ExecutionListener>)
+        .with_redaction_window(Rc::new(move |deployment, _| {
+            (deployment.value() == open_for).then(|| "2030-01-01T00:00:00Z".to_string())
+        }))
+        .build()
+        .execute_sync(
+            &process,
+            vars(&[("customer", fmap(&[("nationalId", string("NID-4471-RAW"))]))]),
+        )
+        .await
+        .unwrap_err();
+    let heard = Rc::try_unwrap(heard).ok().expect("the executor is gone");
+    (heard, e)
+}
+
+#[tokio::test]
+async fn only_the_clear_member_holds_clear_values() {
+    // `execute_sync` runs under the unresolved deployment id.
+    let (closed, closed_error) = run_audited_lookup("dep-out-of-scope").await;
+    let (open, open_error) = run_audited_lookup("dep-ffffffffffffffffffffffff").await;
+
+    // What every other listener, the answer and the log read does not change.
+    assert_eq!(closed_error.message(), open_error.message());
+    assert!(!format!("{open_error:?}").contains("NID-4471-RAW"));
+    let closed_instances = closed.instances.borrow();
+    let open_instances = open.instances.borrow();
+    let closed_tokens = closed.tokens.borrow();
+    let open_tokens = open.tokens.borrow();
+    assert_eq!(closed_instances.len(), open_instances.len());
+    assert_eq!(closed_tokens.len(), open_tokens.len());
+    for (closed, open) in closed_instances.iter().zip(open_instances.iter()) {
+        assert!(closed.clear.is_none());
+        assert_eq!(closed.correlation, open.correlation);
+        assert_eq!(closed.masked, open.masked);
+        assert!(!format!("{open:?}").contains("NID-4471-RAW"), "{open:?}");
+    }
+    for (closed, open) in closed_tokens.iter().zip(open_tokens.iter()) {
+        assert!(closed.clear.is_none());
+        assert_eq!(closed.correlation, open.correlation);
+        assert_eq!(closed.payload_json, open.payload_json);
+        assert_eq!(closed.masked, open.masked);
+    }
+
+    let entered = open_tokens[0].clear.as_ref().expect("a clear entry");
+    assert_eq!(entered.correlation["holder"], "NID-4471-RAW");
+    assert!(entered
+        .payload_json
+        .as_ref()
+        .is_some_and(|p| p.contains("NID-4471-RAW")));
+    assert!(open_tokens[0]
+        .payload_json
+        .as_ref()
+        .is_some_and(|p| !p.contains("NID-4471-RAW")));
+    let failed = open_instances.last().expect("the failed event");
+    let failure = failed
+        .clear
+        .as_ref()
+        .and_then(|clear| clear.failure.as_ref())
+        .expect("a clear failure");
+    assert!(
+        failure.text().contains("NID-4471-RAW"),
+        "{}",
+        failure.text()
+    );
+    assert!(!failure.codes.is_empty());
+}

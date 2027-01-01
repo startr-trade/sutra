@@ -13,6 +13,8 @@ use sutra_formats as _;
 mod archive_negative;
 #[path = "all/codec_identity_test.rs"]
 mod codec_identity_test;
+#[path = "all/lint_audit_point_test.rs"]
+mod lint_audit_point_test;
 #[path = "all/lint_broadcast_dedup_test.rs"]
 mod lint_broadcast_dedup_test;
 #[path = "all/lint_channel_call_alias_test.rs"]
@@ -33,6 +35,8 @@ mod lint_queue_dedup_test;
 mod lint_raw_body_test;
 #[path = "all/lint_receipt_attribute_test.rs"]
 mod lint_receipt_attribute_test;
+#[path = "all/lint_redactor_test.rs"]
+mod lint_redactor_test;
 #[path = "all/lint_relay_channel_test.rs"]
 mod lint_relay_channel_test;
 #[path = "all/lint_reply_head_test.rs"]

@@ -6,6 +6,7 @@
 //! - a broker restart leaves the pooled connections dead: the next send reconnects by itself and
 //!   nothing accepted is lost;
 //! - the drain closes the pooled connections, and a send after it still delivers;
+//! - the stop of one engine leaves the pooled connections of another's sinks;
 //! - the benchmark: the same messages sent one connection per send (what the sink did before it
 //!   pooled) and on the pool, sequentially and eight at a time.
 
@@ -19,7 +20,7 @@ use fe2o3_amqp::types::primitives::{SimpleValue, Symbol, Value};
 use fe2o3_amqp::{Connection, Receiver, Sender, Session};
 use sutra_channels::sink::{MessageSink, OutboundMessage, SendOutcome};
 use sutra_testkit::broker_tls::unique_token;
-use sutra_transport_amqp::AmqpMessageSink;
+use sutra_transport_amqp::{AmqpChannels, AmqpMessageSink};
 
 // ---- the broker ----------------------------------------------------------------------------
 
@@ -325,6 +326,49 @@ async fn the_drain_closes_the_pooled_connections_and_a_later_send_still_delivers
         "after the drain nothing is pooled"
     );
     assert_each_once(&drain_queue(broker.port, &queue).await, &keys);
+}
+
+#[ignore = "docker"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_of_one_engine_leaves_the_connections_of_another() {
+    let broker = shared();
+    let queues = [unique_token("stop-a"), unique_token("stop-b")];
+    let first = AmqpMessageSink::new(None, None);
+    let second = AmqpMessageSink::new(None, None);
+    let keys = [
+        unique_token("e1-"),
+        unique_token("e2-"),
+        unique_token("e3-"),
+    ];
+    expect_delivered(
+        first
+            .send(&message(&broker.destination(&queues[0]), &keys[0]))
+            .await,
+    );
+    expect_delivered(
+        second
+            .send(&message(&broker.destination(&queues[1]), &keys[1]))
+            .await,
+    );
+
+    // The stop of the first engine: its transport drains, then its own sink.
+    AmqpChannels::default().drain().await;
+    MessageSink::drain(&first).await;
+    assert_eq!(first.idle_connections(), 0, "its own are closed");
+
+    assert_eq!(
+        second.idle_connections(),
+        1,
+        "the other engine keeps its pooled connection"
+    );
+    expect_delivered(
+        second
+            .send(&message(&broker.destination(&queues[1]), &keys[2]))
+            .await,
+    );
+    assert_eq!(second.connections_opened(), 1, "no second connection");
+    assert_each_once(&drain_queue(broker.port, &queues[0]).await, &keys[..1]);
+    assert_each_once(&drain_queue(broker.port, &queues[1]).await, &keys[1..]);
 }
 
 // ---- benchmark -----------------------------------------------------------------------------

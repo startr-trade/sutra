@@ -17,6 +17,7 @@ const PACKAGE_YAML: &str = "labels:\n  \"tenant\": \"t1\"\n  \"module\": \"demo\
 const NOT_FLAT: &str = "SUTRA.CONFIG.DATASTORE.STRUCTURE_NOT_FLAT";
 const COLUMN_MISSING: &str = "SUTRA.CONFIG.DATASTORE.COLUMN_MISSING";
 const TYPE_MISMATCH: &str = "SUTRA.CONFIG.DATASTORE.COLUMN_TYPE_MISMATCH";
+const NOT_NULLABLE: &str = "SUTRA.CONFIG.DATASTORE.COLUMN_NOT_NULLABLE";
 const KEY_MISMATCH: &str = "SUTRA.CONFIG.DATASTORE.KEY_MISMATCH";
 const NAME_INVALID: &str = "SUTRA.CONFIG.DATASTORE.COLUMN_NAME_INVALID";
 const UNVERIFIABLE: &str = "SUTRA.CONFIG.DATASTORE.DDL_UNVERIFIABLE";
@@ -441,6 +442,99 @@ fn column_type_mismatch_fires_on_a_column_that_cannot_hold_the_declared_range() 
         assert!(messages[0].contains(expected), "{label}: {}", messages[0]);
     }
     assert!(!fires(&Package::base().lint(), TYPE_MISMATCH));
+}
+
+/// A DEFAULT does not make room for an absent value: a write binds every column.
+#[test]
+fn an_optional_member_over_a_not_null_column_with_a_default_is_refused() {
+    let sql = PG_MIGRATION.replace(
+        "note        VARCHAR(140),",
+        "note        VARCHAR(140) NOT NULL DEFAULT '',",
+    );
+    assert_ne!(sql, PG_MIGRATION);
+    let report = Package::base().migration(&sql).lint();
+    let messages = of_code(&report, NOT_NULLABLE);
+    assert_eq!(messages.len(), 1, "{report:#?}");
+    assert!(messages[0].contains("is optional"), "{}", messages[0]);
+    assert!(messages[0].contains("drop NOT NULL") || messages[0].contains("Drop NOT NULL"));
+    assert!(
+        !messages[0].contains("give it a DEFAULT"),
+        "{}",
+        messages[0]
+    );
+    assert!(error_codes(&report).contains(&NOT_NULLABLE), "{report:#?}");
+    assert!(!fires(&report, TYPE_MISMATCH), "{report:#?}");
+}
+
+/// Lint and the store's first-use check give one answer for every mix of optional or required
+/// member, nullable or NOT NULL column, with or without a DEFAULT.
+#[test]
+fn lint_and_the_store_agree_on_nullability() {
+    use sutra_datastore::{ActualColumn, NamingRules, ProjectedStore, Projection};
+
+    for optional in [false, true] {
+        for nullable in [false, true] {
+            for has_default in [false, true] {
+                let case =
+                    format!("optional {optional}, nullable {nullable}, default {has_default}");
+                let occurs = if optional { r#" minOccurs="0""# } else { "" };
+                let fields = BASE_FIELDS.replace(r#" minOccurs="0""#, occurs);
+                let mut column = "note        VARCHAR(140)".to_string();
+                if !nullable {
+                    column.push_str(" NOT NULL");
+                }
+                if has_default {
+                    column.push_str(" DEFAULT ''");
+                }
+                column.push(',');
+                let sql = PG_MIGRATION.replace("note        VARCHAR(140),", &column);
+                let report = Package::base().fields(&fields, "").migration(&sql).lint();
+                let lint_refuses = fires(&report, TYPE_MISMATCH) || fires(&report, NOT_NULLABLE);
+
+                let source = xsd(&fields, "");
+                let set = sutra_xsd::SchemaSet::compile(&[source.as_bytes()]).expect("compiles");
+                let declared = set
+                    .schemas()
+                    .iter()
+                    .find_map(|schema| schema.fields_of("AccountRecord"))
+                    .expect("declared");
+                let projection = Projection::derive(
+                    "AccountRecord",
+                    &declared,
+                    &Default::default(),
+                    NamingRules::default(),
+                )
+                .expect("flat");
+                let actual: Vec<ActualColumn> = [
+                    "store_key",
+                    "rev",
+                    "updated_at",
+                    "account_id",
+                    "balance",
+                    "opened_at",
+                    "active",
+                ]
+                .iter()
+                .map(|name| ActualColumn {
+                    name: name.to_string(),
+                    nullable: false,
+                    has_default: false,
+                })
+                .chain([ActualColumn {
+                    name: "note".to_string(),
+                    nullable,
+                    has_default,
+                }])
+                .collect();
+                let store =
+                    ProjectedStore::new("accounts", "accounts", projection).expect("projectable");
+                let verify_refuses = store.verify(&actual).is_err();
+
+                assert_eq!(lint_refuses, verify_refuses, "{case}: {report:#?}");
+                assert_eq!(lint_refuses, optional && !nullable, "{case}: {report:#?}");
+            }
+        }
+    }
 }
 
 /// §4.3 — the row's identity is the STORE KEY, never a declared field: a table with no key, or
@@ -889,6 +983,10 @@ fn the_shared_codes_are_string_identical_to_the_projection_s() {
     assert_eq!(
         sutra_loader::error::codes::CONFIG_DATASTORE_COLUMN_TYPE_MISMATCH,
         TYPE_MISMATCH
+    );
+    assert_eq!(
+        sutra_loader::error::codes::CONFIG_DATASTORE_COLUMN_NOT_NULLABLE,
+        NOT_NULLABLE
     );
     assert_eq!(
         sutra_loader::error::codes::CONFIG_DATASTORE_KEY_MISMATCH,

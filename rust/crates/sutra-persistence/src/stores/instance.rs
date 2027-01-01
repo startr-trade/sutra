@@ -1,7 +1,8 @@
 //! Instance store — the engine's recovery substrate (`instance_state`, V401–V404).
 //!
 //! Semantics: UPSERT persist keyed by
-//! `(deployment_id, instance_id)`, row-locking `load_for_update` for replica safety, the
+//! `(deployment_id, instance_id)`, the conditional step write
+//! ([`PgInstanceStore::write_step_snapshot_in`]), row-locking `load_for_update` for replica safety, the
 //! claim/heartbeat/release/sweep quartet (claim = CAS on "unowned OR already mine";
 //! heartbeat returning 0 rows means "swept — abandon"; release is the owner-scoped
 //! hand-back at the quiescent point; sweep clears claims whose heartbeat lapsed).
@@ -29,10 +30,12 @@
 //! release can never steal a claim a successor legitimately re-took.
 
 use sqlx::{PgConnection, PgPool};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::scope::begin_deployment_tx;
-use crate::snapshot::InstanceSnapshot;
+use crate::snapshot::{InstanceSnapshot, STATUS_COMPLETED, STATUS_TERMINATED};
+use crate::step::StepInstanceRow;
 use crate::{DeploymentId, PersistenceError, Result};
 
 /// One persisted instance row: the id + the opaque snapshot bytes
@@ -192,6 +195,13 @@ pub trait InstanceStore {
     ) -> Result<u64>;
 }
 
+/// The deployments with a finished instance (V406): the engine's role cannot list them from the
+/// table under row-level security.
+const SQL_FINISHED_DEPLOYMENTS: &str =
+    "SELECT id FROM instance_finished_deployments() AS d(id) ORDER BY id";
+
+const SQL_FINISHED_DEPLOYMENT_OF: &str = "SELECT instance_finished_deployment_of($1)";
+
 /// PostgreSQL implementation.
 #[derive(Debug, Clone)]
 pub struct PgInstanceStore {
@@ -216,6 +226,55 @@ const SQL_SELECT_FOR_UPDATE: &str = "SELECT instance_id, serialised FROM instanc
 const SQL_SELECT_OWNED_FOR_UPDATE: &str =
     "SELECT instance_id, serialised, claim_owner, terminal_at FROM instance_state \
      WHERE deployment_id = $1 AND instance_id = $2 FOR UPDATE";
+
+/// [`SQL_SELECT_OWNED_FOR_UPDATE`] plus `updated_at` and the transaction's id.
+const SQL_SELECT_LIVE_FOR_UPDATE: &str =
+    "SELECT serialised, claim_owner, terminal_at, updated_at, pg_current_xact_id()::text \
+     FROM instance_state WHERE deployment_id = $1 AND instance_id = $2 FOR UPDATE";
+
+/// Why a conditional write of the instance row matched nothing.
+const SQL_SELECT_REFUSED: &str = "SELECT serialised, claim_owner, terminal_at FROM instance_state \
+     WHERE deployment_id = $1 AND instance_id = $2";
+
+/// The first park. A row that is there already is left as it is.
+const SQL_STEP_INSERT: &str = "INSERT INTO instance_state \
+     (deployment_id, instance_id, serialised, updated_at) \
+     VALUES ($1, $2, $3, CURRENT_TIMESTAMP) \
+     ON CONFLICT (deployment_id, instance_id) DO NOTHING RETURNING pg_current_xact_id()::text";
+
+/// A later step: live, and claimed by the step's owner, or by nobody and unchanged since the pass
+/// read it (a null `$5` matches nothing). The claim is released with the write.
+const SQL_STEP_UPDATE: &str = "UPDATE instance_state SET \
+       serialised = $3, updated_at = CURRENT_TIMESTAMP, \
+       claim_owner = NULL, claimed_at = NULL, last_heartbeat_at = NULL \
+     WHERE deployment_id = $1 AND instance_id = $2 AND terminal_at IS NULL \
+       AND (claim_owner = $4 OR (claim_owner IS NULL AND updated_at = $5)) \
+     RETURNING pg_current_xact_id()::text";
+
+/// [`SQL_HEARTBEAT`] on a row nobody has locked: a row its step is just committing is left alone.
+const SQL_HEARTBEAT_HELD: &str = "UPDATE instance_state SET last_heartbeat_at = now() \
+     WHERE deployment_id = $1 AND instance_id = $2 AND claim_owner = $3 \
+       AND instance_id IN (SELECT instance_id FROM instance_state \
+         WHERE deployment_id = $1 AND instance_id = $2 AND claim_owner = $3 \
+         FOR UPDATE SKIP LOCKED)";
+
+const SQL_SELECT_HELD: &str = "SELECT claim_owner, terminal_at, updated_at FROM instance_state \
+     WHERE deployment_id = $1 AND instance_id = $2";
+
+/// What one refresh of a claim this process holds found ([`PgInstanceStore::heartbeat_held`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldRefresh {
+    /// The heartbeat was stamped.
+    Stamped,
+    /// Nobody holds the claim and the row is as it was read, so the step can still commit.
+    Unowned,
+    /// The claim is the owner's, and another transaction has the row locked.
+    Busy,
+    /// Another replica holds the claim or has advanced the instance.
+    Lost,
+    /// The instance has ended or is gone.
+    Ended,
+}
 
 const SQL_DELETE: &str = "DELETE FROM instance_state WHERE deployment_id = $1 AND instance_id = $2";
 
@@ -257,6 +316,17 @@ const SQL_MARK_TERMINAL: &str = "UPDATE instance_state SET \
        serialised = $3, terminal_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, \
        claim_owner = NULL, claimed_at = NULL, last_heartbeat_at = NULL \
      WHERE deployment_id = $1 AND instance_id = $2";
+
+/// The nil UUID stands for "from the start": no instance has it.
+const SQL_INSTANCE_IDS_PAGE: &str = "SELECT instance_id FROM instance_state \
+     WHERE deployment_id = $1 \
+       AND instance_id > COALESCE($2, '00000000-0000-0000-0000-000000000000'::uuid) \
+     ORDER BY instance_id LIMIT $3";
+
+const SQL_SUBJECT_INSTANCE_IDS_PAGE: &str = "SELECT DISTINCT instance_id FROM subject_index \
+     WHERE deployment_id = $1 \
+       AND instance_id > COALESCE($2, '00000000-0000-0000-0000-000000000000'::uuid) \
+     ORDER BY instance_id LIMIT $3";
 
 /// The retention purge: drop terminal rows whose retention window has fully elapsed. `<=` so a row
 /// sitting exactly ON the boundary is purged (the window is "kept FOR retention", not "kept for
@@ -433,6 +503,51 @@ impl PgInstanceStore {
         Ok(rows.into_iter().collect())
     }
 
+    /// Up to `limit` instances with a row under `deployment`, finished or not, with an id after
+    /// `after`, in id order.
+    pub async fn instance_ids_page(
+        &self,
+        deployment: &DeploymentId,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<Uuid>> {
+        self.ids_page(SQL_INSTANCE_IDS_PAGE, deployment, after, limit)
+            .await
+    }
+
+    /// [`Self::instance_ids_page`] over the instances of the subject index, which keeps them
+    /// after their rows are purged.
+    pub async fn instance_ids_of_subjects_page(
+        &self,
+        deployment: &DeploymentId,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<Uuid>> {
+        self.ids_page(SQL_SUBJECT_INSTANCE_IDS_PAGE, deployment, after, limit)
+            .await
+    }
+
+    async fn ids_page(
+        &self,
+        sql: &'static str,
+        deployment: &DeploymentId,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<Uuid>> {
+        let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(sql)
+            .bind(deployment.as_str())
+            .bind(after)
+            .bind(limit)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(PersistenceError::db("instance ids page"))?;
+        tx.commit()
+            .await
+            .map_err(PersistenceError::db("instance ids page commit"))?;
+        Ok(ids)
+    }
+
     /// [`Self::purge_terminal`], keeping the rows of `keep` — the instances whose recorded media
     /// could not be deleted yet, which stay retained so the next sweep retries them.
     pub async fn purge_terminal_except(
@@ -456,6 +571,29 @@ impl PgInstanceStore {
         Ok(purged)
     }
 
+    /// Every deployment with a finished instance, live or not, in id order. An entry that is not a
+    /// deployment id cannot be scoped and is left out.
+    pub async fn finished_deployments(&self) -> Result<Vec<DeploymentId>> {
+        let ids: Vec<String> = sqlx::query_scalar(SQL_FINISHED_DEPLOYMENTS)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(PersistenceError::db("instance finished deployments"))?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| DeploymentId::new(id).ok())
+            .collect())
+    }
+
+    /// The deployment that holds the finished instance `id`.
+    pub async fn finished_deployment_of(&self, id: Uuid) -> Result<Option<DeploymentId>> {
+        let found: Option<String> = sqlx::query_scalar(SQL_FINISHED_DEPLOYMENT_OF)
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(PersistenceError::db("instance finished deployment of"))?;
+        Ok(found.and_then(|dep| DeploymentId::new(dep).ok()))
+    }
+
     /// Retain one instance as terminal in its OWN deployment-scoped transaction. Returns rows
     /// updated. An operator cancel does not use it: it ends the instance together with its waits
     /// and aliases ([`crate::step::commit_instance_cancel`]).
@@ -471,6 +609,211 @@ impl PgInstanceStore {
             .await
             .map_err(PersistenceError::db("instance markTerminal commit"))?;
         Ok(marked)
+    }
+
+    /// Write a step's snapshot on the caller's transaction, or fail with
+    /// [`PersistenceError::InstanceEnded`] or [`PersistenceError::ClaimLost`]. Takes the row lock,
+    /// so what the step writes next cannot race a cancel or another replica. Answers the
+    /// transaction's id.
+    pub async fn write_step_snapshot_in(
+        conn: &mut PgConnection,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+        serialised: &[u8],
+        row: &StepInstanceRow,
+    ) -> Result<String> {
+        let query = match row {
+            StepInstanceRow::New => sqlx::query_scalar::<_, String>(SQL_STEP_INSERT)
+                .bind(deployment.as_str())
+                .bind(instance_id)
+                .bind(serialised),
+            StepInstanceRow::Stored {
+                claim_owner,
+                read_at,
+            } => sqlx::query_scalar::<_, String>(SQL_STEP_UPDATE)
+                .bind(deployment.as_str())
+                .bind(instance_id)
+                .bind(serialised)
+                .bind(claim_owner)
+                .bind(*read_at),
+        };
+        let xid = query
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(PersistenceError::db("step instance write"))?;
+        match xid {
+            Some(xid) => Ok(xid),
+            None => Err(Self::refused_step(conn, deployment, instance_id).await),
+        }
+    }
+
+    /// Lock the row of a live instance under the condition of a [`StepInstanceRow::Stored`] step
+    /// and return it with the transaction's id; [`PersistenceError::InstanceEnded`] when it is
+    /// gone, `COMPLETED` or `TERMINATED`, else [`PersistenceError::ClaimLost`]. A `FAILED`
+    /// instance is live, as for a cancel.
+    pub async fn load_live_for_update(
+        conn: &mut PgConnection,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+        claim_owner: &str,
+        read_at: Option<OffsetDateTime>,
+    ) -> Result<(InstanceState, String)> {
+        /// The column tuple [`SQL_SELECT_LIVE_FOR_UPDATE`] selects, IN SELECT ORDER.
+        type LiveColumns = (
+            Vec<u8>,
+            Option<String>,
+            Option<OffsetDateTime>,
+            OffsetDateTime,
+            String,
+        );
+        let row: Option<LiveColumns> = sqlx::query_as(SQL_SELECT_LIVE_FOR_UPDATE)
+            .bind(deployment.as_str())
+            .bind(instance_id)
+            .fetch_optional(conn)
+            .await
+            .map_err(PersistenceError::db("instance loadLiveForUpdate"))?;
+        let ended = |status: Option<String>| PersistenceError::InstanceEnded {
+            deployment: deployment.clone(),
+            instance_id,
+            status,
+        };
+        let Some((serialised, holder, terminal_at, updated_at, xid)) = row else {
+            return Err(ended(None));
+        };
+        let status = InstanceSnapshot::peek(&serialised)
+            .map_err(PersistenceError::InvalidArgument)?
+            .status;
+        if terminal_at.is_some() || status == STATUS_COMPLETED || status == STATUS_TERMINATED {
+            return Err(ended(Some(status)));
+        }
+        let held = match &holder {
+            Some(owner) => owner == claim_owner,
+            None => read_at == Some(updated_at),
+        };
+        if !held {
+            return Err(PersistenceError::ClaimLost {
+                deployment: deployment.clone(),
+                instance_id,
+                holder,
+            });
+        }
+        Ok((
+            InstanceState {
+                instance_id,
+                serialised,
+            },
+            xid,
+        ))
+    }
+
+    /// Why a conditional write of the instance row matched nothing. Reads the row to tell.
+    pub async fn refused_step(
+        conn: &mut PgConnection,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+    ) -> PersistenceError {
+        /// The column tuple [`SQL_SELECT_REFUSED`] selects, IN SELECT ORDER.
+        type RefusedColumns = (Vec<u8>, Option<String>, Option<OffsetDateTime>);
+        let row: std::result::Result<Option<RefusedColumns>, sqlx::Error> =
+            sqlx::query_as(SQL_SELECT_REFUSED)
+                .bind(deployment.as_str())
+                .bind(instance_id)
+                .fetch_optional(conn)
+                .await;
+        let ended = |status: Option<String>| PersistenceError::InstanceEnded {
+            deployment: deployment.clone(),
+            instance_id,
+            status,
+        };
+        match row {
+            Err(e) => PersistenceError::db("refused step read")(e),
+            Ok(None) => ended(None),
+            Ok(Some((serialised, _, Some(_)))) => ended(
+                InstanceSnapshot::peek(&serialised)
+                    .ok()
+                    .map(|peeked| peeked.status),
+            ),
+            Ok(Some((_, holder, None))) => PersistenceError::ClaimLost {
+                deployment: deployment.clone(),
+                instance_id,
+                holder,
+            },
+        }
+    }
+
+    /// [`InstanceStore::load`] with the row's `updated_at`.
+    pub async fn load_read_at(
+        &self,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+    ) -> Result<Option<(InstanceState, OffsetDateTime)>> {
+        let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
+        let row: Option<(Vec<u8>, OffsetDateTime)> = sqlx::query_as(
+            "SELECT serialised, updated_at FROM instance_state \
+             WHERE deployment_id = $1 AND instance_id = $2",
+        )
+        .bind(deployment.as_str())
+        .bind(instance_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::db("instance load"))?;
+        tx.commit()
+            .await
+            .map_err(PersistenceError::db("instance load commit"))?;
+        Ok(row.map(|(serialised, updated_at)| {
+            (
+                InstanceState {
+                    instance_id,
+                    serialised,
+                },
+                updated_at,
+            )
+        }))
+    }
+
+    /// Keep a claim this process holds fresh. Owner-scoped, so it never takes a claim back, and it
+    /// leaves a locked row alone. `read_at` is the row's `updated_at` as the pass read it; with
+    /// nothing stamped, the row is read to tell why.
+    pub async fn heartbeat_held(
+        &self,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+        claim_owner: &str,
+        read_at: Option<OffsetDateTime>,
+    ) -> Result<HeldRefresh> {
+        let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
+        let stamped = sqlx::query(SQL_HEARTBEAT_HELD)
+            .bind(deployment.as_str())
+            .bind(instance_id)
+            .bind(claim_owner)
+            .execute(&mut *tx)
+            .await
+            .map_err(PersistenceError::db("instance held heartbeat"))?
+            .rows_affected();
+        let outcome = if stamped > 0 {
+            HeldRefresh::Stamped
+        } else {
+            /// The column tuple [`SQL_SELECT_HELD`] selects, IN SELECT ORDER.
+            type HeldColumns = (Option<String>, Option<OffsetDateTime>, OffsetDateTime);
+            let row: Option<HeldColumns> = sqlx::query_as(SQL_SELECT_HELD)
+                .bind(deployment.as_str())
+                .bind(instance_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(PersistenceError::db("instance held read"))?;
+            match row {
+                None | Some((_, Some(_), _)) => HeldRefresh::Ended,
+                Some((Some(owner), None, _)) if owner == claim_owner => HeldRefresh::Busy,
+                Some((None, None, updated_at)) if read_at == Some(updated_at) => {
+                    HeldRefresh::Unowned
+                }
+                Some(_) => HeldRefresh::Lost,
+            }
+        };
+        tx.commit()
+            .await
+            .map_err(PersistenceError::db("instance held heartbeat commit"))?;
+        Ok(outcome)
     }
 
     /// Row-locking load that ALSO reports the row's ownership + terminal marker — the admin
@@ -699,7 +1042,9 @@ impl PgInstanceStore {
     /// [`InstanceStore::claim`] whose commit does not wait for its WAL flush. Losing the claim in
     /// a crash is harmless: it is the crashed process's own ownership, which a restart voids
     /// anyway (a durable claim would instead sit until `sutra.instance.claim-timeout`). The step
-    /// that follows a granted claim commits synchronously, and with it the claim.
+    /// that follows a granted claim commits synchronously, and with it the claim. A claim lost in
+    /// a crash of the database is harmless too: a step accepts an unowned row that has not changed
+    /// since the pass read it.
     pub async fn claim_flush_deferred(
         &self,
         deployment: &DeploymentId,

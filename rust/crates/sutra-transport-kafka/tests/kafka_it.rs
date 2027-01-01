@@ -645,7 +645,7 @@ async fn inbound_apikey_drops_unauthorised_and_delivers_authorised() {
 // OFFSET COMMIT only happens when the instance's terminal event settles the
 // `DeferredAckRegistry` entry — at the partition's LOW WATERMARK, so a settled later record
 // never commits past a still-parked earlier one (Kafka's commit of N+1 commits everything
-// below it). The engine-side half (dispatch parks → registry → listener bus) is
+// below it). The engine-side half (dispatch parks → registry → dispatcher) is
 // `sutra-channels/tests/all/deferred_ack_test.rs`.
 //
 // Records are produced WITHOUT `sutra-outbox-key`, so each delivery's idempotency key IS its

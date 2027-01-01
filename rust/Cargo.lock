@@ -3760,18 +3760,18 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openssl-src"
-version = "300.6.1+3.6.3"
+version = "400.1.1+4.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
+checksum = "3d7dbf75536463b8819db223632b7feac23407bdb4297487b19973883726e4de"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.118"
+version = "0.9.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
 dependencies = [
  "cc",
  "libc",
@@ -5790,18 +5790,18 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sutra-archtest"
-version = "0.9.3"
+version = "0.9.4"
 
 [[package]]
 name = "sutra-bench-packager"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "sutra-loader",
 ]
 
 [[package]]
 name = "sutra-bpmn"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "quick-xml",
  "regex",
@@ -5812,7 +5812,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-catalog-gen"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "dunce",
@@ -5825,7 +5825,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-channels"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -5867,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-cli"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "clap",
@@ -5900,6 +5900,8 @@ dependencies = [
  "sutra-loader",
  "sutra-openapi",
  "sutra-persistence",
+ "sutra-redactor-spi",
+ "sutra-redactor-template",
  "sutra-schema-gen",
  "sutra-testkit",
  "sutra-transport-http",
@@ -5916,7 +5918,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-codec-schema"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "inventory",
  "quick-xml",
@@ -5929,7 +5931,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-codec-spi"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "inventory",
  "serde_json",
@@ -5938,7 +5940,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-conformance"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "base64 0.22.1",
  "fe2o3-amqp",
@@ -5960,7 +5962,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-crypto"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "aes-gcm",
  "hkdf",
@@ -5971,7 +5973,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-datastore"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "serde_json",
  "serde_yaml",
@@ -5988,7 +5990,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-dist"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "aws-sdk-sqs",
  "reqwest",
@@ -6028,7 +6030,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-dmn"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "bigdecimal",
  "quick-xml",
@@ -6038,7 +6040,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-docgen"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "bpmn-svg",
@@ -6053,7 +6055,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-engine"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -6122,7 +6124,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-envref-aws"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "aws-config",
  "aws-sdk-secretsmanager",
@@ -6135,7 +6137,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-envref-azure"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "inventory",
  "reqwest",
@@ -6146,7 +6148,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-envref-gcp"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "base64 0.22.1",
  "inventory",
@@ -6159,14 +6161,14 @@ dependencies = [
 
 [[package]]
 name = "sutra-envref-spi"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "inventory",
 ]
 
 [[package]]
 name = "sutra-envref-vault"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "inventory",
  "serde_json",
@@ -6179,7 +6181,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-executor"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -6203,7 +6205,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-feel"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "argon2",
  "bigdecimal",
@@ -6219,7 +6221,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-formats"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "inventory",
  "quick-xml",
@@ -6230,19 +6232,22 @@ dependencies = [
 
 [[package]]
 name = "sutra-lint-core"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "getrandom 0.2.17",
  "serde",
  "serde_json",
  "sutra-bpmn",
+ "sutra-executor",
  "sutra-loader",
+ "sutra-redactor-spi",
+ "sutra-redactor-template",
  "wasm-bindgen",
 ]
 
 [[package]]
 name = "sutra-llm-anthropic"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "inventory",
  "serde_json",
@@ -6252,7 +6257,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-llm-bedrock"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "inventory",
  "serde_json",
@@ -6262,7 +6267,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-llm-gemini"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6277,7 +6282,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-llm-openai"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6294,7 +6299,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-llm-spi"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -6309,7 +6314,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-loader"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "bigdecimal",
  "dunce",
@@ -6327,6 +6332,7 @@ dependencies = [
  "sutra-executor",
  "sutra-feel",
  "sutra-formats",
+ "sutra-redactor-spi",
  "sutra-srl",
  "sutra-templates",
  "sutra-xsd",
@@ -6337,7 +6343,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-objectstore"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -6356,7 +6362,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-openapi"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "serde_json",
  "serde_yaml_ng",
@@ -6367,7 +6373,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-persistence"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "base64 0.22.1",
  "bigdecimal",
@@ -6388,7 +6394,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-redactor-spi"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "inventory",
  "sutra-executor",
@@ -6397,7 +6403,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-redactor-template"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "sutra-executor",
  "sutra-feel",
@@ -6407,21 +6413,21 @@ dependencies = [
 
 [[package]]
 name = "sutra-schema-gen"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "quick-xml",
 ]
 
 [[package]]
 name = "sutra-srl"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "sutra-feel",
 ]
 
 [[package]]
 name = "sutra-templates"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "handlebars",
  "quick-xml",
@@ -6431,13 +6437,14 @@ dependencies = [
 
 [[package]]
 name = "sutra-testkit"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "k8s-openapi",
  "kube",
  "lapin",
  "libc",
  "rcgen",
+ "reqwest",
  "serde_json",
  "sutra-envref-spi",
  "sutra-loader",
@@ -6448,7 +6455,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-amqp"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "fe2o3-amqp",
@@ -6470,7 +6477,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-dapr"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -6486,7 +6493,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-file"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "inventory",
@@ -6503,7 +6510,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-gcp-pubsub"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "google-cloud-gax",
@@ -6523,7 +6530,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-http"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -6542,7 +6549,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-kafka"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "inventory",
@@ -6561,7 +6568,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-knative"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -6580,7 +6587,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-llm"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -6591,6 +6598,7 @@ dependencies = [
  "sqlx",
  "sutra-channels",
  "sutra-crypto",
+ "sutra-executor",
  "sutra-llm-spi",
  "sutra-objectstore",
  "sutra-persistence",
@@ -6607,7 +6615,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-rabbitmq"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -6627,7 +6635,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-spi"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -6643,7 +6651,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-transport-sqs"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -6664,7 +6672,7 @@ dependencies = [
 
 [[package]]
 name = "sutra-xsd"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "bigdecimal",
  "quick-xml",

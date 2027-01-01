@@ -11,8 +11,8 @@ use sutra_persistence::snapshot::{
     InstanceSnapshot, SnapshotCrypto, STATUS_RUNNING, STATUS_SUSPENDED,
 };
 use sutra_persistence::stores::{
-    AliasStore, InstanceFilter, InstanceState, InstanceStore, PgAliasStore, PgInstanceStore,
-    PgWaitStateStore, WaitStateStore,
+    AliasStore, HeldRefresh, InstanceFilter, InstanceState, InstanceStore, PgAliasStore,
+    PgInstanceStore, PgWaitStateStore, WaitStateStore,
 };
 use sutra_persistence::value::SnapshotValue;
 use sutra_persistence::DeploymentId;
@@ -1409,4 +1409,99 @@ async fn cancel_primitives_retire_a_parked_instance() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// One refresh of host-a's claim on `id`.
+async fn keeper_refresh(
+    store: &PgInstanceStore,
+    id: Uuid,
+    read_at: OffsetDateTime,
+) -> sutra_persistence::Result<HeldRefresh> {
+    store
+        .heartbeat_held(&dep_a(), id, "host-a", Some(read_at))
+        .await
+}
+
+async fn owner_of(pool: &sqlx::PgPool, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT claim_owner FROM instance_state WHERE instance_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn the_keeper_never_takes_a_lost_claim_back() {
+    let pool = fresh_pool().await;
+    let store = PgInstanceStore::new(pool.clone());
+    let suspended = InstanceSnapshot::of(
+        "p1",
+        dep_a().as_str(),
+        STATUS_SUSPENDED,
+        vec![],
+        Default::default(),
+    )
+    .write();
+    let s = state(&suspended);
+    let id = s.instance_id;
+    store.persist(&dep_a(), &s).await.unwrap();
+    let (_, read_at) = store.load_read_at(&dep_a(), id).await.unwrap().unwrap();
+    assert!(store.claim(&dep_a(), id, "host-a").await.unwrap());
+    assert_eq!(
+        keeper_refresh(&store, id, read_at).await.unwrap(),
+        HeldRefresh::Stamped
+    );
+
+    let mut holder = sutra_persistence::scope::begin_deployment_tx(&pool, &dep_a())
+        .await
+        .unwrap();
+    PgInstanceStore::load_for_update(&mut holder, &dep_a(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        keeper_refresh(&store, id, read_at).await.unwrap(),
+        HeldRefresh::Busy
+    );
+    holder.rollback().await.unwrap();
+
+    store.sweep_stuck(&dep_a(), Duration::ZERO).await.unwrap();
+    assert_eq!(
+        keeper_refresh(&store, id, read_at).await.unwrap(),
+        HeldRefresh::Unowned
+    );
+    assert_eq!(
+        owner_of(&pool, id).await,
+        None,
+        "the claim is not taken back"
+    );
+
+    assert!(store.claim(&dep_a(), id, "host-b").await.unwrap());
+    assert_eq!(
+        keeper_refresh(&store, id, read_at).await.unwrap(),
+        HeldRefresh::Lost
+    );
+
+    // The other replica advances the instance and releases it.
+    store.persist(&dep_a(), &s).await.unwrap();
+    store.release(&dep_a(), id, "host-b").await.unwrap();
+    assert_eq!(
+        keeper_refresh(&store, id, read_at).await.unwrap(),
+        HeldRefresh::Lost
+    );
+    assert_eq!(owner_of(&pool, id).await, None);
+
+    sutra_persistence::step::commit_instance_cancel(&pool, &dep_a(), id, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        keeper_refresh(&store, id, read_at).await.unwrap(),
+        HeldRefresh::Ended
+    );
+    store.delete(&dep_a(), id).await.unwrap();
+    assert_eq!(
+        keeper_refresh(&store, id, read_at).await.unwrap(),
+        HeldRefresh::Ended
+    );
 }

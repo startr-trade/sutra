@@ -347,3 +347,94 @@ fn fix_audit_dry_run_writes_nothing() {
     assert_eq!(read(&dir, "package.yaml"), OLD_PACKAGE_YAML);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A process that masks `payload` with `reference`, capturing `capture` in audit.
+fn masking_bpmn(process: &str, capture: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0">
+  <bpmn:process id="{process}">
+    <bpmn:extensionElements><q:audit events="all" capture="{capture}"/></bpmn:extensionElements>
+    <bpmn:startEvent id="S">
+      <bpmn:extensionElements>
+        <q:source channel="orders-in" name="payload">
+          <q:redactors><q:redactor ref="ids"/></q:redactors>
+        </q:source>
+      </bpmn:extensionElements>
+    </bpmn:startEvent>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#
+    )
+}
+
+#[test]
+fn lint_audit_lists_what_is_masked() {
+    let dir = scratch("masked");
+    std::fs::create_dir_all(dir.join("redactors")).expect("redactors");
+    write(&dir, "package.yaml", PACKAGE_YAML);
+    write(&dir, "redactors/ids.hbs", "/party/id\n");
+    write(&dir, "bpmn/kept.bpmn", &masking_bpmn("kept", "payload"));
+    write(&dir, "bpmn/bare.bpmn", &masking_bpmn("bare", "metadata"));
+
+    let (code, out, err) = run(audit_args(&dir), None);
+    assert_eq!(code, exit::OK, "{out}{err}");
+    let masked: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("SUTRA.LINT.AUDIT.MASKED"))
+        .collect();
+    // Only the process whose records hold payloads has anything to say.
+    assert_eq!(masked.len(), 1, "{out}");
+    for expected in [
+        "[INFO]",
+        "process 'kept'",
+        "'payload'",
+        "ids",
+        "SUTRA.REDACT.TEMPLATE",
+        "/party/id",
+    ] {
+        assert!(masked[0].contains(expected), "{expected}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lint_audit_prints_explicit_points() {
+    let dir = scratch("points");
+    write(&dir, "package.yaml", PACKAGE_YAML);
+    let bpmn = fixture("bare.bpmn").replacen(
+        "<bpmn:process ",
+        r#"<bpmn:process id="named" isExecutable="true">
+    <bpmn:extensionElements><q:audit/></bpmn:extensionElements>
+    <bpmn:startEvent id="NS"/>
+    <bpmn:exclusiveGateway id="NG">
+      <bpmn:extensionElements><q:audit point="routed"/></bpmn:extensionElements>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="NE"/>
+    <bpmn:sequenceFlow id="n1" sourceRef="NS" targetRef="NG"/>
+    <bpmn:sequenceFlow id="n2" sourceRef="NG" targetRef="NE"/>
+  </bpmn:process>
+  <bpmn:process "#,
+        1,
+    );
+    write(&dir, "bpmn/flow.bpmn", &bpmn);
+    let (code, out, err) = run(audit_args(&dir), None);
+    assert_eq!(code, exit::OK, "{err}");
+    assert!(out.contains("explicit: routed (left)"), "{out}");
+
+    let (_, out, _) = run(audit_args(&dir), Some("json"));
+    let report: serde_json::Value = serde_json::from_str(out.trim()).expect("json");
+    let element = report["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["elements"].as_array().unwrap())
+        .find(|e| e["id"] == "NG")
+        .expect("NG");
+    assert_eq!(element["disposition"], "explicit");
+    assert_eq!(element["point"], "routed");
+    assert_eq!(element["entered"], false);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -1,0 +1,19 @@
+# The single-image observability stack: collector, Loki, Tempo, Prometheus and Grafana (see README.md).
+# A second, isolated instance is this file under another project name (-p) and other ports.
+name: sutra-observability
+services:
+  observability:
+    # Tag and digest together: a tag that moves changes nothing.
+    image: grafana/otel-lgtm:0.36.0@sha256:57c04cbd8e7022f32bb84c4ac005d79baf8b08e2c5be44facf11f5f1f9944ba2
+    environment:
+      PROMETHEUS_EXTRA_ARGS: "--storage.tsdb.retention.time=30d"
+    ports:
+      - "127.0.0.1:${SUTRA_OBSERVABILITY_OTLP_PORT:-4317}:4317"
+      - "127.0.0.1:${SUTRA_OBSERVABILITY_OTLP_HTTP_PORT:-4318}:4318"
+      - "127.0.0.1:${SUTRA_OBSERVABILITY_UI_PORT:-3000}:3000"
+    volumes:
+      - observability-data:/data
+      - ./otelcol-config.yaml:/otel-lgtm/otelcol-config.yaml:ro
+      - ./loki-config.yaml:/otel-lgtm/loki-config.yaml:ro
+volumes:
+  observability-data:

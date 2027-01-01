@@ -56,7 +56,8 @@ use tokio::runtime::Handle;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::assembly::{build_engine, plan_deployment, DeploymentPlan};
+use crate::assembly::{build_engine, plan_deployment, DeploymentPlan, EngineOwned};
+use crate::capacity::DeclaredPools;
 use crate::deployment_facts::{
     already_shared_endpoints, compare_deployment_versions, deployment_slot,
     evaluate_candidate_with_holds, holder_record_refusal, settle_claims, ConnectionView,
@@ -373,6 +374,8 @@ pub(crate) struct DeploymentDirectory {
     recently_retired: RecentlyRetired,
     /// The audit stores each archive's audited processes resolve their destination against.
     audit_stores: AuditStores,
+    /// The capacity pools of this engine, which each archive is planned against.
+    pools: Arc<DeclaredPools>,
 }
 
 impl DeploymentDirectory {
@@ -388,6 +391,7 @@ impl DeploymentDirectory {
         holders: Option<(PgEndpointHolderStore, Handle)>,
         persistence: bool,
         audit_stores: AuditStores,
+        pools: Arc<DeclaredPools>,
     ) -> Result<DeploymentDirectory, Box<dyn std::error::Error>> {
         if !dir.is_dir() {
             return Err(format!(
@@ -428,6 +432,7 @@ impl DeploymentDirectory {
             draining_instances: BTreeMap::new(),
             recently_retired: RecentlyRetired::default(),
             audit_stores,
+            pools,
         };
         directory.scan();
         if directory.unsettled {
@@ -489,7 +494,7 @@ impl DeploymentDirectory {
             }
             // New or changed content — prepare fully off-line; rejection changes NOTHING.
             self.unsettled = true;
-            match prepare_archive(&path, host, &self.audit_stores) {
+            match prepare_archive(&path, host, &self.audit_stores, &self.pools) {
                 Ok(plan) => {
                     // A new verdict replaces any earlier refusal of this path's old bytes.
                     self.held_back.remove(&path);
@@ -1310,6 +1315,7 @@ fn prepare_archive(
     path: &Path,
     host: sutra_transport_spi::PreflightHost,
     stores: &AuditStores,
+    pools: &DeclaredPools,
 ) -> Result<DeploymentPlan, ArchiveRejection> {
     let mut archive = sutra_loader::read_archive_file(path).map_err(|e| ArchiveRejection {
         reason: format!("{e}"),
@@ -1332,7 +1338,7 @@ fn prepare_archive(
     };
     // A scan is a folder's deploy, so what a new deploy is refused for fails the archive here.
     refuse_send_faults(&archive.deployment).map_err(known)?;
-    let plan = plan_deployment(&archive.deployment).map_err(|e| known(format!("{e}")))?;
+    let plan = plan_deployment(&archive.deployment, pools).map_err(|e| known(format!("{e}")))?;
     for diagnostic in &plan.codec_diagnostics {
         diagnostic.log(&path.display().to_string());
     }
@@ -1363,6 +1369,9 @@ pub const DEPLOY_AUDIT_SINK_MISSING: &str = "SUTRA.DEPLOY.AUDIT.SINK_MISSING";
 /// A process's only `<q:audit>` carries just `version`: written as a module-version pin, it now
 /// also turns audit on (INFO). `versionTag` is the pin that does not.
 pub const DEPLOY_AUDIT_VERSION_PIN_AUDITS: &str = "SUTRA.DEPLOY.AUDIT.VERSION_PIN_AUDITS";
+/// A process's audit points ask for message text while `sutra.audit.message-text` is off: the
+/// points are recorded without it (INFO).
+pub const DEPLOY_AUDIT_MESSAGE_NOT_RECORDED: &str = "SUTRA.DEPLOY.AUDIT.MESSAGE_NOT_RECORDED";
 
 /// How loud a deploy diagnostic is. None of them refuses a deploy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1429,6 +1438,8 @@ impl DeployDiagnostic {
 pub(crate) struct AuditStores {
     pub(crate) default_sink: Option<String>,
     pub(crate) configured: BTreeSet<String>,
+    /// `sutra.audit.message-text` is on.
+    pub(crate) keeps_message_text: bool,
 }
 
 impl AuditStores {
@@ -1449,8 +1460,40 @@ impl AuditStores {
         AuditStores {
             default_sink: audit.spool.default_sink.clone(),
             configured,
+            keeps_message_text: audit.message_text.keep,
         }
     }
+}
+
+/// Whether a point `process` records, in it or in a process it contains, declares a `message`
+/// field. `plan` is the whole process's audit plan, which holds the inner elements too.
+fn asks_for_message_text(
+    plan: &sutra_bpmn::AuditPlan,
+    process: &sutra_bpmn::ProcessDefinition,
+) -> bool {
+    use sutra_bpmn::Node;
+    process.nodes().iter().any(|node| {
+        let asks = matches!(
+            plan.disposition(node.id()),
+            Some(sutra_bpmn::ElementAuditDisposition::Explicit { .. })
+        ) && process
+            .bindings_for(node.id())
+            .audit
+            .as_ref()
+            .and_then(|a| a.point.as_ref())
+            .is_some_and(|point| point.fields.iter().any(|f| f.name == "message"));
+        let inner = match node {
+            Node::MultiInstance { inner, .. } | Node::StandardLoop { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        asks || match inner {
+            Node::SubProcess { inner, .. }
+            | Node::TransactionSubProcess { inner, .. }
+            | Node::AdHocSubProcess { inner, .. }
+            | Node::EventSubProcess { inner, .. } => asks_for_message_text(plan, inner),
+            _ => false,
+        }
+    })
 }
 
 /// Resolve where each process of `module` sends its audit events, once, at deploy:
@@ -1574,6 +1617,20 @@ pub(crate) fn apply_audit_destinations(
             &stores.configured,
         );
         diagnostics.extend(found);
+        if !stores.keeps_message_text {
+            for process in resolved.processes() {
+                if asks_for_message_text(process.audit_plan(), process) {
+                    diagnostics.push(DeployDiagnostic::info(
+                        DEPLOY_AUDIT_MESSAGE_NOT_RECORDED,
+                        format!(
+                            "process `{}`: its audit points ask for the message text, which is \
+                             not recorded while sutra.audit.message-text is off",
+                            process.id
+                        ),
+                    ));
+                }
+            }
+        }
         let new = Arc::new(resolved);
         replaced.push((Arc::clone(module), Arc::clone(&new)));
         *module = new;
@@ -1595,12 +1652,13 @@ pub(crate) fn apply_audit_destinations(
 pub(crate) fn prepare_archive_bytes(
     bytes: &[u8],
     stores: &AuditStores,
+    pools: &DeclaredPools,
 ) -> Result<DeploymentPlan, String> {
     let mut archive = sutra_loader::read_archive(bytes).map_err(|e| format!("{e}"))?;
     apply_audit_destinations(&mut archive, stores);
     report_unrecognised_dedup_keys(&archive.deployment);
     report_send_faults(&archive.deployment);
-    plan_deployment(&archive.deployment).map_err(|e| format!("{e}"))
+    plan_deployment(&archive.deployment, pools).map_err(|e| format!("{e}"))
 }
 
 /// The off-line half of a deploy: the candidate verified and planned before the store is asked,
@@ -1608,6 +1666,7 @@ pub(crate) fn prepare_archive_bytes(
 fn judge_candidate(
     bytes: &[u8],
     stores: &AuditStores,
+    pools: &DeclaredPools,
 ) -> Result<
     (
         sutra_loader::LoadedArchive,
@@ -1621,7 +1680,7 @@ fn judge_candidate(
     refuse_send_faults(&archive.deployment)?;
     let mut diagnostics = apply_audit_destinations(&mut archive, stores);
     // A bad candidate is refused here rather than stored and then dropped from every flip.
-    let plan = prepare_archive_bytes(bytes, stores)?;
+    let plan = prepare_archive_bytes(bytes, stores, pools)?;
     diagnostics.extend(plan.codec_diagnostics.iter().cloned());
     Ok((archive, plan, diagnostics))
 }
@@ -1692,10 +1751,11 @@ pub(crate) fn refuse_unrecognised_dedup_keys(
 pub(crate) fn plans_from_store(
     archives: Vec<(String, Vec<u8>)>,
     stores: &AuditStores,
+    pools: &DeclaredPools,
 ) -> Vec<DeploymentPlan> {
     let mut plans = Vec::new();
     for (store_id, bytes) in archives {
-        match prepare_archive_bytes(&bytes, stores) {
+        match prepare_archive_bytes(&bytes, stores, pools) {
             Ok(plan) => {
                 info!(
                     deployment = plan.dep.value(),
@@ -1729,6 +1789,7 @@ pub(crate) struct SettledStoreSet {
 pub(crate) async fn settled_store_set(
     store: &sutra_persistence::stores::PgDeploymentArchiveStore,
     stores: &AuditStores,
+    pools: &DeclaredPools,
 ) -> Result<SettledStoreSet, String> {
     let served = store
         .list_active_and_draining()
@@ -1766,8 +1827,8 @@ pub(crate) async fn settled_store_set(
             .map(|row| (row.archive.deployment_id, row.archive.bytes))
             .collect::<Vec<_>>()
     };
-    let mut plans = plans_from_store(bytes_of(active_rows), stores);
-    let mut draining = plans_from_store(bytes_of(draining_rows), stores);
+    let mut plans = plans_from_store(bytes_of(active_rows), stores, pools);
+    let mut draining = plans_from_store(bytes_of(draining_rows), stores, pools);
     for plan in &mut draining {
         plan.retains_channels = retaining.contains(plan.dep.value());
     }
@@ -2072,10 +2133,15 @@ pub(crate) struct ActivationHooks {
     pub(crate) instance_retention: std::time::Duration,
     /// The runtime's outbox enqueue → dispatcher link, handed to every rebuilt lane's bridge.
     pub(crate) outbox_signal: sutra_channels::OutboxSignal,
+    /// The process's redaction-off window, which the engine a flip rebuilds keeps.
+    pub(crate) redaction_window: std::sync::Arc<sutra_channels::RedactionWindow>,
     /// The engine-PROCESS-scoped deferred-ack registry, re-registered on each
-    /// activated engine (listener + park-arm hook) so pending broker acks from a
+    /// activated engine (park-arm and settle hooks) so pending broker acks from a
     /// pre-flip activation still settle when their instance resumes post-flip.
     pub(crate) deferred_acks: std::sync::Arc<sutra_channels::DeferredAckRegistry>,
+    /// The claims this process is working on, handed to every rebuilt lane's bridge, so that a
+    /// pass or a chain that spans a flip keeps its claim.
+    pub(crate) held_claims: std::sync::Arc<sutra_channels::HeldClaims>,
     /// Broker-topology rewire: every wired vendor transport, held behind the neutral
     /// [`sutra_transport_spi::TransportChannels`] trait (domain-neutrality refactor). On a
     /// flip the watcher reconciles each to the new active definitions (stop changed/removed,
@@ -2101,6 +2167,9 @@ pub(crate) struct ActivationHooks {
     /// the rebuilt executor on every flip AND used (instead of the real wall clock) as the
     /// arming instant for the flip's timer-START schedules. `None` on every production boot.
     pub(crate) now_override: Option<sutra_executor::TestClock>,
+    /// What this engine owns, handed to every rebuilt lane: its declared pools, their store and
+    /// its read caches.
+    pub(crate) owned: EngineOwned,
 }
 
 /// Apply the directory's current desired state to the running engine — the two-phase
@@ -2253,8 +2322,13 @@ pub(crate) async fn activate_plans(
     let incident_sql = hooks.incident_sql;
     let instance_retention = hooks.instance_retention;
     let outbox_signal = hooks.outbox_signal.clone();
+    let redaction_window = std::sync::Arc::clone(&hooks.redaction_window);
+    // The registry the engine's handle holds, so an activation keeps it.
+    let transport_audit = hooks.engine.transport_audit();
     let deferred_acks = std::sync::Arc::clone(&hooks.deferred_acks);
+    let held_claims = std::sync::Arc::clone(&hooks.held_claims);
     let now_override = hooks.now_override.clone();
+    let owned = hooks.owned.clone();
     // Control-plane fan-out (execution scale-out §5.1): the factory below is called once
     // per shard ON THIS task, minting each lane its own rebuild closure over a CLONE of
     // the prepared plan set; `update` enqueues all of them and awaits all N swaps before
@@ -2273,9 +2347,13 @@ pub(crate) async fn activate_plans(
             let audit = audit.clone();
             let key_provider = key_provider.clone();
             let deferred_acks = std::sync::Arc::clone(&deferred_acks);
+            let held_claims = std::sync::Arc::clone(&held_claims);
             let now_override = now_override.clone();
+            let owned = owned.clone();
             let initial_coverage = initial_coverage.clone();
             let outbox_signal = outbox_signal.clone();
+            let redaction_window = std::sync::Arc::clone(&redaction_window);
+            let transport_audit = std::sync::Arc::clone(&transport_audit);
             Box::new(move |engine: &mut sutra_channels::ChannelEngine| {
                 // The rebuilt engine keeps the lane identity (and the lane's §6.1
                 // counter handle) of the engine it replaces — the Update runs ON that
@@ -2296,16 +2374,27 @@ pub(crate) async fn activate_plans(
                     incident_sql,
                     instance_retention,
                     deferred_acks,
+                    held_claims,
                     now_override,
                     shard,
                     shard_metrics,
                     initial_coverage,
                     outbox_signal,
+                    redaction_window,
+                    transport_audit,
+                    owned,
                 );
             })
         })
         .await
         .map_err(|d| format!("[{}] {}", d.code, d.message))?;
+    // Every lane now serves the new set: the read caches of retired deployments go.
+    hooks.owned.store_caches.retain(|id| {
+        active
+            .iter()
+            .chain(draining.iter())
+            .any(|plan| plan.dep.value() == id)
+    });
     hooks.deployments.replace(live_ids);
     // Timer-start schedules ride the same flip: arm the ACTIVE set, retire everything that
     // stopped being active. Best-effort by design — a schedule write failure must not abort an
@@ -2722,7 +2811,8 @@ impl DeployController {
         String,
     > {
         let stores = self.audit_stores();
-        let (archive, plan, diagnostics) = judge_candidate(&bytes, &stores)?;
+        let (archive, plan, diagnostics) =
+            judge_candidate(&bytes, &stores, &self.hooks.owned.pools)?;
         let dep = &archive.deployment;
         let deployment_id = dep.id.value().to_string();
         let (tenant, module, version) =
@@ -3088,7 +3178,7 @@ impl DeployController {
             draining: draining_plans,
             id_slots,
             refused,
-        } = settled_store_set(&self.store, &self.audit_stores()).await?;
+        } = settled_store_set(&self.store, &self.audit_stores(), &self.hooks.owned.pools).await?;
         let facts: Vec<DeploymentFacts> = plans
             .iter()
             .map(|p| {
@@ -4223,7 +4313,8 @@ mod codec_diagnostic_tests {
         std::fs::remove_dir_all(&root).expect("clean up");
 
         let (_, _, diagnostics) =
-            judge_candidate(&bytes, &AuditStores::default()).expect("accepted");
+            judge_candidate(&bytes, &AuditStores::default(), &Default::default())
+                .expect("accepted");
         let found: Vec<&DeployDiagnostic> = diagnostics
             .iter()
             .filter(|d| d.code == "SUTRA.CONFIG.CODEC.DEPRECATED_REFERENCE")
@@ -4234,5 +4325,91 @@ mod codec_diagnostic_tests {
             "{}",
             found[0].message
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_point_diagnostic_tests {
+    //! What a deploy answers with when a point asks for the message text.
+    use super::*;
+
+    const PROCESS: &str = r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0" targetNamespace="urn:sutra:module:demo:1.0.0">
+  <bpmn:process id="texts">
+    <bpmn:extensionElements><q:audit/></bpmn:extensionElements>
+    <bpmn:startEvent id="S"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:subProcess id="Inner">
+      <bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:startEvent id="IS"><bpmn:outgoing>i1</bpmn:outgoing></bpmn:startEvent>
+      <bpmn:task id="Seen">
+        <bpmn:extensionElements><q:audit point="seen"><q:field name="message" expression="body"/></q:audit></bpmn:extensionElements>
+        <bpmn:incoming>i1</bpmn:incoming><bpmn:outgoing>i2</bpmn:outgoing>
+      </bpmn:task>
+      <bpmn:endEvent id="IE"><bpmn:incoming>i2</bpmn:incoming></bpmn:endEvent>
+      <bpmn:sequenceFlow id="i1" sourceRef="IS" targetRef="Seen"/>
+      <bpmn:sequenceFlow id="i2" sourceRef="Seen" targetRef="IE"/>
+    </bpmn:subProcess>
+    <bpmn:endEvent id="E"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Inner"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="Inner" targetRef="E"/>
+  </bpmn:process>
+  <bpmn:process id="plain">
+    <bpmn:extensionElements><q:audit/></bpmn:extensionElements>
+    <bpmn:startEvent id="PS"><bpmn:outgoing>p1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:task id="Passed">
+      <bpmn:extensionElements><q:audit point="passed"/></bpmn:extensionElements>
+      <bpmn:incoming>p1</bpmn:incoming><bpmn:outgoing>p2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="PE"><bpmn:incoming>p2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="p1" sourceRef="PS" targetRef="Passed"/>
+    <bpmn:sequenceFlow id="p2" sourceRef="Passed" targetRef="PE"/>
+  </bpmn:process>
+</bpmn:definitions>
+"#;
+
+    #[test]
+    fn a_deploy_says_that_message_text_is_not_recorded() {
+        let root = std::env::temp_dir().join(format!("sutra-point-text-{}", std::process::id()));
+        let package = root.join("package");
+        let out = root.join("out");
+        for (file, content) in [
+            (
+                "package.yaml",
+                "labels:\n  \"tenant\": \"t1\"\n  \"module\": \"demo\"\n  \
+                 \"version\": \"1.0.0\"\nengine:\n  minContract: 1\n",
+            ),
+            ("bpmn/texts.bpmn", PROCESS),
+        ] {
+            let path = package.join(file);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("directory");
+            std::fs::write(path, content).expect("write");
+        }
+        std::fs::create_dir_all(&out).expect("directory");
+        let sealed = sutra_loader::assemble_dir(&package, &out, &Default::default())
+            .map_err(|e| format!("{e:?}"))
+            .expect("seals");
+        let bytes = std::fs::read(&sealed.archives[0].file_path).expect("read");
+        std::fs::remove_dir_all(&root).expect("clean up");
+
+        let not_recorded = |audit: &crate::config::AuditConfig| {
+            let (_, _, diagnostics) =
+                judge_candidate(&bytes, &AuditStores::of_config(audit), &Default::default())
+                    .expect("accepted");
+            diagnostics
+                .into_iter()
+                .filter(|d| d.code == DEPLOY_AUDIT_MESSAGE_NOT_RECORDED)
+                .collect::<Vec<DeployDiagnostic>>()
+        };
+
+        let mut audit = crate::config::AuditConfig::default();
+        let found = not_recorded(&audit);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].severity, DeploySeverity::Info);
+        assert!(found[0].message.contains("`texts`"), "{}", found[0].message);
+
+        audit.message_text.keep = true;
+        let kept = not_recorded(&audit);
+        assert!(kept.is_empty(), "{kept:?}");
     }
 }

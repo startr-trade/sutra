@@ -23,9 +23,10 @@ use std::sync::Arc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sutra_bpmn::model::{
-    BpmnDataSpelling, DeclaredVariable, FieldType, Node, ProcessDefinition, SequenceFlow,
+    BoundaryKind, BpmnDataSpelling, DeclaredVariable, FieldType, Node, ProcessDefinition,
+    SequenceFlow, ThrowKind,
 };
-use sutra_bpmn::qbindings::SourceBinding;
+use sutra_bpmn::qbindings::{AuditPointBinding, SourceBinding};
 use sutra_channels::{load_channel_definitions, ChannelDefinition, CODEC_BUILTIN_URN_PREFIX};
 use sutra_codec_schema::{schema_codec_loader::CodecLoadError, UnservedBundle};
 use sutra_codec_spi::shape::{PathResolution, SchemaShape};
@@ -534,11 +535,15 @@ pub fn validate_deployment_with_manifests(
     check_literal_credentials(&stores, &definitions, &dep_label, out);
     check_migrations(deployment, &stores, &dep_label, out);
     check_store_structures(deployment, &stores, &dep_label, out);
+    check_optional_columns(deployment, &dep_label, out);
     check_node_references(deployment, &definitions, &dep_label, out);
     check_local_send_destinations(deployment, &dep_label, out);
     check_called_elements(deployment, &dep_label, out);
     check_waits_in_inline_scopes(deployment, &dep_label, out);
     check_loop_markers(deployment, &dep_label, out);
+    check_compensation_handlers(deployment, &dep_label, out);
+    check_end_event_throws(deployment, &dep_label, out);
+    check_escalation_boundaries(deployment, &dep_label, out);
     check_start_and_wait(deployment, &definitions, &dep_label, out);
     check_feel_sites(deployment, &dep_label, out);
     check_receipt_attributes(deployment, &dep_label, out);
@@ -549,6 +554,7 @@ pub fn validate_deployment_with_manifests(
     check_transient_reads(deployment, &dep_label, out);
     check_message_decodes(deployment, &dep_label, out);
     check_raw_body_masking(deployment, &dep_label, out);
+    check_redactor_declarations(deployment, &dep_label, out);
     check_never_initialized(deployment, &dep_label, out);
     for found in unrecognised_dedup_keys(deployment) {
         out.push(
@@ -2647,8 +2653,8 @@ fn check_coverage_correlations(
 }
 
 /// `FLOW_UNKNOWN` — every flow id in a route's `segments[p]` must be one of process `p`'s own
-/// sequence flows, and the sub-path must be contiguous within `p` (reusing the intra-process
-/// contiguity relation [`sutra_bpmn::model::flows_contiguous`], so the two never drift).
+/// sequence flows, and the sub-path must be contiguous within `p` (by
+/// [`ProcessDefinition::flow_follows`], as the intra-process validator, so the two never drift).
 fn check_segment_flows(
     def: &ProcessDefinition,
     pid: &str,
@@ -2680,7 +2686,7 @@ fn check_segment_flows(
         let (Some(a), Some(b)) = (by_id.get(w[0].as_str()), by_id.get(w[1].as_str())) else {
             continue;
         };
-        if !sutra_bpmn::model::flows_contiguous(a, b) {
+        if !def.flow_follows(a, b) {
             out.push(
                 LintDiagnostic::error(
                     codes::CONFIG_CORRELATION_FLOW_UNKNOWN,
@@ -3430,6 +3436,24 @@ fn check_one_store_structure(
     dep_label: &str,
     out: &mut Vec<LintDiagnostic>,
 ) {
+    match read_projected_table(deployment, store, structure, dep_label) {
+        Ok((projection, table)) => {
+            let name = store.name.as_str();
+            let subject = format!("deployment {dep_label}: data store '{name}'");
+            compare_projection_to_table(&projection, &table, &subject, name, out);
+        }
+        Err(diagnostic) => out.push(*diagnostic),
+    }
+}
+
+/// One store's projection and the table its own migrations build, or the diagnostic that says
+/// why the two cannot be compared.
+fn read_projected_table(
+    deployment: &LoadedDeployment,
+    store: &StoreDefinition,
+    structure: &StructureRef,
+    dep_label: &str,
+) -> Result<(Projection, crate::ddl::TableShape), Box<LintDiagnostic>> {
     let name = store.name.as_str();
     let subject = format!("deployment {dep_label}: data store '{name}'");
     let at = |diagnostic: LintDiagnostic| diagnostic.at_named("datastores.yaml", name);
@@ -3438,24 +3462,22 @@ fn check_one_store_structure(
     let fields = match structure_fields(deployment, structure) {
         StructureFields::Fields(fields) => fields,
         StructureFields::Unknown(reason) => {
-            out.push(at(LintDiagnostic::error(
+            return Err(Box::new(at(LintDiagnostic::error(
                 codes::CONFIG_DATASTORE_INVALID,
                 format!(
                     "{subject}: {reason}. Point 'structure.schema'/'structure.type' at a \
                      declared type, or remove the 'structure' block and keep the opaque store"
                 ),
-            )));
-            return;
+            ))));
         }
         StructureFields::Unverifiable(reason) => {
-            out.push(at(LintDiagnostic::warning(
+            return Err(Box::new(at(LintDiagnostic::warning(
                 codes::CONFIG_DATASTORE_DDL_UNVERIFIABLE,
                 format!(
                     "{subject}: {reason}, so its declared structure could not be verified \
                      against migrations/{name}/ — it may be valid; it is simply not provable here"
                 ),
-            )));
-            return;
+            ))));
         }
     };
 
@@ -3463,11 +3485,10 @@ fn check_one_store_structure(
     let projection = match structure.project(&fields) {
         Ok(projection) => projection,
         Err(fault) => {
-            out.push(at(LintDiagnostic::error(
+            return Err(Box::new(at(LintDiagnostic::error(
                 fault.code(),
                 format!("{subject}: {fault}"),
-            )));
-            return;
+            ))));
         }
     };
     // A declared field may not claim one of the engine's control columns (design §4.3): the
@@ -3479,7 +3500,7 @@ fn check_one_store_structure(
         .map(|field| format!("'{}' → '{}'", field.field, field.column))
         .collect();
     if !claimed.is_empty() {
-        out.push(at(LintDiagnostic::error(
+        return Err(Box::new(at(LintDiagnostic::error(
             codes::CONFIG_DATASTORE_COLUMN_NAME_INVALID,
             format!(
                 "{subject}: structure type '{}' declares field(s) {} that resolve to a control \
@@ -3489,27 +3510,25 @@ fn check_one_store_structure(
                 claimed.join(", "),
                 CONTROL_COLUMNS.join(", ")
             ),
-        )));
-        return;
+        ))));
     }
 
     // ---- 3. the effective table shape, from the package's own migrations --------------
     let scripts = store_migration_scripts(deployment, store);
     if scripts.is_empty() {
-        out.push(at(LintDiagnostic::warning(
+        return Err(Box::new(at(LintDiagnostic::warning(
             codes::CONFIG_DATASTORE_DDL_UNVERIFIABLE,
             format!(
                 "{subject} declares a structure but ships no migrations under \
                  migrations/{name}/ — its table is created elsewhere, so the projection could \
                  not be verified (it may be valid; it is simply not provable here)"
             ),
-        )));
-        return;
+        ))));
     }
     let tables = match crate::ddl::parse_migrations(&scripts) {
         crate::ddl::DdlShape::Parsed(tables) => tables,
         crate::ddl::DdlShape::Unverifiable { file, reason } => {
-            out.push(
+            return Err(Box::new(
                 LintDiagnostic::warning(
                     codes::CONFIG_DATASTORE_DDL_UNVERIFIABLE,
                     format!(
@@ -3520,25 +3539,67 @@ fn check_one_store_structure(
                     ),
                 )
                 .at_file(file.clone()),
-            );
-            return;
+            ));
         }
     };
     let table = match select_projected_table(&tables, store) {
         Ok(table) => table,
         Err(reason) => {
-            out.push(at(LintDiagnostic::warning(
+            return Err(Box::new(at(LintDiagnostic::warning(
                 codes::CONFIG_DATASTORE_DDL_UNVERIFIABLE,
                 format!(
                     "{subject}: {reason}, so the declared structure was not verified (it may be \
                      valid; it is simply not provable here)"
                 ),
-            )));
-            return;
+            ))));
         }
     };
 
-    compare_projection_to_table(&projection, table, &subject, name, out);
+    Ok((projection, table.clone()))
+}
+
+/// An optional field needs a column that admits NULL, a `DEFAULT` notwithstanding. The column
+/// without a `DEFAULT` is reported by the table comparison; this reports the one with it. Stores
+/// whose table cannot be read are reported by [`check_store_structures`].
+fn check_optional_columns(
+    deployment: &LoadedDeployment,
+    dep_label: &str,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    // A `datastores.yaml` that does not load is reported by the full lint.
+    for store in parse_stores(deployment, dep_label, &mut Vec::new()) {
+        let Some(structure) = &store.structure else {
+            continue;
+        };
+        let Ok((projection, table)) =
+            read_projected_table(deployment, &store, structure, dep_label)
+        else {
+            continue;
+        };
+        for field in &projection.fields {
+            let Some(column) = table.column(&field.column) else {
+                continue;
+            };
+            let Some(reason) = field.nullability_fault(column.nullable) else {
+                continue;
+            };
+            if !column.has_default {
+                continue;
+            }
+            out.push(
+                LintDiagnostic::error(
+                    codes::CONFIG_DATASTORE_COLUMN_NOT_NULLABLE,
+                    format!(
+                        "deployment {dep_label}: data store '{}': column '{}' of table '{}' is \
+                         NOT NULL: {reason}. Drop NOT NULL in a new migration (the DEFAULT may stay), or \
+                         make the field required",
+                        store.name, column.name, table.name
+                    ),
+                )
+                .at_named("datastores.yaml", &store.name),
+            );
+        }
+    }
 }
 
 /// The declared type's fields, or why they could not be enumerated.
@@ -3807,17 +3868,19 @@ fn compare_projection_to_table(
                 unprovable.push(format!("'{}' → '{}': {reason}", field.field, column.name))
             }
         }
-        if field.nullable && !column.nullable && !column.has_default {
+        // A NOT NULL column with a DEFAULT under an optional field is
+        // `check_optional_columns`'s, which a stored package must not be refused on.
+        let nullability = field.nullability_fault(column.nullable);
+        if let Some(reason) = nullability.as_ref().filter(|_| !column.has_default) {
             out.push(at(LintDiagnostic::error(
                 codes::CONFIG_DATASTORE_COLUMN_TYPE_MISMATCH,
                 format!(
-                    "{subject}: declared field '{}' is optional, but column '{}' of table '{}' \
-                     is NOT NULL with no DEFAULT — an absent value could not be written. Make \
-                     the column nullable (or give it a DEFAULT), or make the field required",
-                    field.field, column.name, table.name
+                    "{subject}: column '{}' of table '{}' is NOT NULL: {reason}. Make the column nullable, \
+                     or make the field required",
+                    column.name, table.name
                 ),
             )));
-        } else if !column.nullable && !column.has_default && column.from_alter {
+        } else if !field.nullable && !column.nullable && !column.has_default && column.from_alter {
             out.push(at(LintDiagnostic::error(
                 codes::CONFIG_DATASTORE_COLUMN_TYPE_MISMATCH,
                 format!(
@@ -4186,6 +4249,24 @@ fn check_feel_sites(deployment: &LoadedDeployment, dep_label: &str, out: &mut Ve
                         alias.name
                     );
                     check_feel_pure(&alias.expression, &site, node_anchor(), dep_label, out);
+                }
+                // A point's key and fields are evaluated once, when the token leaves, so they are
+                // parse-checked and not held to the replay rule.
+                if let Some(point) = bindings.audit.as_ref().and_then(|a| a.point.as_ref()) {
+                    let site = format!(
+                        "process '{}' node '{}' audit point '{}'",
+                        process.id,
+                        node.id(),
+                        point.name
+                    );
+                    if let Some(key) = &point.key {
+                        let site = format!("{site} key");
+                        check_feel_parses(key, &site, node_anchor(), dep_label, out);
+                    }
+                    for field in &point.fields {
+                        let site = format!("{site} field '{}'", field.name);
+                        check_feel_parses(&field.expression, &site, node_anchor(), dep_label, out);
+                    }
                 }
                 // The intake predicate is replay-bound the same way a dispatch case is: it
                 // decides which process handles a message, so a `now()` in it would make routing
@@ -4942,8 +5023,9 @@ fn callees_of(process: &ProcessDefinition, module_pids: &BTreeSet<String>) -> BT
 
 /// The refusals a deploy adds for a package that reads, and that a stored package keeps running
 /// with: a literal `local://` send to another package, a called element no process of the package
-/// answers to, a wait inside a sub-process or a called process, and a loop marker the engine cannot
-/// run. The archive reader lets them through, so what an earlier engine accepted
+/// answers to, a wait inside a sub-process, a called process or a compensation handler, a loop
+/// marker the engine cannot run, a compensation boundary event with no handler, and a NOT NULL
+/// column with a DEFAULT under an optional member of a data-store record. The archive reader lets them through, so what an earlier engine accepted
 /// still loads; each deploy path asks this, and refuses a new deploy on an error.
 pub fn deployment_send_faults(deployment: &LoadedDeployment) -> Vec<LintDiagnostic> {
     let dep_label = format!(
@@ -4958,15 +5040,21 @@ pub fn deployment_send_faults(deployment: &LoadedDeployment) -> Vec<LintDiagnost
     check_called_elements(deployment, &dep_label, &mut out);
     check_waits_in_inline_scopes(deployment, &dep_label, &mut out);
     check_loop_markers(deployment, &dep_label, &mut out);
+    check_compensation_handlers(deployment, &dep_label, &mut out);
+    check_end_event_throws(deployment, &dep_label, &mut out);
+    check_optional_columns(deployment, &dep_label, &mut out);
     out
 }
 
 /// The codes [`deployment_send_faults`] raises, which the archive reader does not refuse on.
-pub(crate) const DEPLOY_PATH_ONLY_CODES: [&str; 4] = [
+pub(crate) const DEPLOY_PATH_ONLY_CODES: [&str; 7] = [
     codes::CONFIG_SEND_LOCAL_DESTINATION_CROSSES_PACKAGE,
     codes::CONFIG_CALL_ACTIVITY_UNKNOWN_CALLED_ELEMENT,
     sutra_bpmn::codes::CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE,
     sutra_bpmn::codes::CONFIG_BPMN_LOOP_NOT_APPLICABLE,
+    sutra_bpmn::codes::PARSE_BOUNDARY_EVENT_INVALID_REF,
+    codes::CONFIG_DATASTORE_COLUMN_NOT_NULLABLE,
+    sutra_bpmn::codes::PARSE_THROW_SEND_REQUIRED,
 ];
 
 /// A literal `<q:send destination="local://…">` must address one of this package's own
@@ -5165,8 +5253,8 @@ fn parking_construct(owner: &ProcessDefinition, node: &Node) -> Option<&'static 
     }
 }
 
-/// A sub-process and a called process run within one step, so neither can wait: a wait inside one,
-/// and a call to a process that waits, are refused.
+/// A sub-process, a called process and a compensation handler run within one step, so none can
+/// wait: a wait inside one, and a call to a process that waits, are refused.
 fn check_waits_in_inline_scopes(
     deployment: &LoadedDeployment,
     dep_label: &str,
@@ -5200,6 +5288,29 @@ fn check_waits_in_inline_scopes(
                     );
                 }
             });
+            // The handlers of the top level; an inner scope refuses every wait already.
+            let mut reported = BTreeSet::new();
+            for (boundary, node) in handler_paths(process) {
+                let Some(construct) = parking_construct(process, node) else {
+                    continue;
+                };
+                if !reported.insert(node.id()) {
+                    continue;
+                }
+                out.push(
+                    LintDiagnostic::error(
+                        sutra_bpmn::codes::CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE,
+                        format!(
+                            "deployment {dep_label}: process '{}' compensation handler of boundary \
+                             '{boundary}' reaches '{}', {construct}. A handler runs in one step \
+                             and cannot wait. Move the wait to the main flow of the process",
+                            process.id,
+                            node.id()
+                        ),
+                    )
+                    .at_node(&process.id, node.id()),
+                );
+            }
             visit_nodes(process, &mut |owner, node| {
                 if !matches!(node, Node::CallActivity { .. }) {
                     return;
@@ -5243,9 +5354,210 @@ fn check_waits_in_inline_scopes(
     }
 }
 
+/// The nodes on the path of each compensation handler of `process`, with the boundary the path
+/// starts at: along the flows, from a link throw to its catch, and through the boundary events
+/// attached to what is reached.
+fn handler_paths(process: &ProcessDefinition) -> Vec<(&str, &Node)> {
+    let mut paths = Vec::new();
+    for boundary in process.nodes() {
+        let Node::BoundaryEvent {
+            id,
+            kind: BoundaryKind::Compensation,
+            ..
+        } = boundary
+        else {
+            continue;
+        };
+        let mut queue: Vec<&str> = process
+            .outgoing(id)
+            .iter()
+            .map(|f| f.target_ref.as_str())
+            .collect();
+        let mut seen = BTreeSet::new();
+        while let Some(next) = queue.pop() {
+            if !seen.insert(next) {
+                continue;
+            }
+            let Ok(node) = process.node(next) else {
+                continue;
+            };
+            paths.push((id.as_str(), node));
+            queue.extend(process.outgoing(next).iter().map(|f| f.target_ref.as_str()));
+            for other in process.nodes() {
+                match (node, other) {
+                    (
+                        Node::IntermediateThrowEvent {
+                            kind: ThrowKind::Link,
+                            reference: Some(name),
+                            ..
+                        },
+                        Node::LinkCatchEvent { id, link_name, .. },
+                    ) if link_name == name => queue.push(id),
+                    (
+                        _,
+                        Node::BoundaryEvent {
+                            id,
+                            attached_to_ref,
+                            ..
+                        },
+                    ) if attached_to_ref == next => queue.push(id),
+                    _ => {}
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// `process` and every definition embedded in it, to any depth.
+fn scopes_of(process: &ProcessDefinition, visit: &mut impl FnMut(&ProcessDefinition)) {
+    visit(process);
+    visit_scopes(process, &mut |_, inner| visit(inner));
+}
+
+/// A message end event declares what it emits, like a message throw.
+fn check_end_event_throws(
+    deployment: &LoadedDeployment,
+    dep_label: &str,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    let mut seen = BTreeSet::new();
+    for module in deployment.processes.values() {
+        for process in module.processes() {
+            if !seen.insert(process.id.clone()) {
+                continue;
+            }
+            scopes_of(process, &mut |scope| {
+                for node in scope.nodes() {
+                    let Node::EndEvent {
+                        id,
+                        throws: Some(throw),
+                        ..
+                    } = node
+                    else {
+                        continue;
+                    };
+                    if throw.kind != ThrowKind::Message || scope.bindings_for(id).send.is_some() {
+                        continue;
+                    }
+                    out.push(
+                        LintDiagnostic::error(
+                            sutra_bpmn::codes::PARSE_THROW_SEND_REQUIRED,
+                            format!(
+                                "deployment {dep_label}: process '{}' end event '{id}' is a \
+                                 message end but carries no <q:send>: declare what it emits",
+                                process.id
+                            ),
+                        )
+                        .at_node(&process.id, id),
+                    );
+                }
+            });
+        }
+    }
+}
+
+/// A compensation boundary leads to its handler, by an association or a sequence flow; one that
+/// leads nowhere compensates nothing.
+fn check_compensation_handlers(
+    deployment: &LoadedDeployment,
+    dep_label: &str,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    let mut seen = BTreeSet::new();
+    for module in deployment.processes.values() {
+        for process in module.processes() {
+            if !seen.insert(process.id.clone()) {
+                continue;
+            }
+            scopes_of(process, &mut |scope| {
+                for node in scope.nodes() {
+                    let Node::BoundaryEvent {
+                        id,
+                        kind: BoundaryKind::Compensation,
+                        ..
+                    } = node
+                    else {
+                        continue;
+                    };
+                    if !scope.outgoing(id).is_empty() {
+                        continue;
+                    }
+                    out.push(
+                        LintDiagnostic::error(
+                            sutra_bpmn::codes::PARSE_BOUNDARY_EVENT_INVALID_REF,
+                            format!(
+                                "deployment {dep_label}: process '{}' compensation boundary event \
+                                 '{id}' has no handler: draw an association or a sequence flow \
+                                 to one",
+                                process.id
+                            ),
+                        )
+                        .at_node(&process.id, id),
+                    );
+                }
+            });
+        }
+    }
+}
+
+/// An escalation boundary on a task catches what is thrown beside the task, at any time: a warning,
+/// since that is rarely what the drawing says.
+fn check_escalation_boundaries(
+    deployment: &LoadedDeployment,
+    dep_label: &str,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    let mut seen = BTreeSet::new();
+    for module in deployment.processes.values() {
+        for process in module.processes() {
+            if !seen.insert(process.id.clone()) {
+                continue;
+            }
+            scopes_of(process, &mut |scope| {
+                for node in scope.nodes() {
+                    let Node::BoundaryEvent {
+                        id,
+                        kind: BoundaryKind::Escalation,
+                        attached_to_ref,
+                        ..
+                    } = node
+                    else {
+                        continue;
+                    };
+                    let has_inner_scope = scope.node(attached_to_ref).is_ok_and(|on| {
+                        matches!(
+                            unwrap_loop(on),
+                            Node::SubProcess { .. }
+                                | Node::TransactionSubProcess { .. }
+                                | Node::AdHocSubProcess { .. }
+                                | Node::CallActivity { .. }
+                        )
+                    });
+                    if has_inner_scope {
+                        continue;
+                    }
+                    out.push(
+                        LintDiagnostic::warning(
+                            sutra_bpmn::codes::PARSE_BOUNDARY_EVENT_INVALID_REF,
+                            format!(
+                                "deployment {dep_label}: process '{}' escalation boundary event \
+                                 '{id}' is attached to '{attached_to_ref}', which throws no \
+                                 escalation: it catches what is thrown beside it, at any time. Put \
+                                 the part that can escalate into a sub-process and attach it there",
+                                process.id
+                            ),
+                        )
+                        .at_node(&process.id, id),
+                    );
+                }
+            });
+        }
+    }
+}
+
 /// A loop is one step: it repeats only an activity that finishes within it. A marker the loader
-/// dropped, one on a transaction or event sub-process, and one inside an ad-hoc sub-process are
-/// refused.
+/// dropped, and one on a transaction or event sub-process, are refused.
 fn check_loop_markers(
     deployment: &LoadedDeployment,
     dep_label: &str,
@@ -5270,21 +5582,8 @@ fn check_loop_markers(
                 );
             };
             dropped_and_unrunnable_loops(process, &mut refuse);
-            visit_scopes(process, &mut |scope, inner| {
+            visit_scopes(process, &mut |_, inner| {
                 dropped_and_unrunnable_loops(inner, &mut refuse);
-                if !matches!(scope, Node::AdHocSubProcess { .. }) {
-                    return;
-                }
-                for node in inner.nodes() {
-                    if matches!(node, Node::MultiInstance { .. } | Node::StandardLoop { .. }) {
-                        refuse(
-                            node.id(),
-                            "is looped inside an ad-hoc sub-process, which would skip it; put the \
-                             loop on the ad-hoc sub-process or wrap the activity outside it"
-                                .to_string(),
-                        );
-                    }
-                }
             });
         }
     }
@@ -5752,6 +6051,137 @@ fn check_message_decodes(
                     }
                 }
             });
+        }
+    }
+}
+
+/// A referenced redactor declares no class of content, so nothing describes what it masks.
+pub const LINT_REDACTOR_NOT_DECLARED: &str = "SUTRA.LINT.REDACTOR.NOT_DECLARED";
+
+/// One `<q:redactors>` chain of a process and the variable it masks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactorSite {
+    pub node: String,
+    /// `q:source` or `q:decode`.
+    pub element: &'static str,
+    pub variable: String,
+    /// The `<q:redactor ref>` values, in order.
+    pub references: Vec<String>,
+}
+
+/// Every `<q:redactors>` chain of `process`, those of its embedded sub-processes included.
+pub fn redactor_sites(process: &ProcessDefinition) -> Vec<RedactorSite> {
+    let mut sites = Vec::new();
+    visit_nodes(process, &mut |owner, node| {
+        let mut push = |element, variable: &str, references: &[String]| {
+            if !references.is_empty() {
+                sites.push(RedactorSite {
+                    node: node.id().to_string(),
+                    element,
+                    variable: variable.to_string(),
+                    references: references.to_vec(),
+                });
+            }
+        };
+        for source in &owner.bindings_for(node.id()).sources {
+            push("q:source", &source.name, &source.redactors);
+        }
+        if let Node::DataTask { data_mapping, .. } = node {
+            for decode in &data_mapping.message_decodes {
+                push("q:decode", &decode.name, &decode.redactors);
+            }
+        }
+    });
+    sites
+}
+
+/// One node's declared audit point, with what the audit report needs to judge it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditPointSite {
+    pub node: String,
+    pub point: AuditPointBinding,
+    /// The variables declared `sensitive` that the node can see.
+    pub sensitive_variables: BTreeSet<String>,
+}
+
+/// Every declared audit point of `process`, those of its embedded sub-processes included.
+pub fn audit_point_sites(process: &ProcessDefinition) -> Vec<AuditPointSite> {
+    let sensitive = |definition: &ProcessDefinition| {
+        definition
+            .declared_variables
+            .iter()
+            .filter(|d| d.sensitive)
+            .map(|d| d.name.clone())
+            .collect::<BTreeSet<String>>()
+    };
+    let outer = sensitive(process);
+    let mut sites = Vec::new();
+    visit_nodes(process, &mut |owner, node| {
+        let bindings = owner.bindings_for(node.id());
+        let Some(point) = bindings.audit.as_ref().and_then(|a| a.point.as_ref()) else {
+            return;
+        };
+        // A loop wrapper and the activity it wraps share one id and one declaration.
+        if sites.iter().any(|s: &AuditPointSite| s.node == node.id()) {
+            return;
+        }
+        let mut sensitive_variables = sensitive(owner);
+        sensitive_variables.extend(outer.iter().cloned());
+        sites.push(AuditPointSite {
+            node: node.id().to_string(),
+            point: point.clone(),
+            sensitive_variables,
+        });
+    });
+    sites
+}
+
+/// Warn where a referenced redactor declares no class. A package's own redactor template always
+/// declares one, and it is what a deployment resolves ahead of a linked redactor of its name; a
+/// reference that resolves to nothing is another check's to report.
+fn check_redactor_declarations(
+    deployment: &LoadedDeployment,
+    dep_label: &str,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    let linked = sutra_channels::RedactorRegistry::with_builtins();
+    let in_package = |reference: &str| {
+        let logical = sutra_executor::logical_of("redactor", reference);
+        deployment.redactors.keys().any(|path| {
+            let stem = path.strip_suffix(".hbs").unwrap_or(path).replace('/', ":");
+            sutra_executor::logical_urn("redactor", &stem) == logical
+        })
+    };
+    let mut seen = BTreeSet::new();
+    for module in deployment.processes.values() {
+        for process in module.processes() {
+            if !seen.insert(process.id.clone()) {
+                continue;
+            }
+            for site in redactor_sites(process) {
+                for reference in &site.references {
+                    if in_package(reference) {
+                        continue;
+                    }
+                    let silent = linked
+                        .resolve(reference, &sutra_executor::DeploymentId::unresolved())
+                        .is_some_and(|redactor| redactor.classes().is_empty());
+                    if silent {
+                        out.push(
+                            LintDiagnostic::warning(
+                                LINT_REDACTOR_NOT_DECLARED,
+                                format!(
+                                    "deployment {dep_label}: <{} name=\"{}\"> names redactor \
+                                     '{reference}', which declares no class of content: what it \
+                                     masks is not described",
+                                    site.element, site.variable
+                                ),
+                            )
+                            .at_node(&process.id, &site.node),
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -8536,6 +8966,7 @@ mod tests {
                     name: None,
                 },
                 Node::EndEvent {
+                    throws: None,
                     id: "e1".into(),
                     name: None,
                 },
@@ -8568,6 +8999,7 @@ mod tests {
                     timer: None,
                 },
                 Node::EndEvent {
+                    throws: None,
                     id: "e2".into(),
                     name: None,
                 },

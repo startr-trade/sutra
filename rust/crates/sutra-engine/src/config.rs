@@ -27,6 +27,7 @@
 //! | `sutra.ack.deferred.sweep-interval` | `SUTRA_ACK_DEFERRED_SWEEP_INTERVAL` |
 //! | `sutra.instance.sweep-interval`    | `SUTRA_INSTANCE_SWEEP_INTERVAL`   |
 //! | `sutra.instance.claim-timeout`     | `SUTRA_INSTANCE_CLAIM_TIMEOUT`    |
+//! | `sutra.instance.max-pass-duration` | `SUTRA_INSTANCE_MAX_PASS_DURATION` |
 //! | `sutra.instance.retention`         | `SUTRA_INSTANCE_RETENTION`        |
 //! | `sutra.instance.retention-sweep-interval` | `SUTRA_INSTANCE_RETENTION_SWEEP_INTERVAL` |
 //! | `sutra.engine.shards`             | `SUTRA_ENGINE_SHARDS`             |
@@ -42,17 +43,28 @@
 //! | `sutra.audit.jsonl.path`          | `SUTRA_AUDIT_JSONL`               |
 //! | `sutra.audit.otel.endpoint`       | `SUTRA_AUDIT_OTEL_ENDPOINT`       |
 //! | `sutra.audit.otel.service-name`   | `SUTRA_AUDIT_OTEL_SERVICE_NAME`   |
+//! | `sutra.audit.otel.max-record-bytes` | `SUTRA_AUDIT_OTEL_MAX_RECORD_BYTES` |
+//! | `sutra.audit.message-text`        | `SUTRA_AUDIT_MESSAGE_TEXT`        |
+//! | `sutra.audit.message-text-max-bytes` | `SUTRA_AUDIT_MESSAGE_TEXT_MAX_BYTES` |
 //! | `sutra.audit.sql` (deprecated)    | `SUTRA_AUDIT_SQL`                 |
 //! | `sutra.audit.sql.url`             | `SUTRA_AUDIT_SQL_URL`             |
 //! | `sutra.audit.sql.username`        | `SUTRA_AUDIT_SQL_USERNAME`        |
 //! | `sutra.audit.sql.password`        | `SUTRA_AUDIT_SQL_PASSWORD`        |
 //! | `sutra.audit.sql.max-connections` | `SUTRA_AUDIT_SQL_MAX_CONNECTIONS` |
+//! | `sutra.audit.sql.adopt-unowned`   | `SUTRA_AUDIT_SQL_ADOPT_UNOWNED`   |
 //! | `sutra.audit.retention`           | `SUTRA_AUDIT_RETENTION`           |
 //! | `sutra.audit.retention-sweep-interval` | `SUTRA_AUDIT_RETENTION_SWEEP_INTERVAL` |
 //! | `sutra.audit.retention-batch`     | `SUTRA_AUDIT_RETENTION_BATCH`     |
+//! | `sutra.audit.redaction`           | `SUTRA_AUDIT_REDACTION`           |
+//! | `sutra.audit.redaction.off-until` | `SUTRA_AUDIT_REDACTION_OFF_UNTIL` |
+//! | `sutra.audit.redaction.off-reason` | `SUTRA_AUDIT_REDACTION_OFF_REASON` |
+//! | `sutra.audit.redaction.deployments` | `SUTRA_AUDIT_REDACTION_DEPLOYMENTS` |
 //! | `sutra.audit.spool.dir`           | `SUTRA_AUDIT_SPOOL_DIR`           |
 //! | `sutra.audit.spool.segment-bytes` | `SUTRA_AUDIT_SPOOL_SEGMENT_BYTES` |
 //! | `sutra.audit.spool.sync-linger-ms` | `SUTRA_AUDIT_SPOOL_SYNC_LINGER_MS` |
+//! | `sutra.audit.spool.idle-sync-ms`  | `SUTRA_AUDIT_SPOOL_IDLE_SYNC_MS`  |
+//! | `sutra.audit.hand-over.enabled`   | `SUTRA_AUDIT_HAND_OVER_ENABLED`   |
+//! | `sutra.audit.hand-over.max-bytes` | `SUTRA_AUDIT_HAND_OVER_MAX_BYTES` |
 //! | `sutra.audit.spool.max-bytes`     | `SUTRA_AUDIT_SPOOL_MAX_BYTES`     |
 //! | `sutra.audit.spool.sync-timeout`  | `SUTRA_AUDIT_SPOOL_SYNC_TIMEOUT`  |
 //! | `sutra.audit.spool.retain`        | `SUTRA_AUDIT_SPOOL_RETAIN`        |
@@ -174,8 +186,9 @@ pub struct EngineConfig {
     /// own `max-body-bytes` (`sutra.http.max-body-bytes`). Default 2 MiB; clamped to
     /// 1 KiB..=1 GiB with a WARN. A larger body answers 413 `SUTRA.INBOUND.BODY_TOO_LARGE`.
     pub http_max_body_bytes: usize,
-    /// The ENGINE-INTERNAL datasource (the engine tables: instance/outbox/lease/audit). Never a
-    /// module's business store — those own their connections in `datastores.yaml`.
+    /// The ENGINE-INTERNAL datasource (the engine tables: instance, outbox, lease, and the audit
+    /// records that wait to be shipped to their store). Never a module's business store — those
+    /// own their connections in `datastores.yaml`.
     pub datasource_url: Option<String>,
     pub datasource_username: Option<String>,
     pub datasource_password: Option<String>,
@@ -222,7 +235,9 @@ pub struct EngineConfig {
     /// The stuck-instance scanner knobs (`sutra.instance.*`): the sweep cadence
     /// (`sweep-interval`, default `PT1M`) and how long a per-instance ownership claim
     /// survives an owner's silence before the sweep clears it (`claim-timeout`, default
-    /// `PT5M`). See [`crate::sweeper::StuckInstanceScanner`].
+    /// `PT5M`). A running pass keeps its claim fresh for at most `max-pass-duration` (default
+    /// `PT1H`, `PT0S` for no limit). See [`crate::sweeper::StuckInstanceScanner`] and
+    /// [`crate::claim_keeper`].
     pub instance_sweep: crate::sweeper::StuckInstanceScannerConfig,
     /// The execution shard-router knobs (`sutra.engine.shards` /
     /// `sutra.engine.shard-queue-capacity`): the actor-lane count (default 1 —
@@ -262,8 +277,9 @@ pub struct EngineConfig {
     /// reference them by name (`pool:`); a deployment naming an undeclared pool, or one whose
     /// `tenants` allow-list excludes the channel's tenant, fails to load. Empty by default.
     pub capacity_pools: Vec<sutra_channels::CapacityPool>,
-    /// The declared object stores (`sutra.object-stores.<name>.*`), sorted by name; installed at
-    /// boot into [`sutra_objectstore::registry`].
+    /// The declared object stores (`sutra.object-stores.<name>.*`), sorted by name; built at
+    /// boot into the engine's own [`sutra_objectstore::ObjectStores`] and installed into
+    /// [`sutra_objectstore::registry`].
     pub object_stores: Vec<ObjectStoreConfig>,
     /// TEST-ONLY seam (P1-7 time-skipping test runtime): installs a [`sutra_executor::TestClock`]
     /// as the "now" every temporal read in this boot uses — the executor's `now_supplier` (park
@@ -282,6 +298,8 @@ pub struct EngineConfig {
     /// the deployment declares it (normally as `transport: local`). Unset (the default): no
     /// events are collected.
     pub connectivity_events_channel: Option<String>,
+    /// For a program that starts an engine itself; see [`BootSettings`].
+    pub boot: BootSettings,
 }
 
 impl Default for EngineConfig {
@@ -318,8 +336,20 @@ impl Default for EngineConfig {
             object_stores: Vec::new(),
             now_override: None,
             connectivity_events_channel: None,
+            boot: BootSettings::default(),
         }
     }
+}
+
+/// What a program that starts an engine itself sets in place of variables of the process, which
+/// every engine of the process reads. No key and no variable of its own: `None` reads the
+/// variable as before.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootSettings {
+    /// The migration roots, in place of `SUTRA_DB_MIGRATIONS` and `SUTRA_AUDIT_DB_MIGRATIONS`.
+    pub migration_roots: Option<Vec<PathBuf>>,
+    /// The timer poller's tick, in place of `SUTRA_TIMER_TICK_MS`.
+    pub timer_tick: Option<std::time::Duration>,
 }
 
 /// The `/admin/*` OIDC gating config (`sutra.admin.oidc.*`). The engine validates a
@@ -426,7 +456,7 @@ impl Default for RetryConfig {
 /// The engine's audit-store config. Each store field enables one built-in
 /// [`sutra_channels::AuditSink`]; the assembly opens the spool when at least one is enabled and
 /// starts one shipper per store. `Default` = every store off (no spool, no audit emission).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditConfig {
     /// `sutra.audit.jsonl.path` — when set, the JSONL sink appends per-instance/per-node events to
     /// this file (the shape `sutra audit-replay --from-jsonl` reads).
@@ -445,14 +475,83 @@ pub struct AuditConfig {
     /// audit pipeline's resource too, over `OTEL_RESOURCE_ATTRIBUTES` — so audit records name the
     /// same deployment or run as the engine telemetry.
     pub otel_resource_attributes: Vec<(String, String)>,
-    /// `sutra.audit.sql.*` — the SQL audit store, on a database of its own: audit never shares
-    /// the engine's operational database.
+    /// `sutra.audit.otel.max-record-bytes` — the largest record the OTel-log store exports; a
+    /// longer message text is cut to what fits.
+    pub otel_max_record_bytes: usize,
+    /// `sutra.audit.message-text` and `sutra.audit.message-text-max-bytes` — whether an audit
+    /// point's `message` field is kept, and up to how many bytes. Off by default: message text is
+    /// the most sensitive thing an audit record can hold.
+    pub message_text: sutra_executor::MessageTextPolicy,
+    /// `sutra.audit.sql.*` — the SQL audit store, on a database of its own: the store never shares
+    /// the engine's operational database. With the hand-over (`hand_over`), records pass through
+    /// that database on their way to a store.
     pub sql: AuditSqlConfig,
+    /// `sutra.audit.sql.adopt-unowned` — whether the engine takes over the records that name no
+    /// engine (written before 0.9.4). Without a SQL audit store it has no effect.
+    pub sql_adopt_unowned: bool,
     /// `sutra.audit.retention*` — how long audit is kept.
     pub retention: AuditRetentionConfig,
+    /// `sutra.audit.redaction*` — the redaction-off window.
+    pub redaction: AuditRedactionConfig,
     /// The durable spool every audit event passes through, its shippers, the JSONL file store,
     /// the engine's default store and the shutdown budget.
     pub spool: AuditSpoolSettings,
+    /// `sutra.audit.hand-over.*`: the records a step writes into the engine database with its own
+    /// transaction. They stay there until each store's task has shipped them, and are in that
+    /// database's write-ahead log and backups. Records made while redaction is off are not handed
+    /// over; they take the spool.
+    pub hand_over: HandOverConfig,
+}
+
+/// `sutra.audit.hand-over.*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandOverConfig {
+    /// `sutra.audit.hand-over.enabled`: whether passes hand their records over. Off, every pass
+    /// takes the spool; what waits in the table is still shipped.
+    pub enabled: bool,
+    /// `sutra.audit.hand-over.max-bytes`: the records that may wait for one store before new
+    /// passes take the spool.
+    pub max_bytes: u64,
+}
+
+/// The least `sutra.audit.hand-over.max-bytes`.
+const HAND_OVER_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The most `sutra.audit.spool.idle-sync-ms`.
+const IDLE_SYNC_MAX_MS: u64 = 1_000;
+
+impl Default for HandOverConfig {
+    fn default() -> HandOverConfig {
+        HandOverConfig {
+            enabled: true,
+            max_bytes: 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// The bounds of `sutra.audit.otel.max-record-bytes`; the upper one is the default.
+const OTEL_RECORD_BYTES: std::ops::RangeInclusive<usize> = 65_536..=2_097_152;
+
+/// The bounds of `sutra.audit.message-text-max-bytes`.
+const MESSAGE_TEXT_BYTES: std::ops::RangeInclusive<usize> = 1_024..=4_194_304;
+
+impl Default for AuditConfig {
+    fn default() -> AuditConfig {
+        AuditConfig {
+            jsonl_path: None,
+            otel_endpoint: None,
+            otel_service_name: None,
+            otel_resource_attributes: Vec::new(),
+            otel_max_record_bytes: *OTEL_RECORD_BYTES.end(),
+            message_text: Default::default(),
+            sql: Default::default(),
+            sql_adopt_unowned: Default::default(),
+            retention: Default::default(),
+            redaction: Default::default(),
+            spool: Default::default(),
+            hand_over: Default::default(),
+        }
+    }
 }
 
 /// The audit spool and what ships it (`sutra.audit.spool.*`, `sutra.audit.jsonl.*`,
@@ -482,6 +581,104 @@ impl Default for AuditSpoolSettings {
             default_sink: None,
             shutdown_timeout: std::time::Duration::from_secs(10),
         }
+    }
+}
+
+/// The redaction-off window as configured (`sutra.audit.redaction*`). `Default` = redaction on.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AuditRedactionConfig {
+    /// The window to open; `None` = redaction is on.
+    pub off: Option<AuditRedactionOff>,
+    /// `off` was configured with an end that has passed: the engine starts with redaction on.
+    pub passed_until: Option<String>,
+    /// Keys of the window that are set without `off`, and so do nothing.
+    pub ignored_keys: Vec<&'static str>,
+}
+
+/// A configured window that has not ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRedactionOff {
+    /// `sutra.audit.redaction.off-until`: the instant redaction comes back on.
+    pub until: time::OffsetDateTime,
+    /// `sutra.audit.redaction.off-reason`, recorded with the window.
+    pub reason: String,
+    /// `sutra.audit.redaction.deployments`: deployment ids or module keys; empty = all.
+    pub deployments: std::collections::BTreeSet<String>,
+}
+
+/// `SUTRA.CONFIG.AUDIT.REDACTION_INVALID`: another value than `on` or `off`, a malformed
+/// instant, a reason that is too long.
+pub const AUDIT_REDACTION_INVALID: &str = "SUTRA.CONFIG.AUDIT.REDACTION_INVALID";
+/// `SUTRA.CONFIG.AUDIT.REDACTION_UNTIL_REQUIRED`: `off` without `off-until`.
+pub const AUDIT_REDACTION_UNTIL_REQUIRED: &str = "SUTRA.CONFIG.AUDIT.REDACTION_UNTIL_REQUIRED";
+/// `SUTRA.CONFIG.AUDIT.REDACTION_REASON_REQUIRED`: `off` without `off-reason`.
+pub const AUDIT_REDACTION_REASON_REQUIRED: &str = "SUTRA.CONFIG.AUDIT.REDACTION_REASON_REQUIRED";
+/// `SUTRA.CONFIG.AUDIT.REDACTION_UNTIL_TOO_FAR`: `off-until` more than 7 days ahead.
+pub const AUDIT_REDACTION_UNTIL_TOO_FAR: &str = "SUTRA.CONFIG.AUDIT.REDACTION_UNTIL_TOO_FAR";
+
+/// The most characters `off-reason` may have.
+const AUDIT_REDACTION_REASON_MAX: usize = 500;
+
+/// Log what the window's keys ask for that has no effect: an end that has passed, and keys set
+/// without `off`.
+pub fn warn_audit_redaction_keys(redaction: &AuditRedactionConfig) {
+    if let Some(until) = &redaction.passed_until {
+        tracing::warn!(
+            until = %until,
+            "sutra.audit.redaction.off-until has passed: redaction is on; the \
+             sutra.audit.redaction keys can be removed"
+        );
+    }
+    if !redaction.ignored_keys.is_empty() {
+        tracing::warn!(
+            keys = %redaction.ignored_keys.join(", "),
+            "keys ignored: they have an effect only with sutra.audit.redaction=off"
+        );
+    }
+}
+
+/// `SUTRA.CONFIG.AUDIT.NO_RETENTION`: a WARN at start for each audit store that keeps every
+/// record. The engine sets no period of its own: deleting audit is the operator's decision.
+pub const AUDIT_NO_RETENTION: &str = "SUTRA.CONFIG.AUDIT.NO_RETENTION";
+
+/// Log one WARN [`AUDIT_NO_RETENTION`] for each configured audit store without a retention,
+/// naming the store, the key to set and what happens when its disk fills.
+pub fn warn_unbounded_audit_stores(audit: &AuditConfig) {
+    let warn = |store: &str, key: &str, message: &str| {
+        tracing::warn!(code = AUDIT_NO_RETENTION, store, key, "{message}");
+    };
+    if audit.sql.url.is_some() && audit.retention.retention.is_none() {
+        warn(
+            "sql",
+            "sutra.audit.retention",
+            "the SQL audit store keeps every record: set sutra.audit.retention. When the audit \
+             database's disk is full nothing more can be stored, the audit spool fills up and the \
+             engine stops taking work",
+        );
+    }
+    if audit
+        .spool
+        .files
+        .as_ref()
+        .is_some_and(|files| files.retention.is_none())
+    {
+        warn(
+            "jsonl",
+            "sutra.audit.jsonl.retention",
+            "the audit file store keeps every file: set sutra.audit.jsonl.retention. When its \
+             disk is full nothing more can be stored, the audit spool fills up and the engine \
+             stops taking work",
+        );
+    }
+    if audit.jsonl_path.is_some() {
+        warn(
+            "jsonl",
+            "sutra.audit.jsonl.dir",
+            "the single audit file has no retention and grows without end: use \
+             sutra.audit.jsonl.dir with sutra.audit.jsonl.retention instead. When its disk is \
+             full nothing more can be stored, the audit spool fills up and the engine stops \
+             taking work",
+        );
     }
 }
 
@@ -582,7 +779,8 @@ pub fn audit_db_placement(
     if database(&audit) == database(&engine) {
         return Err(ConfigError(format!(
             "{AUDIT_SHARES_ENGINE_DB}: sutra.audit.sql.url names the engine's own database \
-             ({}:{}/{}) — audit never shares the engine's operational database; point it at a \
+             ({}:{}/{}) — the audit store never shares the engine's operational database, which \
+             holds a step's records only until they are shipped to the store; point it at a \
              database of its own",
             audit.get_host(),
             audit.get_port(),
@@ -787,7 +985,7 @@ impl EngineConfig {
     }
 
     /// Pure resolution over explicit sources (unit-testable without process-global env).
-    fn from_sources(
+    pub(crate) fn from_sources(
         file: &BTreeMap<String, String>,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<EngineConfig, ConfigError> {
@@ -1063,6 +1261,18 @@ impl EngineConfig {
                     ConfigError(format!("sutra.instance.claim-timeout: '{raw}' — {e}"))
                 })?,
             },
+            max_pass_duration: match value(
+                "sutra.instance.max-pass-duration",
+                "SUTRA_INSTANCE_MAX_PASS_DURATION",
+            )? {
+                None => instance_sweep_defaults.max_pass_duration,
+                Some(raw) => {
+                    let limit = parse_duration(&raw).map_err(|e| {
+                        ConfigError(format!("sutra.instance.max-pass-duration: '{raw}' — {e}"))
+                    })?;
+                    (!limit.is_zero()).then_some(limit)
+                }
+            },
             inflight_chain_max_age: match value(
                 "sutra.instance.inflight-chain-max-age",
                 "SUTRA_INSTANCE_INFLIGHT_CHAIN_MAX_AGE",
@@ -1104,6 +1314,15 @@ impl EngineConfig {
                  tick can be cleared while its owner is still mid-step",
                 instance_sweep.claim_timeout, instance_sweep.interval
             )));
+        }
+        if let Some(limit) = instance_sweep.max_pass_duration {
+            if limit < instance_sweep.claim_timeout {
+                return Err(ConfigError(format!(
+                    "sutra.instance.max-pass-duration ({limit:?}) must not be below \
+                     sutra.instance.claim-timeout ({:?}); PT0S sets no limit",
+                    instance_sweep.claim_timeout
+                )));
+            }
         }
 
         // The execution shard-router knobs (`sutra.engine.*`).
@@ -1249,6 +1468,14 @@ impl EngineConfig {
             datasource_username.as_deref(),
         )?;
         let audit_retention = parse_audit_retention(&value)?;
+        let audit_redaction = parse_audit_redaction(&value, time::OffsetDateTime::now_utc())?;
+        let adopt_unowned = match value(
+            "sutra.audit.sql.adopt-unowned",
+            "SUTRA_AUDIT_SQL_ADOPT_UNOWNED",
+        )? {
+            None => false,
+            Some(raw) => parse_bool(&raw, "sutra.audit.sql.adopt-unowned")?,
+        };
         let incident_sql = match value("sutra.incident.sql", "SUTRA_INCIDENT_SQL")? {
             None => false,
             Some(raw) => parse_bool(&raw, "sutra.incident.sql")?,
@@ -1299,9 +1526,20 @@ impl EngineConfig {
                 .filter(|s| !s.is_empty()),
                 otel_resource_attributes: crate::otel::TelemetryConfig::from_sources(file, env)
                     .resource_attributes,
+                otel_max_record_bytes: bounded_bytes(
+                    &value,
+                    "sutra.audit.otel.max-record-bytes",
+                    "SUTRA_AUDIT_OTEL_MAX_RECORD_BYTES",
+                    OTEL_RECORD_BYTES,
+                    *OTEL_RECORD_BYTES.end(),
+                )?,
+                message_text: parse_message_text(&value)?,
                 sql: audit_sql,
+                sql_adopt_unowned: adopt_unowned,
                 spool: parse_audit_spool(&value, &audit_retention)?,
                 retention: audit_retention,
+                redaction: audit_redaction,
+                hand_over: parse_hand_over(&value)?,
             },
             telemetry: crate::otel::TelemetryConfig::from_sources(file, env),
             admin_auth: AdminAuthConfig {
@@ -1349,6 +1587,7 @@ impl EngineConfig {
             // this is constructing an `EngineConfig` from Rust code, never config-driven.
             now_override: None,
             connectivity_events_channel,
+            boot: BootSettings::default(),
         })
     }
 }
@@ -1580,7 +1819,7 @@ fn parse_http_max_body_bytes(raw: &str) -> Result<usize, ConfigError> {
     Ok(bytes)
 }
 
-fn parse_duration(raw: &str) -> Result<std::time::Duration, String> {
+pub(crate) fn parse_duration(raw: &str) -> Result<std::time::Duration, String> {
     let value = raw.trim();
     if value.is_empty() {
         return Err("empty duration".to_string());
@@ -1664,8 +1903,8 @@ fn parse_audit_sql(
         (Some(true), false) => {
             return Err(ConfigError(format!(
                 "{AUDIT_SQL_URL_REQUIRED}: sutra.audit.sql=true needs sutra.audit.sql.url \
-                 (SUTRA_AUDIT_SQL_URL): SQL audit is written to a database of its own, never to \
-                 the engine's datasource. Set the URL of the audit database, or remove \
+                 (SUTRA_AUDIT_SQL_URL): SQL audit is kept in a database of its own. The engine's \
+                 datasource holds records only until they are shipped there. Set the URL of the audit database, or remove \
                  sutra.audit.sql"
             )))
         }
@@ -1759,6 +1998,109 @@ fn parse_audit_retention(value: &ConfigValue) -> Result<AuditRetentionConfig, Co
     })
 }
 
+/// The redaction-off window (`sutra.audit.redaction*`), judged at `now`. The end is an instant
+/// and not a duration: a duration would begin again at every restart.
+fn parse_audit_redaction(
+    value: &ConfigValue,
+    now: time::OffsetDateTime,
+) -> Result<AuditRedactionConfig, ConfigError> {
+    let set = |key: &str, canonical: &str| -> Result<Option<String>, ConfigError> {
+        Ok(value(key, canonical)?
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty()))
+    };
+    let invalid = |detail: String| ConfigError(format!("{AUDIT_REDACTION_INVALID}: {detail}"));
+    let mode = set("sutra.audit.redaction", "SUTRA_AUDIT_REDACTION")?;
+    let until = set(
+        "sutra.audit.redaction.off-until",
+        "SUTRA_AUDIT_REDACTION_OFF_UNTIL",
+    )?;
+    let reason = set(
+        "sutra.audit.redaction.off-reason",
+        "SUTRA_AUDIT_REDACTION_OFF_REASON",
+    )?;
+    let deployments = set(
+        "sutra.audit.redaction.deployments",
+        "SUTRA_AUDIT_REDACTION_DEPLOYMENTS",
+    )?;
+    let off = match mode.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("on") => false,
+        Some("off") => true,
+        Some(other) => {
+            return Err(invalid(format!(
+                "sutra.audit.redaction: '{other}' is not 'on' or 'off'"
+            )))
+        }
+    };
+    if !off {
+        let ignored_keys = [
+            ("sutra.audit.redaction.off-until", until.is_some()),
+            ("sutra.audit.redaction.off-reason", reason.is_some()),
+            ("sutra.audit.redaction.deployments", deployments.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(key, is_set)| is_set.then_some(key))
+        .collect();
+        return Ok(AuditRedactionConfig {
+            ignored_keys,
+            ..Default::default()
+        });
+    }
+    let Some(until_text) = until else {
+        return Err(ConfigError(format!(
+            "{AUDIT_REDACTION_UNTIL_REQUIRED}: sutra.audit.redaction=off requires \
+             sutra.audit.redaction.off-until"
+        )));
+    };
+    let until =
+        time::OffsetDateTime::parse(&until_text, &time::format_description::well_known::Rfc3339)
+            .map_err(|e| {
+                invalid(format!(
+            "sutra.audit.redaction.off-until: '{until_text}' is not an RFC 3339 instant with an \
+             offset: {e}"
+        ))
+            })?;
+    let Some(reason) = reason else {
+        return Err(ConfigError(format!(
+            "{AUDIT_REDACTION_REASON_REQUIRED}: sutra.audit.redaction=off requires \
+             sutra.audit.redaction.off-reason"
+        )));
+    };
+    if reason.chars().count() > AUDIT_REDACTION_REASON_MAX {
+        return Err(invalid(format!(
+            "sutra.audit.redaction.off-reason is longer than {AUDIT_REDACTION_REASON_MAX} \
+             characters"
+        )));
+    }
+    if until <= now {
+        return Ok(AuditRedactionConfig {
+            passed_until: Some(until_text),
+            ..Default::default()
+        });
+    }
+    if until - now > sutra_channels::REDACTION_WINDOW_MAX {
+        return Err(ConfigError(format!(
+            "{AUDIT_REDACTION_UNTIL_TOO_FAR}: sutra.audit.redaction.off-until '{until_text}' is \
+             more than 7 days ahead"
+        )));
+    }
+    let deployments = deployments
+        .iter()
+        .flat_map(|list| list.split(','))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(AuditRedactionConfig {
+        off: Some(AuditRedactionOff {
+            until,
+            reason,
+            deployments,
+        }),
+        ..Default::default()
+    })
+}
+
 /// Parse a lenient boolean (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`, case-insensitive).
 fn parse_bool(raw: &str, key: &str) -> Result<bool, ConfigError> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -1786,6 +2128,111 @@ fn duration_key(
             parse_duration(&raw).map_err(|e| ConfigError(format!("{file_key}: '{raw}' — {e}")))
         }
     }
+}
+
+/// A byte count within `bounds`, `default` when unset; anything else is a startup error naming
+/// its key.
+#[allow(clippy::type_complexity)]
+fn bounded_bytes(
+    value: &dyn Fn(&str, &str) -> Result<Option<String>, ConfigError>,
+    file_key: &str,
+    canonical: &str,
+    bounds: std::ops::RangeInclusive<usize>,
+    default: usize,
+) -> Result<usize, ConfigError> {
+    let Some(raw) = value(file_key, canonical)? else {
+        return Ok(default);
+    };
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| bounds.contains(n))
+        .ok_or_else(|| {
+            ConfigError(format!(
+                "{file_key}: '{raw}' is not a byte count from {} to {}",
+                bounds.start(),
+                bounds.end()
+            ))
+        })
+}
+
+/// Parse `sutra.audit.message-text` (`on` | `off`) and `sutra.audit.message-text-max-bytes`.
+#[allow(clippy::type_complexity)]
+fn parse_message_text(
+    value: &dyn Fn(&str, &str) -> Result<Option<String>, ConfigError>,
+) -> Result<sutra_executor::MessageTextPolicy, ConfigError> {
+    let default = sutra_executor::MessageTextPolicy::default();
+    let keep = match value("sutra.audit.message-text", "SUTRA_AUDIT_MESSAGE_TEXT")? {
+        None => default.keep,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => default.keep,
+            "on" => true,
+            "off" => false,
+            _ => {
+                return Err(ConfigError(format!(
+                    "sutra.audit.message-text: '{raw}' is not 'on' or 'off'"
+                )))
+            }
+        },
+    };
+    let max_bytes = bounded_bytes(
+        value,
+        "sutra.audit.message-text-max-bytes",
+        "SUTRA_AUDIT_MESSAGE_TEXT_MAX_BYTES",
+        MESSAGE_TEXT_BYTES,
+        default.max_bytes,
+    )?;
+    Ok(sutra_executor::MessageTextPolicy { keep, max_bytes })
+}
+
+/// Parse `sutra.audit.spool.idle-sync-ms`: 0 to 1,000.
+#[allow(clippy::type_complexity)]
+fn parse_idle_sync(
+    value: &dyn Fn(&str, &str) -> Result<Option<String>, ConfigError>,
+    default: std::time::Duration,
+) -> Result<std::time::Duration, ConfigError> {
+    let key = "sutra.audit.spool.idle-sync-ms";
+    let Some(raw) = value(key, "SUTRA_AUDIT_SPOOL_IDLE_SYNC_MS")? else {
+        return Ok(default);
+    };
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|ms| *ms <= IDLE_SYNC_MAX_MS)
+        .map(std::time::Duration::from_millis)
+        .ok_or_else(|| {
+            ConfigError(format!(
+                "{key}: '{raw}' is not a number of milliseconds from 0 to {IDLE_SYNC_MAX_MS}"
+            ))
+        })
+}
+
+/// Parse `sutra.audit.hand-over.enabled` and `sutra.audit.hand-over.max-bytes`.
+#[allow(clippy::type_complexity)]
+fn parse_hand_over(
+    value: &dyn Fn(&str, &str) -> Result<Option<String>, ConfigError>,
+) -> Result<HandOverConfig, ConfigError> {
+    let default = HandOverConfig::default();
+    let key = "sutra.audit.hand-over.enabled";
+    let enabled = match value(key, "SUTRA_AUDIT_HAND_OVER_ENABLED")? {
+        None => default.enabled,
+        Some(raw) => parse_bool(&raw, key)?,
+    };
+    let key = "sutra.audit.hand-over.max-bytes";
+    let max_bytes = match value(key, "SUTRA_AUDIT_HAND_OVER_MAX_BYTES")? {
+        None => default.max_bytes,
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n >= HAND_OVER_MIN_BYTES)
+            .ok_or_else(|| {
+                ConfigError(format!(
+                    "{key}: '{raw}' is not a byte count of at least {HAND_OVER_MIN_BYTES}"
+                ))
+            })?,
+    };
+    Ok(HandOverConfig { enabled, max_bytes })
 }
 
 /// Parse the audit spool, shipper and JSONL file-store keys. A malformed value is a startup error
@@ -1833,6 +2280,7 @@ fn parse_audit_spool(
             "SUTRA_AUDIT_SPOOL_SYNC_LINGER_MS",
             spool_defaults.sync_linger.as_millis() as u64,
         )?),
+        idle_sync: parse_idle_sync(value, spool_defaults.idle_sync)?,
         max_bytes: positive(
             "sutra.audit.spool.max-bytes",
             "SUTRA_AUDIT_SPOOL_MAX_BYTES",

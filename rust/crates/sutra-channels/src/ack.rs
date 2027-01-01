@@ -12,12 +12,16 @@
 //! connection instead (the sync reply IS the ack) — this registry serves broker-style
 //! transports, per the ack-mode contract.
 //!
+//! An instance is settled after the commit that ended it, by the dispatcher that made it: a
+//! pass that reaches End or fails has settled nothing until its step is stored.
+//!
 //! Threading: the registry is `Send + Sync` (`Mutex` interior, `Send` callbacks) because
 //! it is shared across three seams — REGISTRATION happens on the engine actor thread
 //! (inside `ChannelEngine::dispatch_deferred`'s park arm, BEFORE `commit_park` and
 //! withdrawn on a failed commit, so a terminal event for the instance — from this lane
 //! or, under the shard router, any other — always finds the registration), terminal
-//! events fire via the executor listener bus, and `sweep_timeouts()` runs on a tokio
+//! events are reported by the dispatcher of whichever lane ended the instance, and
+//! `sweep_timeouts()` runs on a tokio
 //! interval task.
 //! Callbacks are `Send` closures over the transport's native ack/nack (they cross from
 //! the transport task into the actor thread with the dispatch request).
@@ -31,7 +35,7 @@ use crate::codes;
 type AckCallback = Box<dyn FnMut() + Send>;
 
 /// Fire an ack/nack callback, SWALLOWING any panic it raises — a misbehaving broker
-/// callback must never corrupt the registry or unwind through the executor listener bus
+/// callback must never corrupt the registry or unwind through the dispatcher
 /// (the "swallow callback exception" contract). The callback is
 /// invoked outside any registry lock, so catching the unwind here is re-entrancy-safe.
 fn fire_swallowing(callback: &mut AckCallback) {
@@ -201,49 +205,6 @@ impl DeferredAckRegistry {
         let mut entries = self.entries.lock().expect("deferred-ack registry");
         let idx = entries.iter().position(|p| p.instance_id == instance_id)?;
         entries.remove(idx)
-    }
-}
-
-/// The wiring: the registry observes the engine's execution-listener bus and fires
-/// the matching callback exactly once when the instance reaches a terminal state.
-/// Register via `TokenExecutor::builder(...).with_listener(registry)` (the engine
-/// assembly wraps its shared `Arc` in [`DeferredAckListener`] for the `Rc` bus).
-impl sutra_executor::listener::ExecutionListener for DeferredAckRegistry {
-    fn on_instance_completed(&self, event: &sutra_executor::listener::InstanceEvent) {
-        DeferredAckRegistry::on_instance_completed(self, &event.instance_id);
-    }
-
-    fn on_instance_failed(
-        &self,
-        event: &sutra_executor::listener::InstanceEvent,
-        _diagnostic: &sutra_bpmn::SutraError,
-    ) {
-        DeferredAckRegistry::on_instance_failed(self, &event.instance_id);
-    }
-}
-
-/// `Rc`-bus adapter: the engine shares ONE registry (`Arc` — actor thread + sweep task +
-/// activation flips) while the executor's listener fan-out is `Rc<dyn ExecutionListener>`;
-/// this newtype lets the same instance ride both.
-pub struct DeferredAckListener(std::sync::Arc<DeferredAckRegistry>);
-
-impl DeferredAckListener {
-    pub fn new(registry: std::sync::Arc<DeferredAckRegistry>) -> DeferredAckListener {
-        DeferredAckListener(registry)
-    }
-}
-
-impl sutra_executor::listener::ExecutionListener for DeferredAckListener {
-    fn on_instance_completed(&self, event: &sutra_executor::listener::InstanceEvent) {
-        DeferredAckRegistry::on_instance_completed(&self.0, &event.instance_id);
-    }
-
-    fn on_instance_failed(
-        &self,
-        event: &sutra_executor::listener::InstanceEvent,
-        _diagnostic: &sutra_bpmn::SutraError,
-    ) {
-        DeferredAckRegistry::on_instance_failed(&self.0, &event.instance_id);
     }
 }
 
@@ -476,7 +437,7 @@ mod tests {
     #[test]
     fn a_panicking_ack_callback_is_swallowed_and_the_registry_stays_usable() {
         // The "swallow callback exception" contract: a misbehaving broker callback must
-        // never unwind through the executor listener bus. (The "thread panicked" line
+        // never unwind through the dispatcher. (The "thread panicked" line
         // this prints on stderr is expected and harmless.)
         let registry = DeferredAckRegistry::new(8, HOUR);
         registry.register("boom", "ch", || panic!("ack blew up"), || {});

@@ -380,8 +380,9 @@ Since 0.6.20 a package can map its declared paths to requirements, and a deploym
   a key that matches no declared path) and `SUTRA.CONFIG.COVERAGE.MAPPING_ROUTE_UNMAPPED` (warning, a declared path
   the map leaves out, counted at weight 1).
 - **Cycles.** `sutra coverage cycle declare|activate|deactivate <LABEL>` and `sutra coverage cycle list`, plus `--cycle`
-  on `coverage check` and `coverage reset`. While a cycle is active, every mark for that deployment records to it.
-  A mark belongs to the cycle active when its instance completes. One cycle can be active per deployment: a second
+  on `coverage check` and `coverage reset`. While a cycle is active, the instances that start count for it.
+  From 0.9.4 a mark belongs to the cycle that was active when its instance started (before, when it completed), so a
+  deactivated cycle can still gain marks until its instances have ended. One cycle can be active per deployment: a second
   activation is refused (`SUTRA.RUNTIME.COVERAGE.CYCLE_ALREADY_ACTIVE`), as is activating an undeclared label
   (`CYCLE_UNDECLARED`); reactivating a cycle continues it. With none active, coverage records as before, and `check`
   and `reset` without `--cycle` read the marks recorded outside any cycle. Cycles belong to a deployment id, so a

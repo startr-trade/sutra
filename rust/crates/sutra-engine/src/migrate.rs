@@ -153,22 +153,44 @@ pub struct DeploymentNodeIndex {
     /// operation (subject erasure) can enumerate a tenant's live deployments from this map,
     /// whatever their source — a watched directory leaves the deployment archive table empty.
     tenant: String,
+    /// The audit store of each audited process, empty when the deploy resolved none. A process
+    /// without an entry is not audited.
+    audit_sinks: BTreeMap<String, String>,
+    /// The audit store of the deployment's first audited process, in the order of its modules:
+    /// where an event about the deployment as a whole goes.
+    first_audit_sink: Option<String>,
+    /// The inbound channels the deployment declares.
+    intake: Vec<sutra_channels::IntakeKey>,
 }
 
 impl DeploymentNodeIndex {
     /// Build the index from a deployment's parsed BPMN modules.
     pub(crate) fn of_modules(modules: &[Arc<ProcessModule>]) -> DeploymentNodeIndex {
         let mut processes = BTreeMap::new();
+        let mut audit_sinks = BTreeMap::new();
+        let mut first_audit_sink = None;
         for module in modules {
             for process in module.processes() {
                 let mut nodes = ProcessNodeIndex::new();
                 index_process(process, &mut nodes);
                 processes.insert(process.id.clone(), nodes);
+                let audited = process
+                    .audit
+                    .as_ref()
+                    .filter(|a| a.capture != sutra_bpmn::qbindings::AuditCapture::None);
+                if let Some(audit) = audited {
+                    let sink = audit.sink.clone().unwrap_or_default();
+                    first_audit_sink.get_or_insert_with(|| sink.clone());
+                    audit_sinks.insert(process.id.clone(), sink);
+                }
             }
         }
         DeploymentNodeIndex {
             processes,
             tenant: String::new(),
+            audit_sinks,
+            first_audit_sink,
+            intake: Vec::new(),
         }
     }
 
@@ -178,9 +200,34 @@ impl DeploymentNodeIndex {
         self
     }
 
+    /// The same index, with the inbound channels of the deployment.
+    pub(crate) fn with_intake(
+        mut self,
+        keys: Vec<sutra_channels::IntakeKey>,
+    ) -> DeploymentNodeIndex {
+        self.intake = keys;
+        self
+    }
+
+    /// The inbound channels the deployment declares.
+    pub(crate) fn intake(&self) -> &[sutra_channels::IntakeKey] {
+        &self.intake
+    }
+
     /// The deployment's tenant label (empty when the index was built without one).
     pub(crate) fn tenant(&self) -> &str {
         &self.tenant
+    }
+
+    /// The audit store of a process (empty when the deploy resolved none); `None` when the
+    /// process is not audited or not declared.
+    pub(crate) fn audit_sink(&self, process_id: &str) -> Option<&str> {
+        self.audit_sinks.get(process_id).map(String::as_str)
+    }
+
+    /// The audit store of the first audited process; `None` when no process is audited.
+    pub(crate) fn first_audit_sink(&self) -> Option<&str> {
+        self.first_audit_sink.as_deref()
     }
 
     /// One process's node shapes, or `None` when the deployment does not declare that process.
@@ -805,8 +852,14 @@ pub(crate) fn validate(
 
     // Completed nodes are history, not loci — but replay-as-done matches them BY ID, so one that
     // is absent from the target will be executed again. A warning, loudly, rather than a refusal:
-    // a target that legitimately dropped a node is a normal model evolution.
-    for node in &facts.completed_nodes {
+    // a target that legitimately dropped a node is a normal model evolution. A node completed
+    // several times is warned about once.
+    let mut warned = BTreeSet::new();
+    for node in facts
+        .completed_nodes
+        .iter()
+        .filter(|n| warned.insert(n.as_str()))
+    {
         let mapped = explicit_mapping
             .get(node)
             .cloned()

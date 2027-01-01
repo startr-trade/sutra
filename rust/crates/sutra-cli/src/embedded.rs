@@ -4,11 +4,11 @@
 //!
 //! Four trees are baked in, all Rust-owned under `sutra-persistence/migrations`:
 //! - the core persistence subsystems `shipped/core` (alias/inbox/instance/lease/outbox/
-//!   channel/waitstate — including the channel V7xx family an earlier standalone migrator
+//!   channel/waitstate and the hand-over of audit records — including the channel V7xx family an earlier standalone migrator
 //!   omitted),
 //! - the audit subsystem `shipped/audit` (V2xx),
 //! - the DB-backed deployment source `shipped/deploy` (V10xx — the `deployment_archive` store),
-//! - the Rust-only addendum `native` (V803 timer wait-states, V804 timer-start schedules,
+//! - the Rust-only addendum `native` (V803 timer wait-states, V804 timer-start schedules and V806, who starts an occurrence,
 //!   V1401 `llm` transport async jobs, V302 synchronous-call chain in-flight markers, V703
 //!   capacity pools, and the per-table autovacuum settings of the high-churn tables V102, V303,
 //!   V405, V607, V805, and the V103 retired-alias lookup index).
@@ -82,11 +82,11 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                101, 102, 103, 201, 202, 203, 204, 205, 206, 301, 302, 303, 304, 305, 306, 401, 402, 403, 404, 405, 501,
-                601, 602, 603, 604, 605, 606, 607, 701, 702, 703, 704, 801, 802, 803, 804, 805, 1001,
-                1002, 1003, 1101, 1201, 1202, 1301, 1401
+                101, 102, 103, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 212, 213, 214, 215, 216, 301, 302, 303, 304, 305, 306, 401, 402, 403, 404, 405, 406, 407, 501,
+                601, 602, 603, 604, 605, 606, 607, 701, 702, 703, 704, 801, 802, 803, 804, 805, 806,
+                1001, 1002, 1003, 1101, 1201, 1202, 1301, 1401, 1501, 1601, 1602
             ],
-            "core subsystems + audit (V202: transport events outside the replay dedup; V203: the journal ordinal; V204: the media-pending index; V205: the spool reference; V206: the attempt) + channel V7xx + the V803/V804 addenda + deploy V10xx + subject-index V11xx (GDPR erasure) + dead-letter V12xx + data-key V13xx + the V1401 llm-job addendum + the V302 sync-chain in-flight marker + the V305/V306 inbox dedup per owner + the V703 capacity pools and V704 session ends + the V102/V303/V405/V607/V805 per-table autovacuum settings + the V103 retired-alias lookup (no V9xx — coverage migrates the store the deployment declares, not the engine database); V606 is the outbox emitting-node column (channel-call <q:retry>)"
+            "core subsystems + audit (V202: transport events outside the replay dedup; V203: the journal ordinal; V204: the media-pending index; V205: the spool reference; V206: the attempt; V207: the members of named audit points; V208: the deployments the audit database holds; V209 and V210: the record marks and their indexes; V212: the erasure marks; V213 and V214: the engine of each audit row and its indexes; V215 and V216: the view and indexes of audit points) + channel V7xx + the V803/V804 addenda + the V806 mark of who starts a timer-start occurrence + deploy V10xx + subject-index V11xx (GDPR erasure) + dead-letter V12xx + data-key V13xx + the V1401 llm-job addendum + the V302 sync-chain in-flight marker + the V406 finished-deployment lookups + the V407 live instance index + the V1501 engine identity + the V1601 hand-over of audit records + the V1602 policy its shipper reads by + the V305/V306 inbox dedup per owner + the V703 capacity pools and V704 session ends + the V102/V303/V405/V607/V805 per-table autovacuum settings + the V103 retired-alias lookup (no V9xx — coverage migrates the store the deployment declares, not the engine database); V606 is the outbox emitting-node column (channel-call <q:retry>)"
         );
         assert!(scripts.iter().all(|s| !s.sql.is_empty()));
         // The ledger `script` column records the file name from the synthetic path.

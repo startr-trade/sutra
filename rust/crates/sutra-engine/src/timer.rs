@@ -25,11 +25,11 @@ use sutra_channels::http::EngineHandle;
 use sutra_channels::{LeaderGate, ScheduledStartFire, ScheduledStartOutcome, TimerFireOutcome};
 use sutra_executor::TimerFire;
 use sutra_persistence::stores::{
-    DueTimer, DueTimerSchedule, PgTimerScheduleStore, PgWaitStateStore, WaitStateStore,
+    DueTimer, DueTimerSchedule, PgTimerScheduleStore, PgWaitStateStore,
 };
 use sutra_persistence::DeploymentId as PersistDeploymentId;
 use time::OffsetDateTime;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// The DB-lease role the timer poller's leader election runs under (the election daemon
 /// owns the lease; the gate is injected here).
@@ -51,6 +51,9 @@ pub struct TimerPollerConfig {
     /// Where the poller counts its timer claims and fires. A fresh set by default; the engine
     /// keeps a clone so [`crate::RunningEngine::work_counters`] can read it.
     pub work: Arc<TimerWorkCounters>,
+    /// The id the poller takes timer-start occurrences under: the replica id of its engine. By
+    /// default the process's.
+    pub holder: String,
 }
 
 /// The timer poller's work counts since it started: the due-timer claims it issued and the
@@ -127,6 +130,7 @@ impl Default for TimerPollerConfig {
             retry_backoff: std::time::Duration::from_secs(5),
             now_override: None,
             work: Arc::default(),
+            holder: sutra_channels::replica_id().to_owned(),
         }
     }
 }
@@ -157,8 +161,12 @@ pub fn spawn_timer_poller(
         let drain_budget = config.tick.max(MIN_DRAIN_BUDGET);
         let mut interval = tokio::time::interval(config.tick);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Occurrences that were started and whose row could not be settled.
+        let mut unsettled: Vec<Unsettled> = Vec::new();
         loop {
             interval.tick().await;
+            // Before the gate: an engine that has lost the lead still holds what it started.
+            settle_again(&schedules, &config.holder, &mut unsettled).await;
             if !gate.is_leading() {
                 continue;
             }
@@ -225,6 +233,10 @@ pub fn spawn_timer_poller(
             }
 
             for (exec_dep, persist_dep) in &deployments {
+                // An occurrence that still waits to be settled would be given out again.
+                if unsettled.iter().any(|u| u.persist_dep == *persist_dep) {
+                    continue;
+                }
                 let now = poll_now(&config);
                 // The SECOND claim on the same tick: due timer-START schedules. Deliberately the
                 // same loop, the same leader gate and the same batch budget — one clock drives
@@ -233,7 +245,9 @@ pub fn spawn_timer_poller(
                 // the activation flip resolved them when it stopped being ACTIVE, so this claim
                 // is a cheap no-op for it. One claim per tick is enough here: a schedule row is
                 // one per timer start event, not one per instance.
-                let due_schedules = match schedules.claim_due(persist_dep, now, config.batch).await
+                let due_schedules = match schedules
+                    .take_due(persist_dep, now, config.batch, &config.holder)
+                    .await
                 {
                     Ok(due) => due,
                     Err(e) => {
@@ -246,18 +260,33 @@ pub fn spawn_timer_poller(
                 let mut in_flight = tokio::task::JoinSet::new();
                 for schedule in due_schedules {
                     if in_flight.len() >= max_in_flight {
-                        let _ = in_flight.join_next().await;
+                        if let Some(Ok(left)) = in_flight.join_next().await {
+                            unsettled.extend(left);
+                        }
                     }
                     let schedules = PgTimerScheduleStore::new(pool.clone());
                     let engine = engine.clone();
                     let exec_dep = exec_dep.clone();
                     let persist_dep = persist_dep.clone();
+                    let holder = config.holder.clone();
                     in_flight.spawn(async move {
-                        fire_schedule(&schedules, &engine, &exec_dep, &persist_dep, schedule, now)
-                            .await;
+                        fire_schedule(
+                            &schedules,
+                            &engine,
+                            &exec_dep,
+                            &persist_dep,
+                            &holder,
+                            schedule,
+                            now,
+                        )
+                        .await
                     });
                 }
-                while in_flight.join_next().await.is_some() {}
+                while let Some(done) = in_flight.join_next().await {
+                    if let Ok(left) = done {
+                        unsettled.extend(left);
+                    }
+                }
             }
         }
     })
@@ -344,6 +373,65 @@ async fn fire_due_timers(
     claimed
 }
 
+/// A taken occurrence whose start has ended and whose row has not been settled, with the move
+/// that is still to be written.
+struct Unsettled {
+    exec_dep: sutra_executor::DeploymentId,
+    persist_dep: PersistDeploymentId,
+    schedule: DueTimerSchedule,
+    next: Option<(OffsetDateTime, Option<i32>)>,
+}
+
+/// Settle what is left over from earlier ticks; what fails again stays in the list.
+async fn settle_again(store: &PgTimerScheduleStore, holder: &str, unsettled: &mut Vec<Unsettled>) {
+    for left in std::mem::take(unsettled) {
+        let Unsettled {
+            exec_dep,
+            persist_dep,
+            schedule,
+            next,
+        } = left;
+        unsettled
+            .extend(settle_schedule(store, &exec_dep, &persist_dep, holder, schedule, next).await);
+    }
+}
+
+/// Write what comes after a taken occurrence. Returns the occurrence when that failed.
+async fn settle_schedule(
+    store: &PgTimerScheduleStore,
+    exec_dep: &sutra_executor::DeploymentId,
+    persist_dep: &PersistDeploymentId,
+    holder: &str,
+    schedule: DueTimerSchedule,
+    next: Option<(OffsetDateTime, Option<i32>)>,
+) -> Option<Unsettled> {
+    match store.settle(persist_dep, &schedule, holder, next).await {
+        Ok(true) => None,
+        Ok(false) => {
+            info!(
+                deployment = exec_dep.value(),
+                node_id = schedule.node_id,
+                "another engine has taken over this occurrence"
+            );
+            None
+        }
+        Err(e) => {
+            warn!(
+                deployment = exec_dep.value(),
+                node_id = schedule.node_id,
+                error = %e,
+                "timer-start schedule could not be settled — it will be tried again"
+            );
+            Some(Unsettled {
+                exec_dep: exec_dep.clone(),
+                persist_dep: persist_dep.clone(),
+                schedule,
+                next,
+            })
+        }
+    }
+}
+
 /// Fire one claimed due timer-START schedule, then move the row to whatever comes next.
 ///
 /// The row's fate after the fire is entirely a function of its KIND, computed by
@@ -362,9 +450,10 @@ async fn fire_schedule(
     engine: &EngineHandle,
     exec_dep: &sutra_executor::DeploymentId,
     persist_dep: &PersistDeploymentId,
+    holder: &str,
     schedule: DueTimerSchedule,
     now: OffsetDateTime,
-) {
+) -> Option<Unsettled> {
     let rfc3339 = &time::format_description::well_known::Rfc3339;
     let fire = ScheduledStartFire {
         deployment: exec_dep.clone(),
@@ -396,8 +485,7 @@ async fn fire_schedule(
                 node_id = schedule.node_id,
                 "timer-start schedule no longer matches its model — resolving the row"
             );
-            resolve_schedule(store, exec_dep, persist_dep, &schedule).await;
-            return;
+            return settle_schedule(store, exec_dep, persist_dep, holder, schedule, None).await;
         }
         Err(diagnostic) => {
             tracing::error!(
@@ -405,22 +493,24 @@ async fn fire_schedule(
                 process = schedule.process_id,
                 node_id = schedule.node_id,
                 code = diagnostic.code,
-                message = diagnostic.message,
+                message = diagnostic.log_text(),
+                sutra.redaction_off = diagnostic.clear_until(),
+                sutra.redaction_off.codes = diagnostic.clear_codes(),
                 "timer start FAILED to fire — this occurrence is lost; the schedule continues"
             );
         }
     }
-    advance_schedule(store, exec_dep, persist_dep, &schedule, now).await;
+    let next = next_occurrence(exec_dep, &schedule, now);
+    settle_schedule(store, exec_dep, persist_dep, holder, schedule, next).await
 }
 
-/// Move a fired schedule row on: resolve a spent one, advance a live cycle.
-async fn advance_schedule(
-    store: &PgTimerScheduleStore,
+/// What comes after a fired occurrence: the next due time and the fires left of a live cycle,
+/// or `None` to resolve the row.
+fn next_occurrence(
     exec_dep: &sutra_executor::DeploymentId,
-    persist_dep: &PersistDeploymentId,
     schedule: &DueTimerSchedule,
     now: OffsetDateTime,
-) {
+) -> Option<(OffsetDateTime, Option<i32>)> {
     let timer = match TimerDefinition::from_persisted(&schedule.kind, &schedule.spec) {
         Ok(t) => t,
         Err(rejection) => {
@@ -432,35 +522,17 @@ async fn advance_schedule(
                 reason = %rejection,
                 "timer-start schedule row is unreadable — resolving it"
             );
-            resolve_schedule(store, exec_dep, persist_dep, schedule).await;
-            return;
+            return None;
         }
     };
     let TimerDefinition::Cycle(spec) = &timer else {
         // Single-shot: it has fired, so it is done.
-        resolve_schedule(store, exec_dep, persist_dep, schedule).await;
-        return;
+        return None;
     };
     let remaining = schedule.remaining_fires.map(|n| n.max(0) as u32);
     match sutra_bpmn::timer::advance_cycle(spec, schedule.next_due_at, remaining, now) {
         Ok(TimerCycleAdvance::Next { due_at, remaining }) => {
-            if let Err(e) = store
-                .advance(
-                    persist_dep,
-                    &schedule.process_id,
-                    &schedule.node_id,
-                    due_at,
-                    remaining.map(|n| n as i32),
-                )
-                .await
-            {
-                warn!(
-                    deployment = exec_dep.value(),
-                    node_id = schedule.node_id,
-                    error = %e,
-                    "timer-start schedule could not be advanced — it will re-fire this occurrence"
-                );
-            }
+            Some((due_at, remaining.map(|n| n as i32)))
         }
         Ok(TimerCycleAdvance::Exhausted) => {
             debug!(
@@ -468,7 +540,7 @@ async fn advance_schedule(
                 node_id = schedule.node_id,
                 "timer-start cycle exhausted its repeat budget — resolving"
             );
-            resolve_schedule(store, exec_dep, persist_dep, schedule).await;
+            None
         }
         Err(rejection) => {
             warn!(
@@ -477,27 +549,8 @@ async fn advance_schedule(
                 reason = %rejection,
                 "timer-start cycle could not be advanced — resolving the row"
             );
-            resolve_schedule(store, exec_dep, persist_dep, schedule).await;
+            None
         }
-    }
-}
-
-async fn resolve_schedule(
-    store: &PgTimerScheduleStore,
-    exec_dep: &sutra_executor::DeploymentId,
-    persist_dep: &PersistDeploymentId,
-    schedule: &DueTimerSchedule,
-) {
-    if let Err(e) = store
-        .resolve(persist_dep, &schedule.process_id, &schedule.node_id)
-        .await
-    {
-        warn!(
-            deployment = exec_dep.value(),
-            node_id = schedule.node_id,
-            error = %e,
-            "timer-start schedule could not be resolved"
-        );
     }
 }
 
@@ -538,7 +591,7 @@ async fn fire_one(
         Ok(TimerFireOutcome::Stale) => {
             // The row outlived its instance/frontier — resolve it so it stops firing.
             if let Err(e) = store
-                .resolve(persist_dep, timer.instance_id, &timer.node_id)
+                .resolve_timer(persist_dep, timer.instance_id, &timer.node_id, timer.due_at)
                 .await
             {
                 warn!(
@@ -563,7 +616,7 @@ async fn fire_one(
                 "timer fire refused: the instance is FAILED — resolving the row so it stops firing"
             );
             if let Err(e) = store
-                .resolve(persist_dep, timer.instance_id, &timer.node_id)
+                .resolve_timer(persist_dep, timer.instance_id, &timer.node_id, timer.due_at)
                 .await
             {
                 warn!(
@@ -584,12 +637,20 @@ async fn fire_one(
                 instance_id = %timer.instance_id,
                 node_id = timer.node_id,
                 code = diagnostic.code,
-                message = diagnostic.message,
+                message = diagnostic.log_text(),
+                sutra.redaction_off = diagnostic.clear_until(),
+                sutra.redaction_off.codes = diagnostic.clear_codes(),
                 "timer fire failed"
             );
             let new_due = now + config.retry_backoff;
             if let Err(e) = store
-                .defer_timer(persist_dep, timer.instance_id, &timer.node_id, new_due)
+                .defer_timer(
+                    persist_dep,
+                    timer.instance_id,
+                    &timer.node_id,
+                    timer.due_at,
+                    new_due,
+                )
                 .await
             {
                 warn!(node_id = timer.node_id, error = %e, "timer defer failed");

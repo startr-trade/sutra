@@ -226,14 +226,8 @@ async fn timer_fire_lag_stays_bounded_under_a_steady_arrival_rate() {
     // The shipped families plus the native tree, which carries the timer columns.
     let native =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sutra-persistence/migrations/native");
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        format!(
-            "{}:{}",
-            crate::outbox_e2e::shipped_migration_roots_env(),
-            native.display()
-        ),
-    );
+    let mut migration_roots = crate::outbox_e2e::shipped_migration_roots();
+    migration_roots.push(native);
 
     let engine = serve(EngineConfig {
         deployment_source: DeploymentSourceKind::Dir,
@@ -265,6 +259,10 @@ async fn timer_fire_lag_stays_bounded_under_a_steady_arrival_rate() {
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: sutra_engine::config::BootSettings {
+            migration_roots: Some(migration_roots),
+            timer_tick: Some(timer_tick),
+        },
     })
     .await
     .expect("engine boots");

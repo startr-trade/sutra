@@ -40,6 +40,8 @@ zip = { workspace = true }
 sutra-formats = { path = "../sutra-formats" }
 # The test binary registers bundle kinds of its own.
 inventory = "0.3.24"
+# A redactor that declares nothing, registered by the lint test.
+sutra-redactor-spi = { path = "../sutra-redactor-spi" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros"] }
 

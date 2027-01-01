@@ -8,11 +8,19 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+pub(crate) mod admin_audit;
 pub mod assembly;
+pub(crate) mod audit_clear;
+mod audit_engines;
+pub(crate) mod audit_hand_over;
+pub(crate) mod audit_otel;
+pub mod audit_owner;
 pub(crate) mod audit_recovery;
+pub(crate) mod audit_redaction;
 pub mod audit_sinks;
 pub mod bridge;
 pub mod capacity;
+pub mod claim_keeper;
 pub mod concurrency;
 pub mod config;
 pub mod deploy;
@@ -24,8 +32,11 @@ pub mod migrate;
 pub mod otel;
 pub mod outbox;
 pub mod rls_check;
+pub mod running_lease;
 pub mod server;
 pub mod snapshot_values;
+pub(crate) mod step_database;
+mod step_outcome;
 pub mod stores;
 pub mod sweeper;
 pub mod test_clock;

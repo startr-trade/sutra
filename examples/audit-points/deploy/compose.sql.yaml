@@ -1,0 +1,8 @@
+# The SQL store: a database of its own (here a second database on the same server, so the engine
+# logs a warning; production uses a separate server).
+services:
+  engine:
+    environment:
+      SUTRA_AUDIT_SQL_URL: postgres://engine-db:5432/sutra_audit
+      SUTRA_AUDIT_SQL_USERNAME: ${ENGINE_DB_USER:-sutra_engine}
+      SUTRA_AUDIT_SQL_PASSWORD: ${ENGINE_DB_PASSWORD:-sutra-dev-only}

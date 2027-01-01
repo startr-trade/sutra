@@ -219,11 +219,11 @@ impl AmqpChannels {
             .unwrap_or(0)
     }
 
-    /// Await-drain every consumer + release the channel-lease election, then close the outbound
-    /// sinks' pooled connections (async shutdown).
+    /// Await-drain every consumer + release the channel-lease election (async shutdown). The
+    /// outbound sinks close their own pooled connections
+    /// ([`sutra_channels::sink::MessageSink::drain`], called by the engine's stop).
     pub async fn drain(&self) {
         let Some(state) = &self.inner else {
-            crate::amqp::drain_all_sinks(sink_operation_timeout_from_env()).await;
             return;
         };
         for source in state.snapshot_sources() {
@@ -232,7 +232,6 @@ impl AmqpChannels {
         if let Some(election) = &state.election {
             election.release_all().await;
         }
-        crate::amqp::drain_all_sinks(sink_operation_timeout_from_env()).await;
     }
 
     /// Detached stop of every consumer + lease release (the sync `shutdown` path).
@@ -550,7 +549,7 @@ pub(crate) fn spawn_amqp_channels_with_intake(
         Some(pool) if inbound.iter().any(|d| d.singleton()) => {
             Some(Arc::new(DbLeaderElection::with_defaults(
                 Arc::new(PgLeaseHandle(PgLeaseStore::new(pool.clone()))),
-                None,
+                intake.lease_identity(),
                 handle.clone(),
             )))
         }

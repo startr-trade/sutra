@@ -421,10 +421,13 @@ async fn run_session(
                         code = codes::INBOUND_AUTH_REJECTED,
                         "aws-sqs channel rejected a message — credential did not match expected"
                     );
-                    DeliveryDropRecord::of(&projected).audit(&Diagnostic::error(
-                        codes::INBOUND_AUTH_REJECTED,
-                        "the credential did not match the expected key",
-                    ));
+                    DeliveryDropRecord::of(&projected).audit(
+                        &intake.transport_audit(),
+                        &Diagnostic::error(
+                            codes::INBOUND_AUTH_REJECTED,
+                            "the credential did not match the expected key",
+                        ),
+                    );
                     settle(config, client, message, AckDecision::NackDrop).await;
                     continue;
                 }

@@ -3,9 +3,9 @@
 //! chain, the FROZEN `validation.*` summary variables, and the
 //! `<q:onValidation>` policy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sutra_bpmn::qbindings::{MessageDecodeBinding, OnValidationMode};
 use sutra_bpmn::ProcessDefinition;
@@ -13,12 +13,18 @@ use sutra_codec_spi::{
     CodecValue, DecodeOutcome, DecodeResult, IssueSeverity, PayloadCodec, ShapeClass,
     ValidationIssue,
 };
+use sutra_executor::listener::{
+    redaction_entry, redaction_list, REDACT_FAILED, REDACT_INBOUND_MESSAGE,
+    REDACT_MESSAGE_ATTRIBUTE, REDACT_VALIDATION_RESULT,
+};
+use sutra_executor::protected_values::ProtectedValues;
 use sutra_executor::telemetry;
 use sutra_executor::Variables;
 use sutra_executor::{
-    DeploymentId, MessageDecodeFailure, MessageDecodeFailureKind, MessageDecodeOutcome,
-    MessageDecodeSeam, OutboundSealRequest, OutboundSealSeam,
+    DeploymentId, MaskedProjection, MessageDecodeFailure, MessageDecodeFailureKind,
+    MessageDecodeOutcome, MessageDecodeSeam, OutboundSealRequest, OutboundSealSeam,
 };
+use sutra_feel::value::canonical_string_of;
 use sutra_feel::FeelValue;
 
 use crate::codes;
@@ -27,25 +33,208 @@ use crate::content_type;
 use crate::diag::Diagnostic;
 use crate::registry::{codec_not_found, CodecRegistry, FormatRegistry};
 use crate::validators::{run_validator, ValidatorRegistry, ValidatorTier};
-use crate::{mask_projection, run_redactor, ContentRedactor, RedactorRegistry};
+use crate::{
+    mask_projection_listed, run_redactor, ContentRedactor, MaskedSpan, RedactionOutcome,
+    RedactorRegistry, RedactorRun,
+};
+
+/// `value` with every leaf replaced by the marker. The names in it stay.
+fn every_value(value: &FeelValue) -> FeelValue {
+    match value {
+        FeelValue::Map(map) => FeelValue::Map(
+            map.iter()
+                .map(|(name, inner)| (name.clone(), every_value(inner)))
+                .collect(),
+        ),
+        _ => marker(),
+    }
+}
+
+fn marker() -> FeelValue {
+    FeelValue::String(crate::REDACTED_MARKER.to_string())
+}
+
+/// What a source's masking hides: decides how the copies of its payload are masked.
+pub(crate) enum MaskedSource<'a> {
+    /// The whole value: the variable is sensitive, or a redactor failed.
+    Whole,
+    /// The leaves in which the projection differs from the payload.
+    Spans {
+        payload: &'a FeelValue,
+        projection: &'a FeelValue,
+    },
+}
+
+/// A free text or value of a validation result as a surface may show it. An empty one has
+/// nothing to hide and stays as it is.
+fn masked_text(value: &FeelValue) -> FeelValue {
+    match value {
+        FeelValue::Null => FeelValue::Null,
+        FeelValue::String(text) if text.is_empty() => value.clone(),
+        FeelValue::List(items) if items.is_empty() => value.clone(),
+        _ => marker(),
+    }
+}
+
+/// `validation` or `<source>.validation` as every surface may show it. The outcome, the tier and
+/// each issue's code and severity stay, so the route a flow took can be understood. Texts and
+/// values are free text that can quote the message, so they go whether or not they do. A path
+/// stays unless the whole value is masked, because then its names can be data.
+fn masked_validation(value: &FeelValue, source: &MaskedSource<'_>) -> FeelValue {
+    match value {
+        // The issue list.
+        FeelValue::List(issues) => FeelValue::List(
+            issues
+                .iter()
+                .map(|issue| masked_validation(issue, source))
+                .collect(),
+        ),
+        // The summary, or one issue.
+        FeelValue::Map(map) => FeelValue::Map(
+            map.iter()
+                .map(|(name, inner)| {
+                    let shown = match name.as_str() {
+                        "issues" => masked_validation(inner, source),
+                        "message" | "value" | "firstIssue" | "firstReasonCode" => {
+                            masked_text(inner)
+                        }
+                        "path" if matches!(source, MaskedSource::Whole) => masked_text(inner),
+                        _ => inner.clone(),
+                    };
+                    (name.clone(), shown)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// `attr` with every value that holds a protected one replaced. The names stay.
+fn masked_attributes(attributes: &FeelValue, source: &MaskedSource<'_>) -> FeelValue {
+    fn replace(value: &FeelValue, protected: &ProtectedValues) -> FeelValue {
+        match value {
+            FeelValue::Map(map) => FeelValue::Map(
+                map.iter()
+                    .map(|(name, inner)| (name.clone(), replace(inner, protected)))
+                    .collect(),
+            ),
+            FeelValue::List(items) => FeelValue::List(
+                items
+                    .iter()
+                    .map(|inner| replace(inner, protected))
+                    .collect(),
+            ),
+            FeelValue::Null | FeelValue::Boolean(_) => value.clone(),
+            scalar if protected.found_in(&canonical_string_of(scalar)) => marker(),
+            scalar => scalar.clone(),
+        }
+    }
+    match source {
+        MaskedSource::Whole => every_value(attributes),
+        MaskedSource::Spans {
+            payload,
+            projection,
+        } => {
+            let mut protected = ProtectedValues::new();
+            protected.protect_hidden(payload, projection);
+            replace(attributes, &protected)
+        }
+    }
+}
+
+/// Store `<name>.redacted` and the list of what it masks.
+fn insert_masked(variables: &mut Variables, name: &str, projection: FeelValue, list: FeelValue) {
+    variables.insert(
+        format!("{name}{}", sutra_bpmn::REDACTION_COMPANION_SUFFIX),
+        projection,
+    );
+    variables.insert(format!("{name}{}", sutra_bpmn::REDACTION_LIST_SUFFIX), list);
+}
+
+/// The list of a copy that is masked as one thing: one entry when anything was masked.
+fn whole_copy(value: &FeelValue, projection: &FeelValue, code: &str) -> FeelValue {
+    FeelValue::List(if value == projection {
+        Vec::new()
+    } else {
+        vec![redaction_entry(code)]
+    })
+}
+
+/// A span for each place where `shown` differs from `value`.
+fn differing_paths(
+    value: &FeelValue,
+    shown: &FeelValue,
+    path: &str,
+    code: &str,
+    out: &mut Vec<MaskedSpan>,
+) {
+    if value == shown {
+        return;
+    }
+    let below = |token: &str| format!("{path}/{}", token.replace('~', "~0").replace('/', "~1"));
+    match (value, shown) {
+        (FeelValue::Map(value), FeelValue::Map(shown)) => {
+            for (name, inner) in value {
+                if let Some(shown) = shown.get(name) {
+                    differing_paths(inner, shown, &below(name), code, out);
+                }
+            }
+        }
+        (FeelValue::List(value), FeelValue::List(shown)) => {
+            for (index, (inner, shown)) in value.iter().zip(shown).enumerate() {
+                differing_paths(inner, shown, &below(&index.to_string()), code, out);
+            }
+        }
+        _ => out.push(MaskedSpan {
+            path: path.to_string(),
+            code: code.to_string(),
+            redactor: None,
+            undeclared: false,
+        }),
+    }
+}
+
+/// Store the masked companions of what intake copied out of a masked payload: the message's
+/// attributes and the two validation variables. The flow still reads the real values.
+fn mask_copies(variables: &mut Variables, source_name: &str, source: &MaskedSource<'_>) {
+    if let Some(attributes) = variables.get(SELECTOR_ATTRIBUTE_ROOT) {
+        let masked = masked_attributes(attributes, source);
+        let list = match source {
+            MaskedSource::Whole => whole_copy(attributes, &masked, REDACT_MESSAGE_ATTRIBUTE),
+            MaskedSource::Spans { .. } => {
+                let mut spans = Vec::new();
+                differing_paths(
+                    attributes,
+                    &masked,
+                    "",
+                    REDACT_MESSAGE_ATTRIBUTE,
+                    &mut spans,
+                );
+                redaction_list(&spans)
+            }
+        };
+        insert_masked(variables, SELECTOR_ATTRIBUTE_ROOT, masked, list);
+    }
+    for name in [
+        format!("{source_name}.validation"),
+        "validation".to_string(),
+    ] {
+        if let Some(validation) = variables.get(&name) {
+            let masked = masked_validation(validation, source);
+            let list = whole_copy(validation, &masked, REDACT_VALIDATION_RESULT);
+            insert_masked(variables, &name, masked, list);
+        }
+    }
+}
 
 /// Store `event.redacted` and `header.redacted`: the inbound message with what it carried masked.
 /// In `event` that is the body, every header, the CloudEvent attributes (in binary mode those are
 /// headers), and the dedup key, which is a header's value or derived from the payload. The names of
 /// the headers stay.
 fn mask_inbound_message(variables: &mut Variables) {
-    fn every_value(value: &FeelValue) -> FeelValue {
-        match value {
-            FeelValue::Map(map) => FeelValue::Map(
-                map.iter()
-                    .map(|(name, inner)| (name.clone(), every_value(inner)))
-                    .collect(),
-            ),
-            _ => FeelValue::String(crate::REDACTED_MARKER.to_string()),
-        }
-    }
     if let Some(FeelValue::Map(event)) = variables.get("event") {
         let mut masked = event.clone();
+        let mut spans = Vec::new();
         for field in [
             "body",
             "headers",
@@ -54,21 +243,100 @@ fn mask_inbound_message(variables: &mut Variables) {
             "idempotencyKey",
         ] {
             if let Some(value) = masked.get(field) {
-                let value = every_value(value);
-                masked.insert(field.to_string(), value);
+                let hidden = every_value(value);
+                if &hidden != value {
+                    spans.push(inbound_span(format!("/{field}")));
+                }
+                masked.insert(field.to_string(), hidden);
             }
         }
-        variables.insert(
-            format!("event{}", sutra_bpmn::REDACTION_COMPANION_SUFFIX),
+        insert_masked(
+            variables,
+            "event",
             FeelValue::Map(masked),
+            redaction_list(&spans),
         );
     }
     if let Some(header) = variables.get("header") {
         let masked = every_value(header);
-        variables.insert(
-            format!("header{}", sutra_bpmn::REDACTION_COMPANION_SUFFIX),
-            masked,
-        );
+        let spans: Vec<MaskedSpan> = (&masked != header)
+            .then(|| inbound_span(String::new()))
+            .into_iter()
+            .collect();
+        insert_masked(variables, "header", masked, redaction_list(&spans));
+    }
+}
+
+fn inbound_span(path: String) -> MaskedSpan {
+    MaskedSpan {
+        path,
+        code: REDACT_INBOUND_MESSAGE.to_string(),
+        redactor: None,
+        undeclared: false,
+    }
+}
+
+/// The undeclared codes a warning was already given for, by deployment, redactor and code. Each
+/// engine has its own, shared by all of its chains, so each engine warns once.
+#[derive(Default)]
+pub struct ReportedCodes(Mutex<BTreeSet<(String, String, String)>>);
+
+/// Names the redactors that failed, and once for each deployment, redactor and code those that
+/// located a span under a code they do not declare. A failed redactor's own message is neither
+/// recorded nor logged: it can quote the payload.
+fn report_redaction(reported: &ReportedCodes, deployment: &DeploymentId, runs: &[RedactorRun]) {
+    for run in runs {
+        match &run.outcome {
+            RedactionOutcome::Failed { .. } => tracing::warn!(
+                code = REDACT_FAILED,
+                redactor = %run.reference,
+                deployment = %deployment.value(),
+                "a redactor failed; the whole value is masked"
+            ),
+            RedactionOutcome::Located(locators) => {
+                for locator in locators {
+                    if !run.is_undeclared(&locator.reason_code) {
+                        continue;
+                    }
+                    let first = reported
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((
+                            deployment.value().to_string(),
+                            run.reference.clone(),
+                            locator.reason_code.clone(),
+                        ));
+                    if first {
+                        tracing::warn!(
+                            code = codes::REDACT_UNDECLARED_CODE,
+                            redactor = %run.reference,
+                            reason_code = %locator.reason_code,
+                            deployment = %deployment.value(),
+                            "a redactor located a span under a code it does not declare; the \
+                             span is masked"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn redactor_run(
+    reference: &str,
+    redactor: &dyn ContentRedactor,
+    payload: &FeelValue,
+    variables: &Variables,
+) -> RedactorRun {
+    RedactorRun {
+        reference: reference.to_string(),
+        declared: redactor
+            .classes()
+            .into_iter()
+            .map(|class| class.code.into_owned())
+            .collect(),
+        outcome: run_redactor(redactor, payload, variables),
     }
 }
 
@@ -102,6 +370,7 @@ pub struct InboundChain {
     /// [`with_redactors`](InboundChain::with_redactors) at engine assembly; empty by default (the
     /// many lightweight test constructions).
     redactors: RedactorRegistry,
+    reported: Arc<ReportedCodes>,
     /// The largest text a `<q:decode>` step parses. Seeded from the engine's global payload cap.
     message_decode_cap_bytes: u64,
 }
@@ -120,6 +389,7 @@ impl InboundChain {
             formats: formats.into(),
             validators: validators.into(),
             redactors: RedactorRegistry::new(),
+            reported: Arc::default(),
             message_decode_cap_bytes: crate::PayloadCapPolicy::DEFAULT_MAX_PAYLOAD_BYTES,
         }
     }
@@ -139,6 +409,13 @@ impl InboundChain {
     /// the many lightweight `InboundChain::new` construction sites need no change.
     pub fn with_redactors(mut self, redactors: RedactorRegistry) -> InboundChain {
         self.redactors = redactors;
+        self
+    }
+
+    /// Warn about an undeclared code once over every chain that holds `reported`. A chain has
+    /// one of its own unless it is given one.
+    pub fn with_reported_codes(mut self, reported: Arc<ReportedCodes>) -> InboundChain {
+        self.reported = reported;
         self
     }
 
@@ -578,16 +855,31 @@ impl InboundChain {
         // the view every observability surface (audit / inspect / diagnostics) shows. The raw
         // `<source.name>` stays available for flow-to-flow logic (encrypted at rest).
         // Fail-closed: a crashed redactor over-masks the whole payload (see `mask_projection`).
+        let mut projection = None;
+        let mut redactor_failed = false;
         if !source.redactors.is_empty() {
-            let mut outcomes = Vec::with_capacity(source.redactors.len());
+            let mut runs = Vec::with_capacity(source.redactors.len());
             for reference in &source.redactors {
                 let redactor = self.resolve_redactor(reference, binding, &process.id, node_id)?;
-                outcomes.push(run_redactor(redactor.as_ref(), &typed_payload, variables));
+                runs.push(redactor_run(
+                    reference,
+                    redactor.as_ref(),
+                    &typed_payload,
+                    variables,
+                ));
             }
-            variables.insert(
-                format!("{}{}", source.name, sutra_bpmn::REDACTION_COMPANION_SUFFIX),
-                mask_projection(&typed_payload, &outcomes),
+            redactor_failed = runs
+                .iter()
+                .any(|run| matches!(run.outcome, RedactionOutcome::Failed { .. }));
+            report_redaction(&self.reported, &binding.deployment_id(), &runs);
+            let (masked, spans) = mask_projection_listed(&typed_payload, &runs);
+            insert_masked(
+                variables,
+                &source.name,
+                masked.clone(),
+                redaction_list(&spans),
             );
+            projection = Some(masked);
         }
 
         // `event.body` is the same message as the payload, as raw text, and the inbound headers
@@ -649,6 +941,19 @@ impl InboundChain {
             "validation",
             build_validation_summary(&accumulated, had_errors, has_structural),
         );
+
+        // The attributes and the validation results can quote the payload, so they are masked
+        // under the same condition as `event` and `header`.
+        if !source.redactors.is_empty() || source_sensitive {
+            let masked = match &projection {
+                Some(projection) if !source_sensitive && !redactor_failed => MaskedSource::Spans {
+                    payload: &typed_payload,
+                    projection,
+                },
+                _ => MaskedSource::Whole,
+            };
+            mask_copies(variables, &source.name, &masked);
+        }
 
         // ---- <q:onValidation> policy -----------------------------------------------------
         //
@@ -840,6 +1145,7 @@ impl MessageDecodeSeam for InboundChain {
         let _span = tracing::info_span!(telemetry::SPAN_DECODE, codec = %binding.codec).entered();
         if text.len() as u64 > self.message_decode_cap_bytes {
             return Err(MessageDecodeFailure {
+                codes: String::new(),
                 kind: MessageDecodeFailureKind::TooLarge,
                 detail: format!(
                     "the text is {} bytes, over the {}-byte cap",
@@ -861,11 +1167,13 @@ impl MessageDecodeSeam for InboundChain {
             .map_err(|diagnostic| {
                 if diagnostic.code == codes::INBOUND_CODEC_NOT_FOUND {
                     MessageDecodeFailure {
+                        codes: String::new(),
                         kind: MessageDecodeFailureKind::NotFound,
                         detail: "no such codec is registered in this deployment".to_string(),
                     }
                 } else {
                     MessageDecodeFailure {
+                        codes: diagnostic.code.clone(),
                         kind: MessageDecodeFailureKind::Fatal,
                         detail: diagnostic.message,
                     }
@@ -873,6 +1181,7 @@ impl MessageDecodeSeam for InboundChain {
             })?;
         if decoded.outcome == DecodeOutcome::Fatal {
             return Err(MessageDecodeFailure {
+                codes: codes_alone(&decoded.issues),
                 kind: MessageDecodeFailureKind::Fatal,
                 detail: format!(
                     "the codec refused the text: {}",
@@ -895,21 +1204,36 @@ impl MessageDecodeSeam for InboundChain {
         let masked = if binding.redactors.is_empty() {
             None
         } else {
-            let mut outcomes = Vec::with_capacity(binding.redactors.len());
+            let mut runs = Vec::with_capacity(binding.redactors.len());
             for reference in &binding.redactors {
                 let redactor = self
                     .redactors
                     .resolve(reference, deployment)
                     .ok_or_else(|| MessageDecodeFailure {
+                        codes: String::new(),
                         kind: MessageDecodeFailureKind::NotFound,
                         detail: format!("no redactor '{reference}' is registered"),
                     })?;
-                outcomes.push(run_redactor(redactor.as_ref(), &value, vars));
+                runs.push(redactor_run(reference, redactor.as_ref(), &value, vars));
             }
-            Some(mask_projection(&value, &outcomes))
+            report_redaction(&self.reported, deployment, &runs);
+            let (projection, spans) = mask_projection_listed(&value, &runs);
+            Some(MaskedProjection { projection, spans })
         };
         Ok(MessageDecodeOutcome { value, masked })
     }
+}
+
+/// The distinct codes of the issues. A path can be made of the message's own keys, so it is not
+/// part of this.
+fn codes_alone(issues: &[ValidationIssue]) -> String {
+    let mut listed: Vec<&str> = Vec::new();
+    for issue in issues {
+        if !listed.contains(&issue.code.as_str()) {
+            listed.push(&issue.code);
+        }
+    }
+    listed.join(", ")
 }
 
 /// `code@path` for each issue, with neither its message nor its value.

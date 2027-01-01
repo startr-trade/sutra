@@ -14,9 +14,10 @@
 //! Schedules follow the ACTIVE deployment and never the DRAINING tail — a drained deployment
 //! must stop MINTING work even while its already-parked instances keep resuming.
 //!
-//! Claiming mirrors the timer poller's `waiting_event` protocol exactly (`FOR UPDATE SKIP
-//! LOCKED`, the outbox `next_attempt_at` pattern), so one leader-gated loop drives both and two
-//! replicas never fire the same occurrence.
+//! One engine starts an occurrence. [`PgTimerScheduleStore::take_due`] writes the taker's id and
+//! the occurrence into the row (V806), and only the taker moves the row on, with
+//! [`PgTimerScheduleStore::settle`]. The row lock of the take ends with its transaction, so the
+//! mark, not the lock, is what keeps a second leader away while the start is still running.
 
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
@@ -108,21 +109,37 @@ const SQL_ARM: &str = "INSERT INTO timer_schedule \
                                 ELSE timer_schedule.remaining_fires END, \
          status = 'SCHEDULED', resolved_at = NULL";
 
-const SQL_CLAIM_DUE: &str = "SELECT process_id, node_id, tenant, module_key, kind, spec, \
-     next_due_at, remaining_fires \
-     FROM timer_schedule \
-     WHERE deployment_id = $1 AND status = 'SCHEDULED' AND next_due_at <= $2 \
-     ORDER BY next_due_at \
-     LIMIT $3 \
-     FOR UPDATE SKIP LOCKED";
+// A row is free when nobody has taken it, when the taker is the caller, when the mark is of an
+// earlier occurrence, or when the engine that took it has ended: its lease `engine:<id>` is gone.
+const SQL_TAKE_DUE: &str = "WITH due AS MATERIALIZED ( \
+       SELECT s.deployment_id, s.process_id, s.node_id \
+       FROM timer_schedule s \
+       WHERE s.deployment_id = $1 AND s.status = 'SCHEDULED' AND s.next_due_at <= $2 \
+         AND (s.taken_by IS NULL OR s.taken_by = $4 \
+              OR s.taken_due_at IS DISTINCT FROM s.next_due_at \
+              OR NOT EXISTS (SELECT 1 FROM lease l \
+                             WHERE l.name = 'engine:' || s.taken_by AND l.expires_at > now())) \
+       ORDER BY s.next_due_at \
+       LIMIT $3 \
+       FOR UPDATE OF s SKIP LOCKED) \
+     UPDATE timer_schedule t \
+     SET taken_by = $4, taken_due_at = t.next_due_at \
+     FROM due \
+     WHERE t.deployment_id = due.deployment_id AND t.process_id = due.process_id \
+       AND t.node_id = due.node_id \
+     RETURNING t.process_id, t.node_id, t.tenant, t.module_key, t.kind, t.spec, \
+       t.next_due_at, t.remaining_fires";
 
-const SQL_ADVANCE: &str = "UPDATE timer_schedule \
-     SET next_due_at = $4, remaining_fires = $5 \
-     WHERE deployment_id = $1 AND process_id = $2 AND node_id = $3 AND status = 'SCHEDULED'";
+const SQL_SETTLE_NEXT: &str = "UPDATE timer_schedule \
+     SET next_due_at = $6, remaining_fires = $7, taken_by = NULL, taken_due_at = NULL \
+     WHERE deployment_id = $1 AND process_id = $2 AND node_id = $3 AND status = 'SCHEDULED' \
+       AND next_due_at = $4 AND taken_by = $5";
 
-const SQL_RESOLVE_NODE: &str = "UPDATE timer_schedule \
-     SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP \
-     WHERE deployment_id = $1 AND process_id = $2 AND node_id = $3 AND status = 'SCHEDULED'";
+const SQL_SETTLE_END: &str = "UPDATE timer_schedule \
+     SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP, taken_by = NULL, \
+         taken_due_at = NULL \
+     WHERE deployment_id = $1 AND process_id = $2 AND node_id = $3 AND status = 'SCHEDULED' \
+       AND next_due_at = $4 AND taken_by = $5";
 
 const SQL_RESOLVE_DEPLOYMENT: &str = "UPDATE timer_schedule \
      SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP \
@@ -209,41 +226,46 @@ impl PgTimerScheduleStore {
         Ok(done)
     }
 
-    /// Claim up to `max_entries` DUE schedule rows via `FOR UPDATE SKIP LOCKED` and commit —
-    /// the same protocol as the due-timer claim, so concurrent pollers never compete for the
-    /// same occurrence.
+    /// Take up to `max_entries` DUE schedule rows for the engine `holder`, in one statement: the
+    /// rows are marked with the holder and the occurrence, earliest first. A row another engine
+    /// has taken for its present occurrence is not given out while that engine runs, which it
+    /// says with the lease `engine:<holder>`.
     ///
-    /// Firing is at-least-once. The caller advances or resolves the row after the fire; a claim
-    /// that crashes before advancing re-claims the SAME occurrence next tick and starts the
-    /// process again — a schedule mints work, so there is nothing to deduplicate against, and
-    /// "at least once" is the honest contract to document.
-    pub async fn claim_due(
+    /// One engine starts an occurrence, whoever leads and however long the start takes, for as
+    /// long as that engine runs. Firing is at least once after a crash: where the taker dies
+    /// before [`Self::settle`], the occurrence is taken and started again once its lease has
+    /// ended. A schedule mints work, so there is nothing to deduplicate against. An engine that
+    /// holds no lease has its rows taken by another at once.
+    pub async fn take_due(
         &self,
         deployment: &DeploymentId,
         now: OffsetDateTime,
         max_entries: i64,
+        holder: &str,
     ) -> Result<Vec<DueTimerSchedule>> {
         if max_entries <= 0 {
             return Ok(Vec::new());
         }
         let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
-        let rows = sqlx::query(SQL_CLAIM_DUE)
+        let rows = sqlx::query(SQL_TAKE_DUE)
             .bind(deployment.as_str())
             .bind(now)
             .bind(max_entries)
+            .bind(holder)
             .fetch_all(&mut *tx)
             .await
-            .map_err(PersistenceError::db("timer_schedule claimDue"))?;
+            .map_err(PersistenceError::db("timer_schedule takeDue"))?;
         tx.commit()
             .await
-            .map_err(PersistenceError::db("timer_schedule claimDue commit"))?;
+            .map_err(PersistenceError::db("timer_schedule takeDue commit"))?;
         fn e(source: sqlx::Error) -> PersistenceError {
             PersistenceError::Database {
                 operation: "timer_schedule read due row",
                 source,
             }
         }
-        rows.iter()
+        let mut due = rows
+            .iter()
             .map(|row| {
                 Ok(DueTimerSchedule {
                     process_id: row.try_get("process_id").map_err(e)?,
@@ -256,52 +278,46 @@ impl PgTimerScheduleStore {
                     remaining_fires: row.try_get("remaining_fires").map_err(e)?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        // `RETURNING` keeps no order; the starts go earliest first.
+        due.sort_by_key(|row| row.next_due_at);
+        Ok(due)
     }
 
-    /// Move an armed schedule to its next occurrence (a repeating cycle that still has budget).
-    pub async fn advance(
+    /// Move the row of a taken occurrence on, and clear its mark: to `next` (the next due time
+    /// and the fires left) for a repeating cycle that still has budget, or to RESOLVED for
+    /// `None`. Returns `false`, with nothing written, when the occurrence is no longer the
+    /// holder's: another engine has taken it over, or the row was retired or moved on.
+    pub async fn settle(
         &self,
         deployment: &DeploymentId,
-        process_id: &str,
-        node_id: &str,
-        next_due_at: OffsetDateTime,
-        remaining_fires: Option<i32>,
-    ) -> Result<()> {
+        taken: &DueTimerSchedule,
+        holder: &str,
+        next: Option<(OffsetDateTime, Option<i32>)>,
+    ) -> Result<bool> {
         let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
-        sqlx::query(SQL_ADVANCE)
+        let sql = match next {
+            Some(_) => SQL_SETTLE_NEXT,
+            None => SQL_SETTLE_END,
+        };
+        let mut query = sqlx::query(sql)
             .bind(deployment.as_str())
-            .bind(process_id)
-            .bind(node_id)
-            .bind(next_due_at)
-            .bind(remaining_fires)
+            .bind(&taken.process_id)
+            .bind(&taken.node_id)
+            .bind(taken.next_due_at)
+            .bind(holder);
+        if let Some((next_due_at, remaining_fires)) = next {
+            query = query.bind(next_due_at).bind(remaining_fires);
+        }
+        let written = query
             .execute(&mut *tx)
             .await
-            .map_err(PersistenceError::db("timer_schedule advance"))?;
+            .map_err(PersistenceError::db("timer_schedule settle"))?
+            .rows_affected();
         tx.commit()
             .await
-            .map_err(PersistenceError::db("timer_schedule advance commit"))
-    }
-
-    /// RESOLVE one schedule — a single-shot timer that has fired, an exhausted `R<n>` budget, or
-    /// a row whose process/start node is no longer in the deployment. Idempotent.
-    pub async fn resolve(
-        &self,
-        deployment: &DeploymentId,
-        process_id: &str,
-        node_id: &str,
-    ) -> Result<()> {
-        let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
-        sqlx::query(SQL_RESOLVE_NODE)
-            .bind(deployment.as_str())
-            .bind(process_id)
-            .bind(node_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(PersistenceError::db("timer_schedule resolve"))?;
-        tx.commit()
-            .await
-            .map_err(PersistenceError::db("timer_schedule resolve commit"))
+            .map_err(PersistenceError::db("timer_schedule settle commit"))?;
+        Ok(written == 1)
     }
 
     /// Every schedule row of a deployment (both statuses), ordered by `(process, node)`.

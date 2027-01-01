@@ -1,7 +1,8 @@
 //! The audit plan of a process: for every element, whether it is audited and why. Computed once
-//! when the process is built, from its `<q:audit>` declaration, its node-level opt-outs and the
-//! audit-point rule ([`crate::audit_points`]). The executor reads it to decide which events a node
-//! emits, and `sutra lint --audit` prints it, so what the tooling shows is what runs.
+//! when the process is built, from its `<q:audit>` declaration, its node-level opt-outs and
+//! declared points, and the audit-point rule ([`crate::audit_points`]). The executor reads it to
+//! decide which events a node emits, and `sutra lint --audit` prints it, so what the tooling
+//! shows is what runs.
 
 use std::collections::BTreeMap;
 
@@ -17,6 +18,10 @@ pub enum ElementAuditDisposition {
     /// `NODE_ENTERED` when `entered` (every node under `events="all"`, a wait node under
     /// `events="points"`). `rule` says which rule made it audited.
     Desugared { rule: &'static str, entered: bool },
+    /// The node declares its own audit point (`<q:audit point>`), recorded under
+    /// `events="points"` whatever the element's type, and under `events="all"`. `entered` is as
+    /// for [`Self::Desugared`].
+    Explicit { point: String, entered: bool },
     /// The node's own `<q:audit capture="none">` opts it out.
     OptedOut,
     /// Not audited, and why.
@@ -83,6 +88,12 @@ impl AuditPlan {
                     "rule": rule,
                     "entered": entered,
                 }),
+                ElementAuditDisposition::Explicit { point, entered } => serde_json::json!({
+                    "id": id,
+                    "disposition": "explicit",
+                    "point": point,
+                    "entered": entered,
+                }),
                 ElementAuditDisposition::OptedOut => serde_json::json!({
                     "id": id,
                     "disposition": "optedOut",
@@ -145,6 +156,19 @@ fn disposition_of(
     let bindings = process.bindings_for(node.id());
     if bindings.audit.as_ref().map(|a| a.capture) == Some(AuditCapture::None) {
         return ElementAuditDisposition::OptedOut;
+    }
+    if let Some(point) = bindings.audit.as_ref().and_then(|a| a.point.as_ref()) {
+        let entered = match events {
+            AuditEventScope::All => Some(true),
+            AuditEventScope::Points => Some(node.is_wait_state()),
+            AuditEventScope::Instance => None,
+        };
+        if let Some(entered) = entered {
+            return ElementAuditDisposition::Explicit {
+                point: point.name.clone(),
+                entered,
+            };
+        }
     }
     match events {
         AuditEventScope::All => ElementAuditDisposition::Desugared {

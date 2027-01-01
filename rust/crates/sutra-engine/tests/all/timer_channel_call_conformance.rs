@@ -46,8 +46,6 @@ static DB_SEQ: AtomicU32 = AtomicU32::new(0);
 
 fn container_port() -> u16 {
     let (_, port) = CONTAINER.get_or_init(|| {
-        // Fast poller ticks for every engine this binary boots (read once at serve()).
-        std::env::set_var("SUTRA_TIMER_TICK_MS", "100");
         std::thread::spawn(|| {
             let container = Postgres::default()
                 .with_tag("16-alpine")
@@ -229,6 +227,11 @@ async fn boot(package_dir: PathBuf, datasource_url: &str) -> RunningEngine {
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: sutra_engine::config::BootSettings {
+            // Fast poller ticks, so the test does not wait on the default.
+            timer_tick: Some(std::time::Duration::from_millis(100)),
+            ..Default::default()
+        },
     })
     .await
     .expect("engine boots")

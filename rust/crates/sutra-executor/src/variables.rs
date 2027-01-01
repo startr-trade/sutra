@@ -69,6 +69,50 @@ impl Variables {
         }
     }
 
+    /// Merge what a message brought. A value replaces its predecessor together with the masked
+    /// form kept beside it: where `other` has none for a name, the old one goes.
+    pub fn merge_message(&mut self, other: &Variables) {
+        for (name, _) in other.iter() {
+            if !sutra_bpmn::is_companion_name(name) {
+                self.remove_companions(name);
+            }
+        }
+        self.merge(other);
+    }
+
+    /// Put `value` under `name`, and drop the masked form of the value it replaces.
+    pub fn replace_from_message(&mut self, name: &str, value: FeelValue) {
+        self.remove_companions(name);
+        self.insert(name, value);
+    }
+
+    /// Move `from`, with its masked form and the list of it, to `to`, replacing what is there.
+    /// Nothing when `from` is absent.
+    pub fn rename_with_companions(&mut self, from: &str, to: &str) {
+        if from == to || !self.contains_key(from) {
+            return;
+        }
+        for suffix in [
+            "",
+            sutra_bpmn::REDACTION_COMPANION_SUFFIX,
+            sutra_bpmn::REDACTION_LIST_SUFFIX,
+        ] {
+            let (from, to) = (format!("{from}{suffix}"), format!("{to}{suffix}"));
+            match self.get(&from).cloned() {
+                Some(value) => {
+                    self.remove(&from);
+                    self.insert(to, value);
+                }
+                None => self.remove(&to),
+            }
+        }
+    }
+
+    fn remove_companions(&mut self, name: &str) {
+        self.remove(&format!("{name}{}", sutra_bpmn::REDACTION_COMPANION_SUFFIX));
+        self.remove(&format!("{name}{}", sutra_bpmn::REDACTION_LIST_SUFFIX));
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &FeelValue)> {
         let values = &self.inner.values;
         self.inner

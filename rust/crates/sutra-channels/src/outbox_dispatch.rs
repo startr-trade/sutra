@@ -27,7 +27,7 @@ use time::OffsetDateTime;
 use tracing::{info, warn};
 
 use sutra_bpmn::qbindings::ReplyMode;
-use sutra_executor::DeploymentId;
+use sutra_executor::{DeploymentId, COVERAGE_CYCLE_HEADER};
 
 use crate::capacity::{
     CapacityPoolStore, SlotAcquisition, SlotDirection, SlotRequest, CAPACITY_CALL_HEADER,
@@ -396,6 +396,8 @@ pub fn encode_wire_message(
     }
     // Engine bookkeeping read from the row by the dispatcher, never a wire header.
     headers.remove(crate::connectivity::SEND_CHANNEL_HEADER);
+    // Also for a row that was written with the cycle for another destination.
+    remove_coverage_cycle_header(&mut headers, &row.destination);
 
     OutboundMessage {
         destination: row.destination.clone(),
@@ -404,6 +406,18 @@ pub fn encode_wire_message(
         content_type,
         outbox_key: row.outbox_key.clone(),
         traceparent: row.traceparent.clone(),
+    }
+}
+
+/// Take the compliance cycle ([`COVERAGE_CYCLE_HEADER`], in any case of its letters) off
+/// everything that does not stay inside the engine: it is never shown to a broker, an HTTP peer or
+/// a puller.
+pub(crate) fn remove_coverage_cycle_header(
+    headers: &mut BTreeMap<String, String>,
+    destination: &str,
+) {
+    if crate::sink::scheme_of(destination) != Some("local") {
+        headers.retain(|name, _| !name.eq_ignore_ascii_case(COVERAGE_CYCLE_HEADER));
     }
 }
 
@@ -955,6 +969,11 @@ pub struct PoisonedDelivery {
 }
 
 impl OutboxDispatcher {
+    /// Close what this dispatcher's own sinks keep pooled ([`SinkRegistry::drain`]).
+    pub async fn drain_sinks(&self) {
+        self.sinks.drain().await;
+    }
+
     /// Panics on `batch_size <= 0` (wiring-time programming error).
     pub fn new(
         store: Arc<dyn OutboxRowStore>,
@@ -1166,7 +1185,9 @@ impl OutboxDispatcher {
                     warn!(
                         deployment = %deployment.value(),
                         code = %diagnostic.code,
-                        error = %diagnostic.message,
+                        error = %diagnostic.log_text(),
+                        sutra.redaction_off = diagnostic.clear_until(),
+                        sutra.redaction_off.codes = diagnostic.clear_codes(),
                         "outbox claim failed — nothing more drained this tick"
                     );
                     return stats;
@@ -1387,7 +1408,9 @@ impl OutboxDispatcher {
                 warn!(
                     entry_id = %row.entry_id,
                     code = %diagnostic.code,
-                    error = %diagnostic.message,
+                    error = %diagnostic.log_text(),
+                    sutra.redaction_off = diagnostic.clear_until(),
+                    sutra.redaction_off.codes = diagnostic.clear_codes(),
                     "outbox delete after delivery failed — deferring for redelivery"
                 );
                 self.defer_backoff(deployment, row, &diagnostic).await;
@@ -1501,7 +1524,9 @@ impl OutboxDispatcher {
             entry_id = %row.entry_id,
             destination = %row.destination,
             code = %diagnostic.code,
-            error = %diagnostic.message,
+            error = %diagnostic.log_text(),
+            sutra.redaction_off = diagnostic.clear_until(),
+            sutra.redaction_off.codes = diagnostic.clear_codes(),
             attempt = row.attempt_count + 1,
             next_attempt_at = %rfc3339(next_at),
             "outbox delivery attempt failed — retried at next_attempt_at"
@@ -1634,7 +1659,9 @@ impl OutboxDispatcher {
             entry_id = %row.entry_id,
             destination = %row.destination,
             code = %diagnostic.code,
-            error = %diagnostic.message,
+            error = %diagnostic.log_text(),
+            sutra.redaction_off = diagnostic.clear_until(),
+            sutra.redaction_off.codes = diagnostic.clear_codes(),
             required = row.required,
             "outbox entry poisoned — deferred at the max-delay horizon"
         );
@@ -1815,6 +1842,8 @@ pub struct OutboxDispatcherHandle {
     gauges: Option<Arc<crate::outbox_scheduler::SchedulerGauges>>,
     /// The dispatcher's work counts.
     work: Arc<OutboxWorkCounters>,
+    /// The dispatcher the loop runs, kept for its sinks.
+    dispatcher: Arc<OutboxDispatcher>,
 }
 
 impl OutboxDispatcherHandle {
@@ -1841,6 +1870,24 @@ impl OutboxDispatcherHandle {
     /// Drain-aware hook: refuse every subsequent tick. Idempotent.
     pub fn drain(&self) {
         let _ = self.drain.send(true);
+    }
+
+    /// Close what this dispatcher's own sinks keep pooled; see
+    /// [`OutboxDispatcher::drain_sinks`]. Called when the engine stops, after [`Self::drain`].
+    pub async fn drain_sinks(&self) {
+        self.dispatcher.drain_sinks().await;
+    }
+
+    /// [`Self::drain`], then wait at most `bound` for the loop to end; `true` when it has. The
+    /// dispatcher's sinks are drained in either case. A send still out goes on, and its row is
+    /// delivered again when its lease ends, as after a crash.
+    pub async fn stop(&mut self, bound: std::time::Duration) -> bool {
+        self.drain();
+        // A task that has answered cannot be awaited again.
+        let ended =
+            self.task.is_finished() || tokio::time::timeout(bound, &mut self.task).await.is_ok();
+        self.drain_sinks().await;
+        ended
     }
 
     /// Drain and await loop exit (the in-flight tick finishes first).
@@ -1889,6 +1936,7 @@ pub fn spawn_dispatch_loop(
     let (drain, mut drained) = tokio::sync::watch::channel(false);
     let interval_duration = tick_interval.max(std::time::Duration::from_millis(1));
     let work = dispatcher.work_counters();
+    let kept = Arc::clone(&dispatcher);
     let task = runtime.spawn(async move {
         let mut interval = tokio::time::interval(interval_duration);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1929,6 +1977,7 @@ pub fn spawn_dispatch_loop(
         task,
         gauges: None,
         work,
+        dispatcher: kept,
     }
 }
 
@@ -2284,7 +2333,9 @@ impl OutboxDispatcher {
                         deployment = %deployment.value(),
                         rows = ids.len(),
                         code = %diagnostic.code,
-                        error = %diagnostic.message,
+                        error = %diagnostic.log_text(),
+                        sutra.redaction_off = diagnostic.clear_until(),
+                        sutra.redaction_off.codes = diagnostic.clear_codes(),
                         "outbox batch delete failed — deleting the delivered rows one by one"
                     );
                     for row in &rows {
@@ -2347,6 +2398,7 @@ pub fn spawn_concurrent_dispatch_loop(
         rt.clone(),
     );
     let gauges = scheduler.gauges();
+    let kept = Arc::clone(&dispatcher);
     let task = runtime.spawn(async move {
         let scheduler = Arc::new(scheduler);
         // ---- the delete batcher
@@ -2438,7 +2490,9 @@ pub fn spawn_concurrent_dispatch_loop(
                                 deployment = %deployment.value(),
                                 rows = ids.len(),
                                 code = %diagnostic.code,
-                                error = %diagnostic.message,
+                                error = %diagnostic.log_text(),
+                                sutra.redaction_off = diagnostic.clear_until(),
+                                sutra.redaction_off.codes = diagnostic.clear_codes(),
                                 "outbox claim lease renewal failed — retried next interval"
                             );
                         }
@@ -2496,7 +2550,9 @@ pub fn spawn_concurrent_dispatch_loop(
                             warn!(
                                 deployment = %deployment.value(),
                                 code = %diagnostic.code,
-                                error = %diagnostic.message,
+                                error = %diagnostic.log_text(),
+                                sutra.redaction_off = diagnostic.clear_until(),
+                                sutra.redaction_off.codes = diagnostic.clear_codes(),
                                 "outbox claim failed — nothing more drained this round"
                             );
                             break;
@@ -2537,6 +2593,7 @@ pub fn spawn_concurrent_dispatch_loop(
         task,
         gauges: Some(gauges),
         work,
+        dispatcher: kept,
     }
 }
 
@@ -2548,6 +2605,34 @@ mod tests {
 
     use super::*;
     use crate::sink::MessageSink;
+
+    #[test]
+    fn the_cycle_header_leaves_on_local_deliveries_only() {
+        for (destination, kept) in [
+            ("local://acme/pay/v1/in", true),
+            ("https://example.test/in", false),
+            ("kafka://topic", false),
+            ("pull://work", false),
+        ] {
+            let mut stored = row("e1", destination, 0);
+            stored
+                .headers
+                .insert("X-Sutra-Coverage-CYCLE".to_string(), "2026-12".to_string());
+            stored
+                .headers
+                .insert("x-other".to_string(), "kept".to_string());
+            let message = encode_wire_message(&stored, "2026-05-20T10:00:00Z", &|_| None);
+            assert_eq!(
+                message
+                    .headers
+                    .keys()
+                    .any(|n| n.eq_ignore_ascii_case(COVERAGE_CYCLE_HEADER)),
+                kept,
+                "{destination}"
+            );
+            assert!(message.headers.contains_key("x-other"));
+        }
+    }
 
     fn t0() -> OffsetDateTime {
         time::macros::datetime!(2026-05-20 10:00:00 UTC)
@@ -2789,6 +2874,98 @@ mod tests {
             batch,
         )
         .with_clock(t0)
+    }
+
+    // ---- the stop -------------------------------------------------------------------------
+
+    /// Counts its drains.
+    struct DrainCountingSink {
+        schemes: Vec<&'static str>,
+        drains: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DrainCountingSink {
+        fn new(schemes: &[&'static str]) -> Arc<DrainCountingSink> {
+            Arc::new(DrainCountingSink {
+                schemes: schemes.to_vec(),
+                drains: Default::default(),
+            })
+        }
+
+        fn drains(&self) -> usize {
+            self.drains.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl MessageSink for DrainCountingSink {
+        fn schemes(&self) -> Vec<String> {
+            self.schemes.iter().map(|s| s.to_string()).collect()
+        }
+
+        fn send<'a>(&'a self, _message: &'a OutboundMessage) -> BoxFuture<'a, SendOutcome> {
+            Box::pin(async { SendOutcome::Delivered })
+        }
+
+        fn drain<'a>(&'a self) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.drains
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_handle_drains_its_own_sinks() {
+        let handle = |sinks: SinkRegistry, concurrent: bool| {
+            let dispatcher = Arc::new(OutboxDispatcher::new(
+                Arc::new(InMemoryRows::default()),
+                sinks,
+                RetryPolicy::default(),
+                1,
+            ));
+            let runtime = tokio::runtime::Handle::current();
+            let tick = std::time::Duration::from_secs(60);
+            if concurrent {
+                spawn_concurrent_dispatch_loop(
+                    &runtime,
+                    dispatcher,
+                    LiveDeploymentSet::default(),
+                    tick,
+                    OutboxConcurrency {
+                        workers: 1,
+                        per_destination: 1,
+                        max_buffered: 1,
+                    },
+                    OutboxSignal::new(),
+                )
+            } else {
+                spawn_dispatch_loop(&runtime, dispatcher, LiveDeploymentSet::default(), tick)
+            }
+        };
+        for concurrent in [false, true] {
+            let own = DrainCountingSink::new(&["one", "ones"]);
+            let others = DrainCountingSink::new(&["one"]);
+            let mut sinks = SinkRegistry::new();
+            sinks.register(Arc::clone(&own) as Arc<dyn MessageSink>);
+            // A sink without a `drain` of its own.
+            sinks.register(Arc::new(FixedSink::sequence(
+                "plain",
+                Vec::new(),
+                SendOutcome::Delivered,
+            )));
+            let mut other_sinks = SinkRegistry::new();
+            other_sinks.register(Arc::clone(&others) as Arc<dyn MessageSink>);
+            let first = handle(sinks, concurrent);
+            let second = handle(other_sinks, concurrent);
+
+            first.drain();
+            first.drain_sinks().await;
+
+            assert_eq!(own.drains(), 1, "concurrent: {concurrent}");
+            assert_eq!(others.drains(), 0, "concurrent: {concurrent}");
+            first.shutdown().await;
+            second.shutdown().await;
+        }
     }
 
     // ---- RetryPolicy ----------------------------------------------------------------------
@@ -4362,6 +4539,52 @@ mod concurrent_tests {
             },
             signal.clone(),
         )
+    }
+
+    /// A stop returns once the send in flight has ended and its row is gone; a send that never
+    /// ends holds it for its bound and no longer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_waits_for_the_send_in_flight() {
+        use std::sync::atomic::Ordering;
+        let bound = std::time::Duration::from_secs(5);
+        let tick = std::time::Duration::from_millis(10);
+        for concurrent in [false, true] {
+            let start = |delay_ms: u64| {
+                let table = Arc::new(Table::default());
+                table.insert(row("e1", "inst-1", "test://inst-1"));
+                let sink = Arc::new(SlowSink::new(delay_ms));
+                let dispatcher = dispatcher(Arc::clone(&table), Arc::clone(&sink), 10);
+                let handle = if concurrent {
+                    spawn(dispatcher, 2, &OutboxSignal::new(), 10)
+                } else {
+                    spawn_dispatch_loop(
+                        &tokio::runtime::Handle::current(),
+                        dispatcher,
+                        LiveDeploymentSet::new(vec![dep()]),
+                        tick,
+                    )
+                };
+                (table, sink, handle)
+            };
+
+            let (table, sink, mut handle) = start(200);
+            wait_until(|| sink.in_flight.load(Ordering::SeqCst) == 1).await;
+            assert!(handle.stop(bound).await, "concurrent: {concurrent}");
+            assert_eq!(table.remaining(), 0, "concurrent: {concurrent}");
+            table.insert(row("e2", "inst-2", "test://inst-2"));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(table.remaining(), 1, "concurrent: {concurrent}");
+            assert_eq!(sink.delivered.lock().unwrap().len(), 1);
+
+            let (table, sink, mut handle) = start(3_600_000);
+            wait_until(|| sink.in_flight.load(Ordering::SeqCst) == 1).await;
+            let began = std::time::Instant::now();
+            let short = std::time::Duration::from_millis(200);
+            assert!(!handle.stop(short).await, "concurrent: {concurrent}");
+            assert!(began.elapsed() >= short);
+            assert!(began.elapsed() < bound);
+            assert_eq!(table.remaining(), 1, "concurrent: {concurrent}");
+        }
     }
 
     /// N workers, many instances: every row is delivered exactly once, deliveries really run in

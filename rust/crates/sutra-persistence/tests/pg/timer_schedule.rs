@@ -7,12 +7,17 @@
 //!
 //! Every test is `#[ignore = "docker"]` (tier-2) and WRITE-only against its own fresh database.
 
+use sqlx::PgPool;
+use sutra_persistence::migrate::{apply_migrations, collect_migrations};
 use sutra_persistence::stores::{
     PgTimerScheduleStore, TimerScheduleArming, SCHEDULE_STATUS_RESOLVED, SCHEDULE_STATUS_SCHEDULED,
 };
 use time::OffsetDateTime;
 
-use crate::fixture::{dep_a, dep_b, fresh_pool};
+use crate::fixture::{all_migration_roots, dep_a, dep_b, fresh_audit_pool_below, fresh_pool};
+
+/// The engine id of the tests that have one engine.
+const HOLDER: &str = "engine-under-test";
 
 /// An arming for a single-shot duration start, due at `due`.
 fn arming(process: &str, node: &str, due: OffsetDateTime) -> TimerScheduleArming {
@@ -105,7 +110,7 @@ async fn only_due_rows_are_claimed_and_a_claim_is_skip_locked() {
         .await
         .unwrap();
 
-    let due = store.claim_due(&dep_a(), now(), 10).await.unwrap();
+    let due = store.take_due(&dep_a(), now(), 10, HOLDER).await.unwrap();
     assert_eq!(due.len(), 1, "only the past-due row is claimable");
     assert_eq!(due[0].node_id, "DueNow");
     assert_eq!(due[0].kind, "DURATION");
@@ -114,7 +119,7 @@ async fn only_due_rows_are_claimed_and_a_claim_is_skip_locked() {
 
     // A zero/negative batch claims nothing rather than erroring.
     assert!(store
-        .claim_due(&dep_a(), now(), 0)
+        .take_due(&dep_a(), now(), 0, HOLDER)
         .await
         .unwrap()
         .is_empty());
@@ -137,7 +142,7 @@ async fn a_past_dated_schedule_is_claimable_immediately() {
     row.spec = "2020-01-01T00:00:00Z".to_owned();
 
     store.arm(&dep_a(), &[row]).await.unwrap();
-    let due = store.claim_due(&dep_a(), now(), 10).await.unwrap();
+    let due = store.take_due(&dep_a(), now(), 10, HOLDER).await.unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].node_id, "Backfill");
 }
@@ -152,19 +157,20 @@ async fn a_single_shot_schedule_resolves_after_its_one_fire() {
         .await
         .unwrap();
 
-    store.resolve(&dep_a(), "billing", "Once").await.unwrap();
+    let due = store.take_due(&dep_a(), now(), 10, HOLDER).await.unwrap();
+    assert!(store.settle(&dep_a(), &due[0], HOLDER, None).await.unwrap());
 
     let rows = store.list(&dep_a()).await.unwrap();
     assert_eq!(rows[0].status, SCHEDULE_STATUS_RESOLVED);
     assert!(rows[0].resolved_at.is_some(), "resolved rows keep a stamp");
     // A resolved row is no longer claimable, however overdue it is.
     assert!(store
-        .claim_due(&dep_a(), now() + time::Duration::days(365), 10)
+        .take_due(&dep_a(), now() + time::Duration::days(365), 10, HOLDER)
         .await
         .unwrap()
         .is_empty());
-    // Resolving twice is a silent no-op.
-    store.resolve(&dep_a(), "billing", "Once").await.unwrap();
+    // Settling twice writes nothing.
+    assert!(!store.settle(&dep_a(), &due[0], HOLDER, None).await.unwrap());
 }
 
 /// A cycle advances to its next occurrence and keeps the rest of its budget — the poller's
@@ -185,7 +191,7 @@ async fn a_cycle_advances_to_its_next_occurrence() {
         .await
         .unwrap();
 
-    let due = store.claim_due(&dep_a(), now(), 10).await.unwrap();
+    let due = store.take_due(&dep_a(), now(), 10, HOLDER).await.unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].kind, "CYCLE");
     assert_eq!(due[0].spec, "R3/PT1H");
@@ -193,10 +199,10 @@ async fn a_cycle_advances_to_its_next_occurrence() {
 
     // The fire spent one repeat; the next occurrence is one interval on.
     let next = due[0].next_due_at + time::Duration::hours(1);
-    store
-        .advance(&dep_a(), "billing", "Hourly", next, Some(2))
+    assert!(store
+        .settle(&dep_a(), &due[0], HOLDER, Some((next, Some(2))))
         .await
-        .unwrap();
+        .unwrap());
 
     let rows = store.list(&dep_a()).await.unwrap();
     assert_eq!(rows[0].status, SCHEDULE_STATUS_SCHEDULED, "still armed");
@@ -204,7 +210,7 @@ async fn a_cycle_advances_to_its_next_occurrence() {
     assert!(rows[0].next_due_at > due[0].next_due_at, "moved forward");
     // And it is not claimable again until that next occurrence comes round.
     assert!(store
-        .claim_due(&dep_a(), now(), 10)
+        .take_due(&dep_a(), now(), 10, HOLDER)
         .await
         .unwrap()
         .is_empty());
@@ -222,15 +228,15 @@ async fn an_unbounded_cycle_advances_with_no_budget() {
         .await
         .unwrap();
 
-    let due = store.claim_due(&dep_a(), now(), 10).await.unwrap();
+    let due = store.take_due(&dep_a(), now(), 10, HOLDER).await.unwrap();
     assert_eq!(due[0].spec, "R/PT1H");
     assert_eq!(due[0].remaining_fires, None, "unbounded stores as NULL");
 
     let next = due[0].next_due_at + time::Duration::hours(1);
-    store
-        .advance(&dep_a(), "billing", "Forever", next, None)
+    assert!(store
+        .settle(&dep_a(), &due[0], HOLDER, Some((next, None)))
         .await
-        .unwrap();
+        .unwrap());
     let rows = store.list(&dep_a()).await.unwrap();
     assert_eq!(rows[0].status, SCHEDULE_STATUS_SCHEDULED);
     assert_eq!(rows[0].remaining_fires, None);
@@ -249,15 +255,15 @@ async fn an_rn_cycle_exhausts_its_budget_and_resolves() {
         .await
         .unwrap();
 
-    let due = store.claim_due(&dep_a(), now(), 10).await.unwrap();
+    let due = store.take_due(&dep_a(), now(), 10, HOLDER).await.unwrap();
     assert_eq!(due[0].remaining_fires, Some(1), "one repeat, one fire");
 
     // Budget spent ⇒ the poller resolves rather than advancing.
-    store.resolve(&dep_a(), "billing", "Once").await.unwrap();
+    assert!(store.settle(&dep_a(), &due[0], HOLDER, None).await.unwrap());
     let rows = store.list(&dep_a()).await.unwrap();
     assert_eq!(rows[0].status, SCHEDULE_STATUS_RESOLVED);
     assert!(store
-        .claim_due(&dep_a(), now() + time::Duration::days(365), 10)
+        .take_due(&dep_a(), now() + time::Duration::days(365), 10, HOLDER)
         .await
         .unwrap()
         .is_empty());
@@ -285,7 +291,7 @@ async fn retiring_a_deployment_resolves_all_its_schedules() {
     assert!(rows.iter().all(|r| r.status == SCHEDULE_STATUS_RESOLVED));
     assert!(
         store
-            .claim_due(&dep_a(), now(), 10)
+            .take_due(&dep_a(), now(), 10, HOLDER)
             .await
             .unwrap()
             .is_empty(),
@@ -309,7 +315,14 @@ async fn a_hot_deploy_hands_the_schedule_from_the_old_deployment_to_the_new() {
         .arm(&dep_a(), &[arming("billing", "Nightly", past)])
         .await
         .unwrap();
-    assert_eq!(store.claim_due(&dep_a(), now(), 10).await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .take_due(&dep_a(), now(), 10, HOLDER)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     // The flip: the replacement is armed, the replaced one is retired.
     store
@@ -320,13 +333,13 @@ async fn a_hot_deploy_hands_the_schedule_from_the_old_deployment_to_the_new() {
 
     assert!(
         store
-            .claim_due(&dep_a(), now(), 10)
+            .take_due(&dep_a(), now(), 10, HOLDER)
             .await
             .unwrap()
             .is_empty(),
         "the replaced deployment stopped minting"
     );
-    let new_due = store.claim_due(&dep_b(), now(), 10).await.unwrap();
+    let new_due = store.take_due(&dep_b(), now(), 10, HOLDER).await.unwrap();
     assert_eq!(new_due.len(), 1, "the replacement mints instead");
     assert_eq!(new_due[0].node_id, "Nightly");
 }
@@ -453,4 +466,191 @@ async fn arming_an_empty_set_retires_every_schedule() {
 
     let rows = store.list(&dep_a()).await.unwrap();
     assert_eq!(rows[0].status, SCHEDULE_STATUS_RESOLVED);
+}
+
+/// The lease a running engine holds, ending `seconds` from now (before now when negative).
+async fn engine_lease(pool: &PgPool, id: &str, seconds: i32) {
+    sqlx::query(
+        "INSERT INTO lease (name, holder, acquired_at, expires_at) \
+         VALUES ('engine:' || $1, $1, now(), now() + make_interval(secs => $2)) \
+         ON CONFLICT (name) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+    )
+    .bind(id)
+    .bind(f64::from(seconds))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The row lock of a take ends with its transaction, so a second leader that asks for the due
+/// rows while the first is still starting the process must be given none of them.
+#[ignore = "docker"]
+#[tokio::test]
+async fn an_occurrence_is_taken_by_one_engine() {
+    let pool = fresh_pool().await;
+    engine_lease(&pool, "a", 30).await;
+    engine_lease(&pool, "b", 30).await;
+    let store = PgTimerScheduleStore::new(pool);
+    store
+        .arm(&dep_a(), &[arming("billing", "Once", now())])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .take_due(&dep_a(), now(), 10, "a")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .take_due(&dep_a(), now(), 10, "b")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the occurrence is already taken"
+    );
+    // The taker itself is given it again.
+    assert_eq!(
+        store
+            .take_due(&dep_a(), now(), 10, "a")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// An engine that has lost the occurrence to another does not set the schedule back.
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_late_settle_does_not_move_the_schedule_back() {
+    let pool = fresh_pool().await;
+    engine_lease(&pool, "a", 30).await;
+    engine_lease(&pool, "b", 30).await;
+    let store = PgTimerScheduleStore::new(pool.clone());
+    let first = now() - time::Duration::seconds(1);
+    store
+        .arm(&dep_a(), &[cycle_arming("billing", "Hourly", first, None)])
+        .await
+        .unwrap();
+
+    let a = store.take_due(&dep_a(), now(), 10, "a").await.unwrap();
+    engine_lease(&pool, "a", -1).await;
+    let b = store.take_due(&dep_a(), now(), 10, "b").await.unwrap();
+    assert_eq!((a.len(), b.len()), (1, 1));
+
+    let next_hour = b[0].next_due_at + time::Duration::hours(1);
+    assert!(store
+        .settle(&dep_a(), &b[0], "b", Some((next_hour, None)))
+        .await
+        .unwrap());
+    let earlier = a[0].next_due_at + time::Duration::minutes(1);
+    assert!(!store
+        .settle(&dep_a(), &a[0], "a", Some((earlier, None)))
+        .await
+        .unwrap());
+
+    let rows = store.list(&dep_a()).await.unwrap();
+    assert_eq!(
+        rows[0].next_due_at, next_hour,
+        "the row keeps the next hour"
+    );
+}
+
+/// A taker that has ended, or never held a lease, does not keep the occurrence; and the row it
+/// can no longer settle is the new taker's.
+#[ignore = "docker"]
+#[tokio::test]
+async fn an_occurrence_of_a_dead_engine_is_taken_again() {
+    let pool = fresh_pool().await;
+    engine_lease(&pool, "a", 30).await;
+    let store = PgTimerScheduleStore::new(pool.clone());
+    store
+        .arm(&dep_a(), &[arming("billing", "Once", now())])
+        .await
+        .unwrap();
+
+    let a = store.take_due(&dep_a(), now(), 10, "a").await.unwrap();
+    assert!(store
+        .take_due(&dep_a(), now(), 10, "b")
+        .await
+        .unwrap()
+        .is_empty());
+
+    engine_lease(&pool, "a", -1).await;
+    let b = store.take_due(&dep_a(), now(), 10, "b").await.unwrap();
+    assert_eq!(b, a, "the same occurrence");
+    assert!(!store.settle(&dep_a(), &a[0], "a", None).await.unwrap());
+    assert!(store.settle(&dep_a(), &b[0], "b", None).await.unwrap());
+}
+
+/// A row that was moved on by someone who knows no marks is free, although the mark is still in
+/// it and its engine runs.
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_mark_of_an_earlier_occurrence_counts_for_nothing() {
+    let pool = fresh_pool().await;
+    engine_lease(&pool, "a", 30).await;
+    let store = PgTimerScheduleStore::new(pool.clone());
+    let first = now() - time::Duration::hours(2);
+    store
+        .arm(&dep_a(), &[cycle_arming("billing", "Hourly", first, None)])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .take_due(&dep_a(), now(), 10, "a")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    sqlx::query("UPDATE timer_schedule SET next_due_at = next_due_at + interval '1 hour'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .take_due(&dep_a(), now(), 10, "b")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A database that has armed schedules takes the mark columns over them.
+#[ignore = "docker"]
+#[tokio::test]
+async fn the_mark_columns_are_added_to_a_database_with_schedules() {
+    // An empty database: no script of the audit family is below version 0.
+    let pool = fresh_audit_pool_below(0).await;
+    let roots = all_migration_roots();
+    let refs: Vec<&std::path::Path> = roots.iter().map(std::path::PathBuf::as_path).collect();
+    let scripts = collect_migrations(&refs).unwrap();
+    let mut earlier = scripts.clone();
+    earlier.retain(|script| script.version != 806);
+    let mut conn = pool.acquire().await.unwrap();
+    apply_migrations(&mut conn, &earlier).await.unwrap();
+
+    let store = PgTimerScheduleStore::new(pool.clone());
+    store
+        .arm(&dep_a(), &[arming("billing", "Once", now())])
+        .await
+        .unwrap();
+
+    assert_eq!(apply_migrations(&mut conn, &scripts).await.unwrap(), 1);
+    assert_eq!(
+        store
+            .take_due(&dep_a(), now(), 10, HOLDER)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

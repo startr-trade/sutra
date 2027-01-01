@@ -18,10 +18,11 @@ use crate::output::{Diagnostic, Severity};
 
 const PACKAGE_FILE: &str = "package.yaml";
 
-/// The package's BPMN files (package-relative path → text), its `package.yaml` text, and the
-/// parsed manifest.
+/// The package's BPMN files and redactor templates (package-relative path → text), its
+/// `package.yaml` text, and the parsed manifest.
 pub(crate) struct PackageSources {
     pub(crate) bpmn: BTreeMap<String, String>,
+    pub(crate) redactors: BTreeMap<String, String>,
     pub(crate) package_yaml: String,
     pub(crate) config: PackageConfig,
 }
@@ -29,9 +30,22 @@ pub(crate) struct PackageSources {
 pub(crate) fn read_package(dir: &Path) -> Result<PackageSources, String> {
     let package_yaml = std::fs::read_to_string(dir.join(PACKAGE_FILE)).unwrap_or_default();
     let config = PackageConfig::parse(&package_yaml).map_err(|e| format!("{PACKAGE_FILE}: {e}"))?;
-    let mut bpmn = BTreeMap::new();
-    let root = dir.join("bpmn");
-    let mut pending = vec![root.clone()];
+    Ok(PackageSources {
+        bpmn: read_folder(dir, "bpmn", "bpmn")?,
+        redactors: read_folder(dir, "redactors", "hbs")?,
+        package_yaml,
+        config,
+    })
+}
+
+/// The `.<extension>` files under `dir/folder`, by package-relative path.
+fn read_folder(
+    dir: &Path,
+    folder: &str,
+    extension: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![dir.join(folder)];
     while let Some(folder) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
@@ -40,7 +54,7 @@ pub(crate) fn read_package(dir: &Path) -> Result<PackageSources, String> {
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
-            } else if path.extension().is_some_and(|e| e == "bpmn") {
+            } else if path.extension().is_some_and(|e| e == extension) {
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 let relative = path
@@ -48,21 +62,21 @@ pub(crate) fn read_package(dir: &Path) -> Result<PackageSources, String> {
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                bpmn.insert(relative, text);
+                files.insert(relative, text);
             }
         }
     }
-    Ok(PackageSources {
-        bpmn,
-        package_yaml,
-        config,
-    })
+    Ok(files)
 }
 
 /// The audit report of the package in `dir`.
 pub(crate) fn report_of(dir: &Path) -> Result<AuditReport, String> {
     let sources = read_package(dir)?;
-    Ok(audit_report(&sources.bpmn, sources.config.audit.as_ref()))
+    Ok(audit_report(
+        &sources.bpmn,
+        sources.config.audit.as_ref(),
+        &sources.redactors,
+    ))
 }
 
 /// The report's findings as CLI diagnostics. `with_info` keeps the info-level ones.
@@ -109,6 +123,14 @@ pub(crate) fn render_text(report: &AuditReport) -> String {
                         format!("{rule} (entered and left)")
                     } else {
                         format!("{rule} (left)")
+                    },
+                ),
+                sutra_bpmn::ElementAuditDisposition::Explicit { point, entered } => (
+                    "audited",
+                    if *entered {
+                        format!("explicit: {point} (entered and left)")
+                    } else {
+                        format!("explicit: {point} (left)")
                     },
                 ),
                 sutra_bpmn::ElementAuditDisposition::OptedOut => {

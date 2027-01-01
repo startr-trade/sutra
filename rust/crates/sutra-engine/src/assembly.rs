@@ -19,11 +19,13 @@ use axum::Router;
 use sqlx::PgPool;
 use sutra_bpmn::model::ProcessModule;
 use sutra_channels::http::{spawn_engine_sharded, EngineHandle};
+use sutra_channels::intake::ReportedCodes;
 use sutra_channels::sink::{scheme_of, LocalDeliverySink, SinkRegistry};
+use sutra_channels::EngineScope;
 use sutra_channels::{
     load_channel_definitions, spawn_concurrent_dispatch_loop, ActiveInstanceCount,
-    AllowAllFeatureProvider, ChannelDefinition, ChannelEngine, CodecRegistry, CollectingOutbox,
-    ConcurrencyStore, DefaultTenantQuotaEnforcer, DeferredAckListener, DeferredAckRegistry,
+    AllowAllFeatureProvider, CapacityPoolStore, ChannelDefinition, ChannelEngine, CodecRegistry,
+    CollectingOutbox, ConcurrencyStore, DefaultTenantQuotaEnforcer, DeferredAckRegistry,
     DmnContentValidator, DrainingSink, InMemoryActiveInstanceCount, InMemoryAliasStore,
     InMemoryConcurrencyStore, InMemoryInboxStore, InboundChain, LiveDeploymentSet,
     OutboxDispatcher, OutboxDispatcherHandle, PayloadCapPolicy, ProcessModuleRegistry,
@@ -35,6 +37,7 @@ use sutra_transport_spi::{
     inline_caller_factories, reply_sink_factories, transport_factories, TransportChannels,
 };
 
+use crate::capacity::DeclaredPools;
 use crate::concurrency::{PersistedActiveInstanceCount, PersistedChannelConcurrency};
 use sutra_codec_schema::StructuralCodec;
 use sutra_datastore::{
@@ -55,7 +58,9 @@ use tracing::{error, info, warn};
 use crate::bridge::PersistenceBridge;
 use crate::deploy::DeployDiagnostic;
 use crate::outbox::PgOutboxRows;
-use crate::stores::{DeclaredCoverageStores, MssqlStore, MysqlStore, PgStore};
+use crate::stores::{
+    DeclaredCoverageStores, MssqlStore, MysqlStore, PgStore, ServedStorePools, StoreCaches,
+};
 
 /// Send-able per-deployment raw parts, prepared off the actor (all fallible parsing
 /// happens HERE, fail-closed — at startup or during a watch-triggered prepare), assembled
@@ -154,6 +159,18 @@ impl DeploymentPlan {
     pub(crate) fn node_index(&self) -> crate::migrate::DeploymentNodeIndex {
         crate::migrate::DeploymentNodeIndex::of_modules(&self.modules)
             .with_tenant(&self.namespace.tenant)
+            .with_intake(
+                self.definitions
+                    .iter()
+                    .filter(|binding| !binding.is_outbound())
+                    .map(|binding| {
+                        sutra_channels::IntakeKey::of(
+                            &binding.binding.namespace.module_key(),
+                            &binding.binding.channel_name,
+                        )
+                    })
+                    .collect(),
+            )
     }
 
     /// The durable timer-start schedules this deployment arms when it becomes ACTIVE — one per
@@ -392,6 +409,21 @@ fn resolve_projected_store(
         .map_err(|e| e.to_string())
 }
 
+/// What one engine owns and every build of its lanes reads: at boot and at each flip.
+#[derive(Clone)]
+pub(crate) struct EngineOwned {
+    /// The capacity pools the engine declares, which every deployment is planned against.
+    pub(crate) pools: Arc<DeclaredPools>,
+    /// The store counting the slots of those pools; `None` when none is declared.
+    pub(crate) capacity: Option<Arc<dyn CapacityPoolStore>>,
+    /// The read caches of the deployments' data stores.
+    pub(crate) store_caches: Arc<StoreCaches>,
+    /// Which engine of the process this is, and the state kept for it.
+    pub(crate) scope: EngineScope,
+    /// The pools of the stores the lanes are built over, closed when the engine stops.
+    pub(crate) store_pools: Arc<ServedStorePools>,
+}
+
 /// The assembled engine runtime — everything `serve` mounts and the activation
 /// watcher drives.
 pub(crate) struct EngineRuntime {
@@ -405,6 +437,8 @@ pub(crate) struct EngineRuntime {
     /// timer poller; the watcher replaces it on flip/retire.
     pub(crate) deployments: LiveDeploymentSet,
     pub(crate) outbox: Option<OutboxDispatcherHandle>,
+    /// The pool of the outbox's lease renewals; `None` without persistence.
+    pub(crate) outbox_lease_pool: Option<PgPool>,
     /// The worker-facing pull surface, wired only with persistence (a parked task IS a database
     /// row). `None` makes the `/sutra/external-tasks/*` routes answer 503 rather than 404 — the
     /// honest distinction between "this needs a datasource" and "no such feature".
@@ -416,6 +450,12 @@ pub(crate) struct EngineRuntime {
     pub(crate) transports: Vec<Arc<dyn TransportChannels>>,
     /// The durable audit spool and its shippers; `None` when no audit store is configured.
     pub(crate) audit: Option<AuditRuntime>,
+    /// The redaction-off window of this process (closed when none was configured).
+    pub(crate) redaction_window: Arc<sutra_channels::RedactionWindow>,
+    /// Announces an open window and records its end; `None` when no window is open.
+    pub(crate) redaction_recorder: Option<tokio::task::JoinHandle<()>>,
+    /// What this engine owns, for the builds an activation flip makes.
+    pub(crate) owned: EngineOwned,
 }
 
 /// What every lane's audit listener, transport journal and bridge need: the spool to append to,
@@ -430,6 +470,15 @@ pub(crate) struct AuditLink {
     /// Decides the attempts whose commit outcome is unknown (and, at start, the ones a crash
     /// left unmarked) from their transaction's status.
     pub(crate) resolver: Option<crate::audit_recovery::ResolverTx>,
+    /// The engine database as the audit path sees it; `None` without an engine database.
+    pub(crate) database: Option<Arc<crate::step_database::StepDatabase>>,
+    /// The store of an event the engine writes about an act that no audited process routes:
+    /// `sutra.audit.default-sink`, else the only store, else `sql` when there is one.
+    pub(crate) default_store: Option<String>,
+    /// Whether an audit point's message text is kept (`sutra.audit.message-text*`).
+    pub(crate) message_text: sutra_executor::MessageTextPolicy,
+    /// The hand-over of a step's records through the engine database; `None` without one.
+    pub(crate) hand_over: Option<crate::audit_hand_over::HandOverLink>,
 }
 
 /// The process's audit spool and the shippers that load it into the configured stores. Built
@@ -439,7 +488,18 @@ pub(crate) struct AuditRuntime {
     shippers: Vec<sutra_channels::ShipperHandle>,
     link: AuditLink,
     replay_duplicates: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Shipped rows the audit database did not store.
+    rows_dropped: Arc<std::sync::atomic::AtomicU64>,
+    /// Records shortened for the telemetry store.
+    records_truncated: Arc<std::sync::atomic::AtomicU64>,
+    /// The audit file store, when there is one: the removal of clear records writes its files
+    /// anew.
+    files: Option<Arc<sutra_channels::JsonlFileStore>>,
     shutdown_timeout: std::time::Duration,
+    /// The shippers of the records steps hand over; `None` without an engine database.
+    hand_over: Option<crate::audit_hand_over::HandOverRuntime>,
+    /// The resolver of unknown commit outcomes.
+    resolver: tokio::task::JoinHandle<()>,
 }
 
 impl AuditRuntime {
@@ -447,18 +507,58 @@ impl AuditRuntime {
         self.link.clone()
     }
 
-    /// The spool's metrics and, with a JSONL store, its replay-duplicate counter.
-    pub(crate) fn metrics(
+    /// Where the redaction-off window records itself: this spool, for every store it serves.
+    fn redaction_records(&self) -> crate::audit_redaction::RedactionRecords {
+        crate::audit_redaction::RedactionRecords {
+            spool: self.link.spool.clone(),
+            dir: self.spool.dir().to_path_buf(),
+            stores: self
+                .shippers
+                .iter()
+                .map(|shipper| shipper.sink().to_string())
+                .collect(),
+        }
+    }
+
+    /// The sink of every audit store.
+    pub(crate) fn sinks(&self) -> Vec<String> {
+        self.shippers
+            .iter()
+            .map(|shipper| shipper.sink().to_string())
+            .collect()
+    }
+
+    /// What the removal of clear records needs of this runtime.
+    pub(crate) fn clear_records(
         &self,
-    ) -> (
-        Arc<sutra_channels::AuditSpoolMetrics>,
-        Option<Arc<std::sync::atomic::AtomicU64>>,
-    ) {
-        (self.spool.metrics(), self.replay_duplicates.clone())
+        window: Arc<sutra_channels::RedactionWindow>,
+        batch: u32,
+    ) -> crate::audit_clear::ClearRecords {
+        crate::audit_clear::ClearRecords {
+            window,
+            shippers: self
+                .shippers
+                .iter()
+                .map(sutra_channels::ShipperHandle::progress)
+                .collect(),
+            files: self.files.clone(),
+            batch,
+        }
+    }
+
+    /// The figures of this engine's audit path.
+    pub(crate) fn metrics(&self) -> crate::otel::AuditFigures {
+        crate::otel::AuditFigures {
+            spool: self.spool.metrics(),
+            replay_duplicates: self.replay_duplicates.clone(),
+            rows_dropped: Arc::clone(&self.rows_dropped),
+            records_truncated: Arc::clone(&self.records_truncated),
+        }
     }
 
     /// Drain and sync the spool, then give each shipper `sutra.audit.shutdown-timeout` to ship
-    /// what it holds. Whatever is left ships at the next start.
+    /// what it holds. Whatever is left ships at the next start, and so does what the resolver,
+    /// ended last, has not decided.
     pub(crate) async fn shutdown(self) {
         let spool = self.spool;
         match tokio::task::spawn_blocking(move || spool.shutdown()).await {
@@ -466,26 +566,40 @@ impl AuditRuntime {
             Ok(Err(e)) => warn!("audit spool shutdown: {e}"),
             Err(e) => warn!("audit spool shutdown task failed: {e}"),
         }
-        for shipper in self.shippers {
-            shipper.shutdown(self.shutdown_timeout).await;
+        let timeout = self.shutdown_timeout;
+        let mut stopping = tokio::task::JoinSet::new();
+        if let Some(hand_over) = self.hand_over {
+            stopping.spawn(hand_over.shutdown(timeout));
         }
+        for shipper in self.shippers {
+            stopping.spawn(shipper.shutdown(timeout));
+        }
+        while stopping.join_next().await.is_some() {}
+        self.resolver.abort();
+        let _ = self.resolver.await;
     }
 }
 
 /// Open the audit spool when at least one audit store is configured, build every store, and
 /// start one shipper per store. The SQL store is the one place a separate audit database plugs in.
+/// With `engine_pool`, each store also has a shipper of the records steps hand over.
 fn open_audit_runtime(
     handle: &Handle,
     audit: &crate::config::AuditConfig,
-    audit_pool: Option<&PgPool>,
+    audit_identity: Option<&crate::audit_owner::AuditIdentity>,
+    step_database: Option<Arc<crate::step_database::StepDatabase>>,
     engine_pool: Option<&PgPool>,
 ) -> Result<Option<AuditRuntime>, Box<dyn std::error::Error>> {
     let mut stores: Vec<Arc<dyn sutra_channels::AuditSink>> = Vec::new();
+    // What the stores of this engine count, for its meters.
+    let rows_dropped = Arc::<std::sync::atomic::AtomicU64>::default();
+    let records_truncated = Arc::<std::sync::atomic::AtomicU64>::default();
     // The OTel-log store exports to a DEDICATED audit OTLP endpoint (`sutra.audit.otel.endpoint`),
     // its own logs pipeline, independent of the engine telemetry stream.
     if let Some(endpoint) = audit.otel_endpoint.as_deref() {
-        if crate::audit_sinks::init_audit_otel(handle, audit) {
-            stores.push(Arc::new(crate::audit_sinks::OtelAuditSink));
+        let shortened = Arc::clone(&records_truncated);
+        if let Some(store) = crate::audit_sinks::OtelAuditSink::open(handle, audit, shortened) {
+            stores.push(Arc::new(store));
         } else {
             warn!(
                 endpoint,
@@ -496,8 +610,11 @@ fn open_audit_runtime(
     }
     // The SQL audit store writes to the AUDIT database (`sutra.audit.sql.url`), never the
     // engine's own: `serve` opens that pool, and its absence means no SQL store.
-    if let Some(p) = audit_pool {
-        stores.push(Arc::new(crate::audit_sinks::SqlAuditStore::new(p.clone())));
+    if let Some(identity) = audit_identity {
+        stores.push(Arc::new(
+            crate::audit_sinks::SqlAuditStore::new(identity.clone())
+                .counting(Arc::clone(&rows_dropped)),
+        ));
     }
     let settings = &audit.spool;
     let jsonl = settings.files.is_some() || audit.jsonl_path.is_some();
@@ -515,11 +632,14 @@ fn open_audit_runtime(
     })
     .map_err(|e| format!("audit spool {}: {e}", settings.spool.dir.display()))?;
     let mut replay_duplicates = None;
+    let mut file_store = None;
     if let Some(files) = &settings.files {
         let store = sutra_channels::JsonlFileStore::open(files.clone(), spool.spool_id())
             .map_err(|e| format!("audit file store {}: {e}", files.dir.display()))?;
         replay_duplicates = Some(store.duplicates_dropped());
-        stores.push(Arc::new(store));
+        let store = Arc::new(store);
+        file_store = Some(Arc::clone(&store));
+        stores.push(store);
     } else if let Some(path) = &audit.jsonl_path {
         warn!(
             path = %path.display(),
@@ -529,7 +649,9 @@ fn open_audit_runtime(
             sutra_channels::JsonlFileStore::open_legacy_file(path.clone(), spool.spool_id())
                 .map_err(|e| format!("audit file {}: {e}", path.display()))?;
         replay_duplicates = Some(store.duplicates_dropped());
-        stores.push(Arc::new(store));
+        let store = Arc::new(store);
+        file_store = Some(Arc::clone(&store));
+        stores.push(store);
     }
     let default_sink = settings.default_sink.clone().or_else(|| {
         (names.len() == 1)
@@ -545,12 +667,41 @@ fn open_audit_runtime(
             );
         }
     }
+    let mut sides = Vec::new();
     let shippers: Vec<sutra_channels::ShipperHandle> = stores
         .into_iter()
         .map(|store| {
-            sutra_channels::spawn_audit_shipper(handle, &spool, store, settings.shipper.clone())
+            let cfg = settings.shipper.clone();
+            if engine_pool.is_none() {
+                return sutra_channels::spawn_audit_shipper(handle, &spool, store, cfg);
+            }
+            // Held until the hand-over has looked at the table: what waits there is older.
+            let (hold, held) = tokio::sync::watch::channel(true);
+            let shipper = sutra_channels::spawn_audit_shipper_held(
+                handle,
+                &spool,
+                Arc::clone(&store),
+                cfg,
+                held,
+            );
+            sides.push(crate::audit_hand_over::HandOverSide {
+                sink: store,
+                spooled: shipper.progress(),
+                hold,
+            });
+            shipper
         })
         .collect();
+    let hand_over = engine_pool.map(|pool| {
+        crate::audit_hand_over::HandOverRuntime::start(
+            handle,
+            sutra_persistence::stores::PgAuditHandOverStore::new(pool.clone()),
+            sides,
+            spool.sender(),
+            audit.hand_over,
+            settings.shipper.clone(),
+        )
+    });
     let sql_shipped = shippers
         .iter()
         .find(|shipper| shipper.sink() == "sql")
@@ -564,19 +715,32 @@ fn open_audit_runtime(
     );
     // Recovery of the attempts a previous run left unmarked, then the resolver of unknown
     // commit outcomes: one task, deciding from the step transactions' status.
-    let resolver = crate::audit_recovery::spawn(handle, &spool, engine_pool.cloned())
-        .map_err(|e| format!("audit recovery {}: {e}", settings.spool.dir.display()))?;
+    let (resolver, resolver_task) =
+        crate::audit_recovery::spawn(handle, &spool, step_database.clone())
+            .map_err(|e| format!("audit recovery {}: {e}", settings.spool.dir.display()))?;
+    let default_store = default_sink.or_else(|| names.contains("sql").then(|| "sql".to_string()));
     let link = AuditLink {
         spool: spool.sender(),
         sql_shipped,
         resolver: Some(resolver),
+        database: step_database,
+        default_store,
+        message_text: audit.message_text,
+        hand_over: hand_over
+            .as_ref()
+            .map(crate::audit_hand_over::HandOverRuntime::link),
     };
     Ok(Some(AuditRuntime {
         spool,
         shippers,
         link,
         replay_duplicates,
+        rows_dropped,
+        records_truncated,
+        files: file_store,
         shutdown_timeout: settings.shutdown_timeout,
+        hand_over,
+        resolver: resolver_task,
     }))
 }
 
@@ -609,6 +773,8 @@ pub(crate) fn build_engine_runtime(
     incident_sql: bool,
     instance_retention: std::time::Duration,
     deferred_acks: Arc<DeferredAckRegistry>,
+    // The claims this process is working on, shared by every lane's bridge and the claim keeper.
+    held_claims: Arc<sutra_channels::HeldClaims>,
     external_task_limits: sutra_channels::ExternalTaskLimits,
     // TEST-ONLY (P1-7): see `build_engine`'s parameter of the same name.
     now_override: Option<sutra_executor::TestClock>,
@@ -631,7 +797,16 @@ pub(crate) fn build_engine_runtime(
     connectivity_events_channel: Option<String>,
     // The AUDIT database's pool (`sutra.audit.sql.url`), separate from `pool`: the SQL audit
     // store ships into it. `None` = no SQL audit store.
-    audit_pool: Option<PgPool>,
+    audit_identity: Option<crate::audit_owner::AuditIdentity>,
+    // The engine database as the audit path sees it, watching the connections of `pool` and the
+    // dispatch pool.
+    step_database: Option<Arc<crate::step_database::StepDatabase>>,
+    // The capacity pools this engine declares.
+    pools: Arc<DeclaredPools>,
+    // `sutra.http.max-body-bytes`: this engine's ceiling for a channel without its own.
+    http_max_body_bytes: usize,
+    // Which engine of the process this is.
+    scope: EngineScope,
 ) -> Result<EngineRuntime, Box<dyn std::error::Error>> {
     // Channel topology comes from the ACTIVE plans, plus the channels a superseded DRAINING plan
     // keeps because nothing newer declares them. Any other draining definition claims no route: it
@@ -651,16 +826,50 @@ pub(crate) fn build_engine_runtime(
     let actor_labels = metrics_labels.clone();
     let outbox_lag_metrics = metrics_labels.is_some();
     // The durable audit spool and its shippers: one per process, before any lane starts.
-    let audit_runtime = open_audit_runtime(&handle, &audit, audit_pool.as_ref(), pool.as_ref())?;
+    let audit_runtime = open_audit_runtime(
+        &handle,
+        &audit,
+        audit_identity.as_ref(),
+        step_database,
+        pool.as_ref(),
+    )?;
+    // The redaction-off window of this process: recorded, and known to the spool, before any
+    // lane starts.
+    let records = audit_runtime.as_ref().map(AuditRuntime::redaction_records);
+    let redaction_window = crate::audit_redaction::record_start(records.as_ref(), &audit.redaction);
+    if let Some(runtime) = &audit_runtime {
+        runtime
+            .spool
+            .set_redaction_window(Arc::clone(&redaction_window));
+    }
+    let served: Vec<(String, String)> = plans
+        .iter()
+        .chain(draining_plans.iter())
+        .map(|plan| (plan.dep.value().to_string(), plan.namespace.module_key()))
+        .collect();
+    crate::audit_redaction::warn_unmatched_scope(&audit.redaction, &served);
+    let redaction_recorder = crate::audit_redaction::spawn_redaction_recorder(
+        &handle,
+        Arc::clone(&redaction_window),
+        records,
+        &audit,
+    );
+    let actor_window = Arc::clone(&redaction_window);
     let actor_audit = audit_runtime.as_ref().map(AuditRuntime::link);
     let actor_key_provider = key_provider;
     let actor_deferred_acks = Arc::clone(&deferred_acks);
     let actor_now_override = now_override;
     let actor_outbox_signal = outbox_signal.clone();
-    // The capacity-pool store: ONE per runtime, shared by every lane and the outbox dispatcher
-    // (installed before the lanes are built, so each of them picks it up).
-    let capacity = crate::capacity::build_capacity_store(pool.clone());
-    crate::capacity::install_shared_store(capacity.clone());
+    // The capacity-pool store: ONE per runtime, shared by every lane and the outbox dispatcher.
+    let capacity = crate::capacity::build_capacity_store(&pools, pool.clone(), scope.replica_id());
+    let owned = EngineOwned {
+        pools,
+        capacity: capacity.clone(),
+        store_caches: Arc::default(),
+        scope,
+        store_pools: Arc::default(),
+    };
+    let actor_owned = owned.clone();
     let boot_plans = Arc::new(plans);
     let boot_draining = Arc::new(draining_plans);
     // The activation's read-only registries — built ONCE here (execution scale-out §2 row 10),
@@ -668,6 +877,10 @@ pub(crate) fn build_engine_runtime(
     // registries shared, a per-lane plan clone would be the only remaining O(deployments × lanes)
     // copy, and it carries the archives' raw bytes.
     let shared = build_shared_registries(&boot_plans, &boot_draining);
+    // This engine's own registry for transport audit events: lane 0 installs the journal in it,
+    // and the handle gives it to the transports and to every rebuild.
+    let transport_audit = Arc::new(sutra_channels::TransportAuditRegistry::new());
+    let actor_transport_audit = Arc::clone(&transport_audit);
     // The build closure is CLONED once per lane (`Fn + Clone` — execution scale-out
     // Phase 2): every lane builds its own `Rc`-based execution state, but over POINTERS to
     // the one shared registry set and the one shared plan set.
@@ -690,14 +903,21 @@ pub(crate) fn build_engine_runtime(
                 incident_sql,
                 instance_retention,
                 Arc::clone(&actor_deferred_acks),
+                Arc::clone(&held_claims),
                 actor_now_override.clone(),
                 shard,
                 lane_metrics,
                 initial_coverage.clone(),
                 actor_outbox_signal.clone(),
+                Arc::clone(&actor_window),
+                Arc::clone(&actor_transport_audit),
+                actor_owned.clone(),
             )
         },
-    );
+    )
+    .with_transport_audit(transport_audit)
+    .with_http_max_body_bytes(http_max_body_bytes)
+    .with_scope(owned.scope.clone());
 
     // Broker connectivity events, when configured: installed before any transport is wired, so
     // an outage that starts at boot is reported too. Each event goes to the deployment owning
@@ -825,8 +1045,11 @@ pub(crate) fn build_engine_runtime(
             external_task_limits.clone(),
         ))
     });
+    let mut outbox_lease_pool = None;
     let outbox_handle = pool.map(|main_pool| {
         let pool = dispatch_pool.unwrap_or(main_pool);
+        let lease_pool = crate::outbox::lease_pool_of(&pool);
+        outbox_lease_pool = Some(lease_pool.clone());
         // The delivery-side incident sink, opt-in via the SAME `sutra.incident.sql` gate as the
         // inbound dead-letter sink: a poisoned `<q:send required>` entry records ONE durable
         // incident. Async-safe (it spawns rather than blocks) because the dispatcher is a runtime
@@ -865,7 +1088,7 @@ pub(crate) fn build_engine_runtime(
         // The retry curve is config-driven (`sutra.outbox.retry.*`); the values were
         // validated at config load (base > 0, max >= base) so `RetryPolicy::new` cannot panic.
         let mut dispatcher_build = OutboxDispatcher::new(
-            Arc::new(PgOutboxRows::new(pool)),
+            Arc::new(PgOutboxRows::over(pool, lease_pool)),
             sinks,
             RetryPolicy::new(
                 outbox_retry.base_delay,
@@ -924,8 +1147,11 @@ pub(crate) fn build_engine_runtime(
         // wired.
         dispatcher_build = dispatcher_build.with_lag_warn(outbox_tuning.lag_warn);
         if outbox_lag_metrics {
-            dispatcher_build = dispatcher_build
-                .with_delivery_observer(crate::otel::outbox_delivery_lag_observer());
+            dispatcher_build = dispatcher_build.with_delivery_observer(
+                crate::otel::outbox_delivery_lag_observer_for(&crate::otel::EngineMeters::new(
+                    &owned.scope,
+                )),
+            );
         }
         let dispatcher = Arc::new(
             dispatcher_build
@@ -962,13 +1188,17 @@ pub(crate) fn build_engine_runtime(
         )
     });
     Ok(EngineRuntime {
+        redaction_window,
+        redaction_recorder,
         router,
         engine: engine_handle,
         deployments,
         outbox: outbox_handle,
+        outbox_lease_pool,
         external_tasks,
         transports,
         audit: audit_runtime,
+        owned,
     })
 }
 
@@ -1209,11 +1439,14 @@ fn rule_local_id(subpath: &str) -> String {
 /// legacy triple-derived shim id for tree-scanned ones — every binding, registry key and
 /// persistence row downstream keys on it opaquely.
 /// Every collected inline caller, by scheme — the registry the dispatcher makes synchronous
-/// outbound calls through.
-pub(crate) fn inline_callers() -> sutra_channels::InlineCallerRegistry {
+/// outbound calls through. With `scope` each caller is asked for the one of that engine;
+/// `None` serves a caller that only reads the schemes.
+pub(crate) fn inline_callers(scope: Option<&EngineScope>) -> sutra_channels::InlineCallerRegistry {
     let mut registry = sutra_channels::InlineCallerRegistry::new();
     for factory in inline_caller_factories() {
-        registry.register((factory.build)());
+        let caller = (factory.build)();
+        let own = scope.and_then(|scope| caller.for_engine(scope));
+        registry.register(own.unwrap_or(caller));
     }
     registry
 }
@@ -1349,6 +1582,7 @@ fn deprecated_codec_references(
 
 pub(crate) fn plan_deployment(
     d: &LoadedDeployment,
+    pools: &DeclaredPools,
 ) -> Result<DeploymentPlan, Box<dyn std::error::Error>> {
     let dep = d.id.clone();
 
@@ -1589,7 +1823,7 @@ pub(crate) fn plan_deployment(
     reject_disallowed_transports(&definitions, &allowed_transports(), &dep)?;
     // Capacity pools are engine configuration: a `pool:` must name a declared pool its tenant
     // may use, or the deployment does not load.
-    crate::capacity::validate_pool_references(&definitions, &dep)?;
+    crate::capacity::validate_pool_references(&definitions, &dep, pools)?;
 
     // Outbound channels (`direction: outbound`) — `<q:send channel>` targets, resolved
     // fail-closed at startup (an invalid outbound binding aborts the load): the bind
@@ -1637,14 +1871,14 @@ pub(crate) fn plan_deployment(
         // able to make it: no inline caller for the scheme is a load error, never a silent
         // fallback to the async path.
         let sync = def.is_sync_outbound();
-        if sync && inline_callers().resolve(&destination).is_none() {
+        if sync && inline_callers(None).resolve(&destination).is_none() {
             return Err(format!(
                 "[{}] Outbound channel '{name}' of deployment {dep} declares ack-mode: \
                  on-complete (a synchronous call), but no transport in this engine can make \
                  an inline call to its destination scheme ({raw_bind}); inline-capable \
                  schemes: {:?}",
                 sutra_channels::codes::CHANNEL_SYNC_CALLER_MISSING,
-                inline_callers().schemes()
+                inline_callers(None).schemes()
             )
             .into());
         }
@@ -2269,10 +2503,11 @@ fn owner_scopes_of(
     )
 }
 
-/// Install the engine's transport audit journal over `spool`, routing deployment-level events of
+/// Install the engine's transport audit journal over `spool` into `registry`, routing deployment-level events of
 /// each of `plans` by its module key (an active deployment wins over a draining one of the same
 /// key, which comes after it).
 fn install_transport_audit_journal<'a>(
+    registry: &sutra_channels::TransportAuditRegistry,
     spool: sutra_channels::AuditSpoolSender,
     plans: impl Iterator<Item = &'a DeploymentPlan>,
 ) {
@@ -2293,6 +2528,8 @@ fn install_transport_audit_journal<'a>(
         routes.push((module_key, route));
     }
     let journal = crate::transport_audit::EngineTransportAuditJournal::new(spool, routes);
+    registry.install(journal.clone());
+    // For a transport that does not ask its intake; right in a process with one engine.
     sutra_channels::transport_audit().install(journal);
 }
 
@@ -2334,6 +2571,7 @@ pub(crate) fn build_engine(
     incident_sql: bool,
     instance_retention: std::time::Duration,
     deferred_acks: Arc<DeferredAckRegistry>,
+    held_claims: Arc<sutra_channels::HeldClaims>,
     // TEST-ONLY (P1-7): `EngineConfig::now_override`, threaded down to the executor's
     // `now_supplier`. `None` on every production boot — see the field doc.
     now_override: Option<sutra_executor::TestClock>,
@@ -2350,6 +2588,12 @@ pub(crate) fn build_engine(
     initial_coverage: crate::otel::InitialCoverage,
     // The runtime's enqueue → dispatcher link, handed to this lane's persistence bridge.
     outbox_signal: sutra_channels::OutboxSignal,
+    // The process's redaction-off window.
+    redaction_window: Arc<sutra_channels::RedactionWindow>,
+    // This engine's registry for transport audit events.
+    transport_audit: Arc<sutra_channels::TransportAuditRegistry>,
+    // What this engine owns: its capacity-pool store and its read caches.
+    owned: EngineOwned,
 ) -> ChannelEngine {
     // The read-only registries (processes, codecs, validators, templates, scripts, decisions,
     // outbound channels) are NOT built here any more: `build_shared_registries` built them once
@@ -2366,6 +2610,13 @@ pub(crate) fn build_engine(
     // the executor is built before the dispatcher's chain.
     let mut decode_redactors = RedactorRegistry::with_builtins();
     let mut store_map: HashMap<(String, String), Rc<dyn DataStore>> = HashMap::new();
+    let plans = || active.iter().chain(draining.iter());
+    owned.store_pools.serve(
+        plans()
+            .flat_map(|plan| plan.stores.iter().map(|(_, store)| store.clone()))
+            .collect(),
+        plans().filter_map(|plan| plan.coverage.clone()).collect(),
+    );
 
     // The binding keys the ACTIVE set claims — a draining deployment's definition on the
     // same key stays unregistered (the pointer has flipped). The set then GROWS as the
@@ -2400,7 +2651,7 @@ pub(crate) fn build_engine(
             let bound: Rc<dyn DataStore> = match plan.store_caches.get(name) {
                 Some(config) => Rc::new(crate::stores::CachedStore::new(
                     bound,
-                    crate::stores::shared_cache(plan.dep.value(), name, *config),
+                    owned.store_caches.cache(plan.dep.value(), name, *config),
                 )),
                 None => bound,
             };
@@ -2532,6 +2783,7 @@ pub(crate) fn build_engine(
             Arc::clone(&shared.validators),
         )
         .with_redactors(decode_redactors)
+        .with_reported_codes(owned.scope.part::<ReportedCodes>())
         .with_message_decode_cap(payload_cap_bytes),
     );
     let mut builder = TokenExecutor::builder(TaskRegistry::new())
@@ -2566,6 +2818,17 @@ pub(crate) fn build_engine(
         // `sent` view holds the exact bytes the outbox row carries.
         .with_outbound_seal_seam(codec_chain as Rc<dyn sutra_executor::OutboundSealSeam>)
         .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>);
+    {
+        let window = Arc::clone(&redaction_window);
+        builder = builder.with_redaction_window(Rc::new(move |deployment, labels| {
+            window
+                .clear_until_for(deployment.value(), labels)
+                .map(str::to_string)
+        }));
+    }
+    if let Some(link) = &audit {
+        builder = builder.with_message_text(link.message_text);
+    }
     // TEST-ONLY (P1-7 time-skipping test runtime): `now_override` is `None` on every production
     // boot, in which case the executor keeps its own default (`OffsetDateTime::now_utc`) —
     // untouched, so this branch never runs outside a test that explicitly installed a
@@ -2581,7 +2844,8 @@ pub(crate) fn build_engine(
     // the PRE-READ `initial_coverage` snapshot (no store I/O in the build — Phase 3) —
     // so a replica booting onto pre-existing coverage reports the right percent immediately.
     if let Some(labels) = metrics_labels {
-        let mut listener = crate::otel::OtelMetricsListener::new(labels);
+        let meters = crate::otel::EngineMeters::new(&owned.scope);
+        let mut listener = crate::otel::OtelMetricsListener::new(labels).with_engine(&meters);
         if coverage_metric_store.is_some() {
             listener = listener.with_coverage(
                 &opentelemetry::global::meter("sutra-engine"),
@@ -2603,19 +2867,35 @@ pub(crate) fn build_engine(
     // settles them at every commit, and the shippers ship only settled-committed attempts.
     // Only with persistence: without a database nothing commits, so events carry no attempt.
     let attempt_tracker =
-        (audit.is_some() && pool.is_some()).then(sutra_channels::AuditAttemptTracker::new);
+        audit
+            .as_ref()
+            .filter(|_| pool.is_some())
+            .map(|link| match &link.hand_over {
+                Some(hand_over) => {
+                    sutra_channels::AuditAttemptTracker::with_hand_over(hand_over.switch.clone())
+                }
+                None => sutra_channels::AuditAttemptTracker::new(),
+            });
     match &audit {
         None => {
             if shard.index == 0 {
                 // No audit store: transport events have nowhere to go.
+                transport_audit.clear();
                 sutra_channels::transport_audit().clear();
             }
         }
         Some(link) => {
-            // The journal transports append their own events to (`sutra_channels::transport_audit`),
-            // into the same spool. Installed by lane 0 only: one journal serves the process.
+            // The journal transports append their own events to, into the same spool. Installed by
+            // lane 0 only: one journal serves the engine.
             if shard.index == 0 {
+                // What is known by a deployment's id alone (a transport's event) needs its
+                // module key, which a window's scope may name.
+                for plan in active.iter().chain(draining.iter()) {
+                    redaction_window
+                        .note_deployment(plan.dep.value(), &plan.namespace.module_key());
+                }
                 install_transport_audit_journal(
+                    &transport_audit,
                     link.spool.clone(),
                     active.iter().chain(draining.iter()),
                 );
@@ -2638,15 +2918,6 @@ pub(crate) fn build_engine(
             audit_listener = Some(listener);
         }
     }
-    // The deferred-ack registry observes the SAME lifecycle bus (exactly like
-    // the OTel metrics + audit listeners above): INSTANCE_COMPLETED fires the held
-    // broker ack, INSTANCE_FAILED the nack. The registry itself is engine-PROCESS-scoped
-    // (`Arc`, shared across activation flips and with the sweep task) — only this
-    // per-activation listener adapter is rebuilt, so pending acks from a pre-flip
-    // activation still settle when their instance resumes post-flip.
-    builder = builder.with_listener(Rc::new(DeferredAckListener::new(Arc::clone(
-        &deferred_acks,
-    ))));
     // Thread the same seeded metric store into the executor: `mark_coverage` flips intra flags
     // + writes cross-process fragments through it, and the reserved coverage:report /
     // coverage:reset ops read and clear the same flags.
@@ -2665,7 +2936,8 @@ pub(crate) fn build_engine(
             Arc::clone(&shared.formats),
             Arc::clone(&shared.validators),
         )
-        .with_redactors(redactors),
+        .with_redactors(redactors)
+        .with_reported_codes(owned.scope.part::<ReportedCodes>()),
     )
     .with_process_registry(Arc::clone(&shared.processes))
     // Sync-path alias materialisation stays in-memory (retired within the same
@@ -2711,7 +2983,7 @@ pub(crate) fn build_engine(
     .with_owner_scopes(Arc::clone(&shared.owner_scopes))
     // Synchronous outbound calls: every transport's inline caller, and the same secret
     // resolution the outbox uses for the async path.
-    .with_inline_callers(inline_callers())
+    .with_inline_callers(inline_callers(Some(&owned.scope)))
     .with_inline_secret_env(|full_ref| crate::envref::resolve_value(full_ref).ok())
     // This engine's lane in the shard router (relay handoff decision + intake-id salt).
     .with_shard(shard)
@@ -2727,7 +2999,7 @@ pub(crate) fn build_engine(
         engine_builder = engine_builder.with_audit_listener(listener);
     }
     // Capacity pools: the runtime's one shared store (see `build_engine_runtime`).
-    if let Some(capacity) = crate::capacity::shared_store() {
+    if let Some(capacity) = owned.capacity {
         engine_builder = engine_builder.with_capacity_pools(capacity);
     }
     for plan in active.iter() {
@@ -2771,14 +3043,19 @@ pub(crate) fn build_engine(
                     active.iter().chain(draining.iter()),
                 ))
                 .with_retention(instance_retention)
-                // Shard-scoped ownership: same owner ⇒ same lane ⇒ already serialised
-                // (`-s0` at the single-lane default; the store treats it as opaque).
+                // Ownership under this engine's own replica id, and shard-scoped: same owner ⇒
+                // same lane ⇒ already serialised (`-s0` at the single-lane default; the store
+                // treats it as opaque).
+                .with_replica_id(owned.scope.replica_id())
                 .with_shard_owner(shard.index)
+                .with_held_claims(held_claims)
                 .with_outbox_signal(outbox_signal);
             let bridge = Rc::new(match (&audit, attempt_tracker) {
                 (Some(link), Some(tracker)) => bridge
                     .with_audit_spool(link.spool.clone())
-                    .with_audit_attempts(tracker, link.resolver.clone()),
+                    .with_audit_attempts(tracker, link.resolver.clone())
+                    .with_hand_over(link.hand_over.clone())
+                    .with_step_database(link.database.clone()),
                 (Some(link), None) => bridge.with_audit_spool(link.spool.clone()),
                 (None, _) => bridge,
             });
@@ -2802,6 +3079,8 @@ pub(crate) fn build_engine(
             engine_builder = engine_builder.with_inbox(Rc::new(InMemoryInboxStore::new()));
         }
     }
+    engine_builder = engine_builder.with_redaction_window(Arc::clone(&redaction_window));
+    engine_builder = engine_builder.with_transport_audit(transport_audit);
     engine_builder.build()
 }
 
@@ -3265,7 +3544,8 @@ mod archive_artifact_tests {
     #[test]
     fn archive_redactor_compiles_registers_under_the_archive_urn_and_resolves() {
         let dep = deployment_with_redactor("myschema/accounts.hbs", "/card\n");
-        let plan = plan_deployment(&dep).expect("a syntactically valid template plans cleanly");
+        let plan = plan_deployment(&dep, &Default::default())
+            .expect("a syntactically valid template plans cleanly");
 
         // The archive URN key `plan_deployment` mints: `urn:sutra:redactor:<local_id>:<depId>`
         // (folder `/` -> `:`, `.hbs` OMITTED — redactor is single-engine), NOT the older
@@ -3303,7 +3583,8 @@ mod archive_artifact_tests {
         const RULESET: &str =
             "rule \"r\"\nwhen\n  x != 1\nthen\n  report(\"C\", \"x\", \"m\");\nend\n";
         let dep = deployment_with_rule("field-rules.srl", RULESET);
-        let plan = plan_deployment(&dep).expect("a syntactically valid ruleset plans cleanly");
+        let plan = plan_deployment(&dep, &Default::default())
+            .expect("a syntactically valid ruleset plans cleanly");
 
         let expected_key = "urn:sutra:rule:field-rules.srl:dep-0000000000000000000000d1";
         assert_eq!(
@@ -3363,7 +3644,7 @@ mod archive_artifact_tests {
             ("startAfter", "${SUTRA_TEST_UNSET_START_AFTER:PT1H}"),
             ("window", "PT10M"),
         ]);
-        let plan = plan_deployment(&dep).expect("the configuration resolves");
+        let plan = plan_deployment(&dep, &Default::default()).expect("the configuration resolves");
         assert_eq!(plan.config["startAfter"], "PT1H", "the env default applied");
         let now = time::macros::datetime!(2026-10-28 12:00:00 UTC);
         let schedules = plan.timer_schedules(now);
@@ -3381,7 +3662,7 @@ mod archive_artifact_tests {
 
     #[test]
     fn an_unresolvable_or_undeclared_or_unusable_configuration_fails_the_plan() {
-        let message = |dep: LoadedDeployment| match plan_deployment(&dep) {
+        let message = |dep: LoadedDeployment| match plan_deployment(&dep, &Default::default()) {
             Ok(_) => panic!("the plan must fail"),
             Err(e) => e.to_string(),
         };
@@ -3416,7 +3697,7 @@ mod archive_artifact_tests {
     #[test]
     fn a_syntactically_invalid_srl_ruleset_fails_the_plan_closed() {
         let dep = deployment_with_rule("broken.srl", "rule \"r\" when true then insert(1); end\n");
-        let err = match plan_deployment(&dep) {
+        let err = match plan_deployment(&dep, &Default::default()) {
             Ok(_) => panic!("an invalid .srl must fail the PLAN"),
             Err(e) => e,
         };
@@ -3430,7 +3711,7 @@ mod archive_artifact_tests {
         // The same unterminated-block shape `sutra-redactor-template`'s own suite uses as its
         // known-invalid case (`syntactically_invalid_template_fails_at_construction`).
         let dep = deployment_with_redactor("broken.hbs", "<A>{{#if x}}unterminated");
-        let err = match plan_deployment(&dep) {
+        let err = match plan_deployment(&dep, &Default::default()) {
             Ok(_) => {
                 panic!("an invalid .hbs must fail the PLAN, not surface as a live locate() error")
             }
@@ -3770,7 +4051,10 @@ mod bind_refs_tests {
 
     #[test]
     fn codec_bind_refs_failure_refuses_deployment() {
-        let err = match plan_deployment(&deployment("env:SUTRA_BIND_REFS_PROBE_NEVER_SET_7F3A")) {
+        let err = match plan_deployment(
+            &deployment("env:SUTRA_BIND_REFS_PROBE_NEVER_SET_7F3A"),
+            &Default::default(),
+        ) {
             Ok(_) => panic!("an unresolvable reference must refuse the deploy"),
             Err(e) => e.to_string(),
         };
@@ -3784,7 +4068,7 @@ mod bind_refs_tests {
 
     #[test]
     fn a_resolvable_configuration_binds_once_and_plans() {
-        let plan = plan_deployment(&deployment("plain-text")).expect("plans");
+        let plan = plan_deployment(&deployment("plain-text"), &Default::default()).expect("plans");
         assert_eq!(plan.codec_bundles.len(), 1);
         // Every activation shares the one bound instance.
         let (_, make) = &plan.codec_bundles[0];
@@ -3853,7 +4137,7 @@ mod codec_identity_tests {
     }
 
     fn registry(d: &LoadedDeployment) -> CodecRegistry {
-        let plan = plan_deployment(d).expect("plans");
+        let plan = plan_deployment(d, &Default::default()).expect("plans");
         let mut registry = CodecRegistry::with_builtins();
         for (key, make) in &plan.codec_bundles {
             registry.register_under(key, make());
@@ -3933,29 +4217,32 @@ mod key_anchor_tests {
     use std::collections::BTreeMap;
 
     fn plan(dep: &str, tenant: &str) -> DeploymentPlan {
-        let mut plan = plan_deployment(&LoadedDeployment {
-            id: DeploymentId::of(dep).expect("valid deployment id"),
-            tenant: "acme".to_string(),
-            module: "review".to_string(),
-            version: "1.0.0".to_string(),
-            namespace: "urn:sutra:module:review:1.0.0".to_string(),
-            processes: BTreeMap::new(),
-            process_files: BTreeMap::new(),
-            rules: BTreeMap::new(),
-            templates: BTreeMap::new(),
-            scripts: BTreeMap::new(),
-            redactors: BTreeMap::new(),
-            codecs: BTreeMap::new(),
-            schema_files: BTreeMap::new(),
-            migrations: BTreeMap::new(),
-            coverage_files: BTreeMap::new(),
-            coverages: Vec::new(),
-            channels_yaml: None,
-            datastores_yaml: None,
-            properties: Default::default(),
-            binding_dir: std::path::PathBuf::new(),
-            bundle_codecs: Default::default(),
-        })
+        let mut plan = plan_deployment(
+            &LoadedDeployment {
+                id: DeploymentId::of(dep).expect("valid deployment id"),
+                tenant: "acme".to_string(),
+                module: "review".to_string(),
+                version: "1.0.0".to_string(),
+                namespace: "urn:sutra:module:review:1.0.0".to_string(),
+                processes: BTreeMap::new(),
+                process_files: BTreeMap::new(),
+                rules: BTreeMap::new(),
+                templates: BTreeMap::new(),
+                scripts: BTreeMap::new(),
+                redactors: BTreeMap::new(),
+                codecs: BTreeMap::new(),
+                schema_files: BTreeMap::new(),
+                migrations: BTreeMap::new(),
+                coverage_files: BTreeMap::new(),
+                coverages: Vec::new(),
+                channels_yaml: None,
+                datastores_yaml: None,
+                properties: Default::default(),
+                binding_dir: std::path::PathBuf::new(),
+                bundle_codecs: Default::default(),
+            },
+            &Default::default(),
+        )
         .expect("plans");
         plan.namespace.tenant = tenant.to_string();
         plan

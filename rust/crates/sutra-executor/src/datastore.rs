@@ -384,11 +384,32 @@ pub trait DataStoreTx {
         Ok(true)
     }
 
+    /// Marks a point to go back to: the start of a transaction nested in this one. `level` is 1
+    /// or more, and a level is set again only after it was left. A store that has no
+    /// transactions inside transactions refuses (the default), as do the two methods below.
+    async fn savepoint(&self, _level: u32) -> Result<(), StoreError> {
+        Err(no_nested_transactions())
+    }
+
+    /// Undoes everything since savepoint `level` and forgets it. The transaction stays usable.
+    async fn rollback_to_savepoint(&self, _level: u32) -> Result<(), StoreError> {
+        Err(no_nested_transactions())
+    }
+
+    /// Forgets savepoint `level` and keeps what followed it.
+    async fn release_savepoint(&self, _level: u32) -> Result<(), StoreError> {
+        Err(no_nested_transactions())
+    }
+
     /// Commits and releases the transaction.
     async fn commit(&self) -> Result<(), StoreError>;
 
     /// Rolls back and releases the transaction.
     async fn rollback(&self) -> Result<(), StoreError>;
+}
+
+fn no_nested_transactions() -> StoreError {
+    StoreError::new("this store has no transactions inside transactions")
 }
 
 /// Resolves a [`DataStore`] by (deployment, store name).
@@ -504,6 +525,7 @@ impl DataStore for InMemoryDataStore {
         Ok(Some(Rc::new(InMemoryTx {
             store: Rc::clone(&self.cell),
             pending: RefCell::new(pending),
+            savepoints: RefCell::default(),
         })))
     }
 }
@@ -511,6 +533,22 @@ impl DataStore for InMemoryDataStore {
 struct InMemoryTx {
     store: Rc<RefCell<StoreCell>>,
     pending: RefCell<HashMap<String, FeelValue>>,
+    /// The copy of `pending` taken at each open savepoint; level `n` is at index `n - 1`.
+    savepoints: RefCell<Vec<HashMap<String, FeelValue>>>,
+}
+
+impl InMemoryTx {
+    /// Drops savepoint `level` and every later one, returning the copy taken at `level`.
+    fn leave(&self, level: u32) -> Result<HashMap<String, FeelValue>, StoreError> {
+        let mut savepoints = self.savepoints.borrow_mut();
+        let index = (level as usize)
+            .checked_sub(1)
+            .filter(|index| *index < savepoints.len())
+            .ok_or_else(|| StoreError::new(format!("savepoint {level} is not set")))?;
+        let copy = savepoints.swap_remove(index);
+        savepoints.truncate(index);
+        Ok(copy)
+    }
 }
 
 #[async_trait(?Send)]
@@ -568,6 +606,29 @@ impl DataStoreTx for InMemoryTx {
         Ok(true)
     }
 
+    async fn savepoint(&self, level: u32) -> Result<(), StoreError> {
+        let mut savepoints = self.savepoints.borrow_mut();
+        if level as usize != savepoints.len() + 1 {
+            return Err(StoreError::new(format!(
+                "savepoint {level} is out of order: {} are set",
+                savepoints.len()
+            )));
+        }
+        savepoints.push(self.pending.borrow().clone());
+        Ok(())
+    }
+
+    async fn rollback_to_savepoint(&self, level: u32) -> Result<(), StoreError> {
+        let copy = self.leave(level)?;
+        *self.pending.borrow_mut() = copy;
+        Ok(())
+    }
+
+    async fn release_savepoint(&self, level: u32) -> Result<(), StoreError> {
+        self.leave(level)?;
+        Ok(())
+    }
+
     async fn commit(&self) -> Result<(), StoreError> {
         let mut cell = self.store.borrow_mut();
         cell.data = self.pending.borrow().clone();
@@ -578,5 +639,67 @@ impl DataStoreTx for InMemoryTx {
     async fn rollback(&self) -> Result<(), StoreError> {
         // discard pending
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A transaction that has only what the trait requires, as a store type without
+    /// transactions inside transactions has.
+    struct FlatTx;
+
+    #[async_trait(?Send)]
+    impl DataStoreTx for FlatTx {
+        async fn get(&self, _key: &str) -> Result<Option<FeelValue>, StoreError> {
+            Ok(None)
+        }
+        async fn get_for_update(&self, _key: &str) -> Result<Option<FeelValue>, StoreError> {
+            Ok(None)
+        }
+        async fn put(&self, _key: &str, _value: FeelValue) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn delete(&self, _key: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn commit(&self) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn rollback(&self) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    fn text(value: &str) -> FeelValue {
+        FeelValue::String(value.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_savepoint_undoes_only_what_followed_it() {
+        let store = InMemoryDataStore::new("ledger");
+        let tx = store.begin().await.unwrap().unwrap();
+        tx.put("a", text("1")).await.unwrap();
+        tx.savepoint(1).await.unwrap();
+        tx.put("b", text("2")).await.unwrap();
+        tx.savepoint(2).await.unwrap();
+        tx.put("c", text("3")).await.unwrap();
+        tx.rollback_to_savepoint(2).await.unwrap();
+        assert_eq!(tx.get("b").await.unwrap(), Some(text("2")));
+        assert_eq!(tx.get("c").await.unwrap(), None);
+        tx.release_savepoint(1).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.snapshot(),
+            vec![("a".to_string(), text("1")), ("b".to_string(), text("2"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_without_savepoints_refuses_a_nested_transaction() {
+        assert!(FlatTx.savepoint(1).await.is_err());
+        assert!(FlatTx.rollback_to_savepoint(1).await.is_err());
+        assert!(FlatTx.release_savepoint(1).await.is_err());
     }
 }

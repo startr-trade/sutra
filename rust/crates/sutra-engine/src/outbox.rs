@@ -43,15 +43,27 @@ impl PgOutboxRows {
     /// Rows over `pool`, plus a dedicated one-connection pool (opened lazily, same connect options)
     /// for the lease renewals.
     pub fn new(pool: PgPool) -> PgOutboxRows {
-        let lease_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(pool.options().get_acquire_timeout())
-            .connect_lazy_with((*pool.connect_options()).clone());
+        let lease_pool = lease_pool_of(&pool);
+        PgOutboxRows::over(pool, lease_pool)
+    }
+
+    /// Rows over `pool`, with `lease_pool` for the lease renewals: a caller that closes its
+    /// pools makes that one itself, with [`lease_pool_of`].
+    pub fn over(pool: PgPool, lease_pool: PgPool) -> PgOutboxRows {
         PgOutboxRows {
             store: PgOutboxStore::new(pool),
             lease_store: PgOutboxStore::new(lease_pool),
         }
     }
+}
+
+/// The one-connection pool of the lease renewals, over the database of `pool` and opened
+/// lazily.
+pub fn lease_pool_of(pool: &PgPool) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(pool.options().get_acquire_timeout())
+        .connect_lazy_with((*pool.connect_options()).clone())
 }
 
 fn persist_dep(

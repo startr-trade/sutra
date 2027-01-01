@@ -49,6 +49,17 @@ pub trait InlineCaller: Send + Sync {
     /// The lowercase URI schemes this caller claims.
     fn schemes(&self) -> Vec<String>;
 
+    /// The caller to use in the engine of `scope`, for a caller that keeps state of an
+    /// engine. `None`, the default, uses this one in every engine.
+    #[cfg(feature = "transport")]
+    fn for_engine(
+        &self,
+        scope: &crate::engine_scope::EngineScope,
+    ) -> Option<Arc<dyn InlineCaller>> {
+        let _ = scope;
+        None
+    }
+
     /// Make one call. Must be infallible in the panic sense; the caller enforces no deadline
     /// of its own beyond its transport's — the dispatcher bounds the call by the task's
     /// `<q:timeout>`.

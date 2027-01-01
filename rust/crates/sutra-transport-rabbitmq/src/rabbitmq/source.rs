@@ -421,10 +421,13 @@ async fn run_session(
                             delivery_tag = delivery.delivery_tag,
                             "rabbitmq channel rejected delivery — credential did not match expected"
                         );
-                        DeliveryDropRecord::of(&message).audit(&Diagnostic::error(
-                            codes::INBOUND_AUTH_REJECTED,
-                            "the credential did not match the expected key",
-                        ));
+                        DeliveryDropRecord::of(&message).audit(
+                            &intake.transport_audit(),
+                            &Diagnostic::error(
+                                codes::INBOUND_AUTH_REJECTED,
+                                "the credential did not match the expected key",
+                            ),
+                        );
                         if let Err(e) =
                             execute_decision(channel, &delivery, AckDecision::NackDrop).await
                         {

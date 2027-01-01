@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sutra engine — platform / system API
-  version: 0.9.3
+  version: 0.9.4
   description: |
     The **platform (system) API** the Sutra engine serves on its own HTTP port — distinct from the
     per-deployment channel endpoints (those are generated per archive). This surface is the
@@ -19,8 +19,8 @@ info:
     without updating this file fails the build.
 
     **Auth posture:** the `/sutra/*` operate routes run with the unauthenticated internal-ops
-    posture (cluster-internal), except the two `GET /sutra/instances` reads, which answer to the
-    admin gate once admin auth is configured (`401` with no credential or a wrong one; open when
+    posture (cluster-internal), except the two `GET /sutra/instances` reads and
+    `POST /sutra/instances/{id}/cancel`, which answer to the admin gate once admin auth is configured (`401` with no credential or a wrong one; open when
     admin auth is off). The `/admin/*` surface is their OIDC-gated twin — every
     admin request requires a bearer JWT validated against a configured issuer + audience + JWKS,
     carrying the required admin scope (`sutra.admin.oidc.*`). Fail-closed: no/invalid token → `401`,
@@ -147,6 +147,32 @@ paths:
         "404":
           description: Not a live (active or draining) deployment.
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /sutra/deployments/{id}/open-work:
+    get:
+      tags: [instances]
+      summary: What a deployment still has to do.
+      description: >
+        The open instances of one deployment (`working`: claimed by a replica; `waiting`: for a
+        message or a timer; `failed`: neither), its deliveries not yet settled, its external tasks
+        and synchronous call chains, and `messagesInProgress`: the messages the answering replica
+        (`replica`) has taken in and not yet answered on the channels this deployment declares. Ask
+        each replica; a message on a channel that two versions of one owner declare counts for both.
+        Messages still in a broker are not shown. `items` lists open instances by id; `next` is the
+        `after` of the next page. The gate is that of the instance routes: open while no admin authentication is set up, closed without the credential once it is.
+      operationId: deploymentOpenWork
+      security: [{ bearerAuth: [] }, {}]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: "A deployment id (dep-<hex>), active or draining." }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: after, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "The open work.", content: { application/json: { schema: { $ref: "#/components/schemas/OpenWork" } } } }
+        "400": { description: "A bad limit or after.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/AdminForbidden" }
+        "404": { description: "No such deployment is served.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "500": { description: "The open work could not be read.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "This engine has no database.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /sutra/instances:
     get:
       tags: [instances]
@@ -226,8 +252,13 @@ paths:
         The row is RETAINED as execution history for `sutra.instance.retention` (deleted outright
         when that is `PT0S`). A FAILED instance is cancellable — that is its release valve — but an
         instance that has already finished is a `409`: re-stamping it would overwrite the verdict it
-        already carries.
+        already carries. Needs the admin credential once admin auth is on
+        (`sutra.admin.auth.*` or `sutra.admin.oidc.*`); answers without one when admin auth is off.
+
+        The cancel of an instance whose process is audited is recorded in the audit trail
+        (`SUTRA.INSTANCE_CANCELLED`), and is refused with `503` while the audit spool cannot write.
       operationId: instanceCancel
+      security: [{ bearerAuth: [] }, {}]
       parameters:
         - name: id
           in: path
@@ -237,8 +268,11 @@ paths:
       responses:
         "200": { description: Cancelled., content: { application/json: { schema: { $ref: "#/components/schemas/InstanceCancel" } } } }
         "400": { description: The id is not a UUID., content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/AdminForbidden" }
         "404": { description: No such instance., content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { description: The instance already reached COMPLETED/TERMINATED — retained as history, nothing to cancel., content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "The audit spool did not take the cancel's event (`SUTRA.AUDIT.SPOOL.SYNC_FAILED`); nothing was cancelled.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   # ---- The worker-facing external-task (PULL) surface. Operate-posture, NOT admin: these are the
   #      routes polyglot workers drive, and a completion re-enters the engine through the ordinary
   #      inbound path (correlation, validation and dedup all unchanged), so it is an ordinary
@@ -571,7 +605,7 @@ paths:
         "403": { $ref: "#/components/responses/AdminForbidden" }
         "404": { description: No such instance., content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { description: The instance already reached COMPLETED/TERMINATED — retained as history, nothing to cancel., content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
-        "503": { $ref: "#/components/responses/AdminUnconfigured" }
+        "503": { description: "Admin auth is not configured, or the audit spool did not take the cancel's event (`SUTRA.AUDIT.SPOOL.SYNC_FAILED`); nothing was cancelled.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /admin/instances/{id}/migrate:
     post:
       tags: [admin]
@@ -812,12 +846,259 @@ paths:
                 value: { type: string, description: The subject value to erase/disclose. }
                 dryRun: { type: boolean, default: false, description: Disclose only — no deletion. }
       responses:
-        "200": { description: Erased or disclosed., content: { application/json: { schema: { type: object } } } }
+        "200":
+          description: Erased or disclosed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                properties:
+                  otherEngineRecords:
+                    type: array
+                    description: >
+                      The audit records of the found instances that other engines wrote. They stay:
+                      make the call on each of those engines.
+                    items:
+                      type: object
+                      properties:
+                        engine: { type: [string, "null"] }
+                        lastSeenAt: { type: [string, "null"], format: date-time }
+                        records: { type: integer }
+                  clearFilesSkipped:
+                    type: array
+                    description: Audit files that could not be written anew; repeat the call.
+                    items: { type: string }
+                  spoolQuarantined:
+                    type: array
+                    description: Quarantined audit spool files, which the call does not change.
+                    items: { type: string }
         "400": { description: Bad request (invalid deploymentId)., content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "401": { $ref: "#/components/responses/AdminUnauthorized" }
         "403": { $ref: "#/components/responses/AdminForbidden" }
         "412": { description: Blind-indexing disabled (no master key)., content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "503": { $ref: "#/components/responses/AdminUnconfigured" }
+  /admin/audit/clear-records/erase:
+    post:
+      tags: [admin]
+      summary: (admin) Remove the values of the audit records written while redaction was off.
+      description: >
+        Empties the payloads, correlation keys and failure texts of the records marked
+        redactionOff in the audit database, the audit files and the spool; the records and their
+        lists of what was masked stay. Logs, traces and a telemetry audit store are not reached;
+        the answer names them. Refused while a redaction-off window is open on this engine. Every
+        replica's window must have ended first, and files and spool are local to a replica, so
+        the call is made on each. Each step can be repeated; "complete": false means a later call
+        is needed.
+      operationId: adminClearRecordsErase
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                from: { type: string, format: date-time, description: The earliest record time, included. }
+                to: { type: string, format: date-time, description: The latest record time, included. }
+                deploymentId: { type: string, description: Only this deployment (dep-<hex>). }
+                dryRun: { type: boolean, default: false, description: Count only. }
+      responses:
+        "200": { description: "The counts for each store, the spool id, and what was not reached.", content: { application/json: { schema: { type: object, additionalProperties: true, properties: { recordsElsewhere: { $ref: "#/components/schemas/RecordsElsewhere" } } } } } }
+        "400": { description: Malformed body., content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/AdminForbidden" }
+        "409": { description: "SUTRA.ADMIN.AUDIT.REDACTION_STILL_OFF: a window is open.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "500": { description: "A step failed; repeat the call.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "The audit stores are behind the spool (nothing erased), or admin access is not configured.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /admin/deployments/{id}/open-work:
+    get:
+      tags: [admin]
+      summary: (admin) What a deployment still has to do.
+      description: >
+        The open instances of one deployment (`working`: claimed by a replica; `waiting`: for a
+        message or a timer; `failed`: neither), its deliveries not yet settled, its external tasks
+        and synchronous call chains, and `messagesInProgress`: the messages the answering replica
+        (`replica`) has taken in and not yet answered on the channels this deployment declares. Ask
+        each replica; a message on a channel that two versions of one owner declare counts for both.
+        Messages still in a broker are not shown. `items` lists open instances by id; `next` is the
+        `after` of the next page. The gate is the admin gate.
+      operationId: adminDeploymentOpenWork
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: "A deployment id (dep-<hex>), active or draining." }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: after, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "The open work.", content: { application/json: { schema: { $ref: "#/components/schemas/OpenWork" } } } }
+        "400": { description: "A bad limit or after.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/AdminForbidden" }
+        "404": { description: "No such deployment is served.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "500": { description: "The open work could not be read.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "This engine has no database, or admin access is not configured.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /admin/audit/position:
+    get:
+      tags: [admin]
+      summary: (admin) How far this engine process has shipped its audit to each store.
+      description: >
+        A record comes to a store by one of two ways: over the audit spool of the process that
+        answers, or, where steps hand their audit records over in the engine database, over a table
+        there. With `settle`, the spool is first asked for a sync, and then every store is waited
+        for, until it has reached `durable` and has taken the rows that stood in the table, all
+        within that time. `settled: true` says that everything done before the request can be read
+        in every store, whichever way it went, whether or not anything had waited for its sync; it
+        is the only member that says so. A step still running is waited for. A call chain begun by
+        a start is covered for the turns it has finished, not for its interruption record.
+        `settled: false` says that the time ran out or the spool could not sync; the other members
+        then say how far each store is.
+
+        `lastRefs` holds the references of the records the store accepted last, one for each way it
+        has accepted a record by; it is empty when the store has accepted none. An observer that is
+        sent the records waits for every one of them after a settled answer, and compares each as a
+        whole.
+
+        `durable`, `shipped` and `last` speak for the spool of the process that answers, and for
+        nothing else; a record that was handed over is in none of them. `durable` is the highest
+        record number the spool has synced. For each store, `shipped` says that every record up to
+        it whose outcome is known is stored, or was not for this store; only the interruption record
+        of a call chain whose calls are out is left out of it. `last` is the number of the record the
+        store accepted last from the spool, in the order of shipping (null when it has accepted
+        none). With several replicas these speak for the one that answered.
+
+        `handOver` has one entry for each store, in the order of `stores`, and speaks for every
+        replica: `waiting` is the number of rows that wait in the table for the store, `last` the
+        reference of the record the store took last from them, which is also in `lastRefs` (null
+        when it has taken none), and `source` the id of that stream of records. The member is absent
+        where nothing is handed over.
+      operationId: adminAuditPosition
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: settle
+          in: query
+          required: false
+          description: An ISO 8601 duration up to PT30S.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The position.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  spoolId: { type: string, format: uuid }
+                  durable: { type: integer }
+                  settled: { type: boolean, description: With `settle` only. }
+                  stores:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        store: { type: string }
+                        shipped: { type: integer }
+                        last: { type: [integer, "null"] }
+                        lastRefs: { type: array, items: { type: string } }
+                  handOver:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        store: { type: string }
+                        source: { type: [string, "null"], format: uuid }
+                        waiting: { type: integer }
+                        last: { type: [string, "null"] }
+        "400": { description: "`settle` is not an ISO 8601 duration up to PT30S.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/AdminForbidden" }
+        "409": { description: "`SUTRA.ADMIN.AUDIT.NO_STORE`: this engine has no audit store.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "The rows handed over could not be read, or admin access is not configured.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /admin/audit/engines:
+    get:
+      tags: [admin]
+      summary: (admin) The engines that have records in the audit database, and the state of the adoption.
+      description: >
+        `engines[]` has for each engine its name (null for records without an engine), `self`,
+        `former` (a name this engine database had), `lastSeenAt`, `settledAt`, `deployments`,
+        `records` (counted up to 100000, then `capped`) and `oldest`. `adoption` has `setting`
+        (sutra.audit.sql.adopt-unowned), `doneAt` and `refusals`, the reasons why records without
+        an engine are not adopted now.
+      operationId: adminAuditEngines
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: "The engines and the adoption.", content: { application/json: { schema: { type: object } } } }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/AdminForbidden" }
+        "409": { description: "This engine has no SQL audit store.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "500": { description: "The audit database could not be read.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "The engine's name cannot be read, or admin access is not configured.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /admin/audit/engines/adopt:
+    post:
+      tags: [admin]
+      summary: (admin) Adopt the audit records of a former name of this engine database.
+      description: >
+        The records and erasure marks of `from` get this engine as owner, in batches for at most
+        20 seconds; `complete` is true when none is left, otherwise repeat the call. The answer has
+        `records`, `deployments`, `pastRetention` (records the age retention will now delete; null
+        without sutra.audit.retention) and `complete`. A call that changed something writes the
+        audit event SUTRA.AUDIT.ROWS_ADOPTED. Records without an engine are not adopted by a call:
+        set sutra.audit.sql.adopt-unowned.
+      operationId: adminAuditEnginesAdopt
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [from, dryRun]
+              properties:
+                from: { type: string, description: A former name of this engine database. }
+                dryRun: { type: boolean, description: Count only. }
+      responses:
+        "200": { description: "The counts.", content: { application/json: { schema: { type: object } } } }
+        "400": { description: "Malformed body, or a name that is not a former one of this engine database.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/AdminForbidden" }
+        "409": { description: "SUTRA.ADMIN.AUDIT.ENGINE_IN_USE (the engine was seen within the last hour), or this engine has no SQL audit store.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "500": { description: "A step failed; repeat the call.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "The engine's name cannot be read (nothing changed), or admin access is not configured.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /admin/audit/engines/remove:
+    post:
+      tags: [admin]
+      summary: (admin) Remove the audit records of an engine that is gone, or those without an engine.
+      description: >
+        The records and erasure marks of `from` are deleted, in batches for at most 20 seconds;
+        `complete` is true when none is left in the range, otherwise repeat the call. A media event
+        whose object is not deleted yet stays (`mediaKept`): adopt those, and the retention sweep
+        deletes the objects. The engine must not have been seen for 30 days; for records without an
+        engine, no engine older than 0.9.4 may have written for 30 days. A dry run does not ask
+        that. A call that changed something writes the audit event SUTRA.AUDIT.ROWS_REMOVED.
+      operationId: adminAuditEnginesRemove
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [from, dryRun]
+              properties:
+                from: { type: [string, "null"], description: An engine's name; null for records without an engine. }
+                dryRun: { type: boolean, description: Count only. }
+                deploymentId: { type: string, description: Only this deployment (dep-<hex>). }
+                before: { type: string, format: date-time, description: Only records older than this. }
+      responses:
+        "200": { description: "The counts.", content: { application/json: { schema: { type: object } } } }
+        "400": { description: "Malformed body, or an unknown engine name.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/AdminUnauthorized" }
+        "403": { $ref: "#/components/responses/AdminForbidden" }
+        "409": { description: "SUTRA.ADMIN.AUDIT.ENGINE_IN_USE (this engine, or one seen lately), or this engine has no SQL audit store.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "500": { description: "A step failed; repeat the call.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "The engine's name cannot be read (nothing changed), or admin access is not configured.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /admin/dead-letters:
     get:
       tags: [admin]
@@ -952,6 +1233,47 @@ components:
         phase: { type: string, description: "e.g. Active, Draining, Failed, Unknown" }
         ready: { type: boolean }
       additionalProperties: true
+    OpenWork:
+      type: object
+      properties:
+        deploymentId: { type: string }
+        replica: { type: string, description: The replica that answered. }
+        instances:
+          type: object
+          properties:
+            open: { type: integer }
+            working: { type: integer }
+            waiting: { type: integer }
+            failed: { type: integer }
+            nextTimerAt: { type: [string, "null"], format: date-time }
+        deliveries:
+          type: object
+          properties:
+            pending: { type: integer }
+            poisoned: { type: integer }
+        externalTasks: { type: integer }
+        callChains: { type: integer }
+        messagesInProgress: { type: integer }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              instanceId: { type: string, format: uuid }
+              processId: { type: string }
+              state: { type: string, enum: [working, waiting, failed] }
+              waits: { type: array, items: { type: string } }
+              nextTimerAt: { type: [string, "null"], format: date-time }
+              coverageCycle: { type: [string, "null"] }
+        next: { type: [string, "null"], format: uuid }
+    RecordsElsewhere:
+      type: object
+      description: >
+        Present when the audit database holds records of the instance that this engine does not
+        read: without an engine (written before 0.9.4), or written by another engine.
+      properties:
+        withoutEngine: { type: integer }
+        otherEngines: { type: integer }
     DeploymentSnapshot:
       type: object
       description: The engine's full deployment-status snapshot (shape owned by DeployStatus::to_json).
@@ -1047,10 +1369,16 @@ components:
         diagnosticCode: { type: [string, "null"], description: "The stable SUTRA.* code, for events that carry a diagnostic." }
         diagnostic: { description: "The diagnostic body, when one was captured." }
         payload: { description: The captured payload. }
+        point: { type: string, description: "The audit point's name, on a POINT event only; so are `key`, `fields`, `correlation` and `traceId`." }
+        key: { type: string, description: "The point's key; absent when the point has none." }
+        fields: { type: object, additionalProperties: true, description: "The point's fields." }
+        correlation: { type: object, additionalProperties: true, description: "The instance's correlation keys at the point; absent when it has none." }
+        traceId: { type: string, description: "The trace the point belongs to; absent when it has none." }
     InstanceHistory:
       type: object
       description: One page of an instance's audit journal, in journal-ordinal order (seq order for an `afterSeq` page).
       properties:
+        recordsElsewhere: { $ref: "#/components/schemas/RecordsElsewhere" }
         instanceId: { type: string, format: uuid }
         deploymentId: { type: [string, "null"], description: The deployment whose journal answered; null when the instance is known but has no journal rows. }
         events:

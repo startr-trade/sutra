@@ -19,11 +19,13 @@
 //! completion at a time, which is also what the examples' singleton/serial channel
 //! contracts declare.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use crate::shard_metrics::{ShardLaneMetrics, ShardRouterMetrics};
+use crate::transport_audit::TransportAuditRegistry;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -36,12 +38,101 @@ use crate::codes;
 use crate::config::ChannelDefinition;
 use crate::diag::Diagnostic;
 use crate::dispatch::{ChannelEngine, DispatchOutcome, InboundMessage, TimerFireOutcome};
+use crate::engine_scope::EngineScope;
+
+// ---- messages in progress ------------------------------------------------------------------
+
+/// A channel, by what stays the same across the versions of its owner. A channel name alone is
+/// unique in its module only.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IntakeKey {
+    owner: String,
+    channel: String,
+}
+
+impl IntakeKey {
+    /// `module_key` is `"<tenant>/<module>/<version>"`; the owner is its first two parts. When one
+    /// of the two is [`crate::config::UNLABELED_LABEL`] the owner is the whole key: packages
+    /// without labels are not versions of one another.
+    pub fn of(module_key: &str, channel: &str) -> IntakeKey {
+        let mut parts = module_key.splitn(3, '/');
+        let labelled = |part: &&str| !part.is_empty() && *part != crate::config::UNLABELED_LABEL;
+        let owner = match (parts.next().filter(labelled), parts.next().filter(labelled)) {
+            (Some(tenant), Some(module)) => format!("{tenant}/{module}"),
+            _ => module_key.to_string(),
+        };
+        IntakeKey {
+            owner,
+            channel: channel.to_string(),
+        }
+    }
+}
+
+/// Messages taken in and not yet answered, by channel, on this replica.
+#[derive(Default)]
+pub struct IntakeGauge(std::sync::Mutex<BTreeMap<IntakeKey, u64>>);
+
+impl IntakeGauge {
+    fn counts(&self) -> std::sync::MutexGuard<'_, BTreeMap<IntakeKey, u64>> {
+        // A count is changed in one step, so a poisoned lock holds a whole map.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count one message on `key` until the guard's last clone is dropped.
+    pub fn enter(self: &Arc<Self>, key: IntakeKey) -> IntakeGuard {
+        *self.counts().entry(key.clone()).or_insert(0) += 1;
+        IntakeGuard(Arc::new(IntakeEntry {
+            gauge: Arc::clone(self),
+            key,
+        }))
+    }
+
+    /// The messages in progress on `channels`, each channel counted once.
+    pub fn on_channels<'a>(&self, channels: impl IntoIterator<Item = &'a IntakeKey>) -> u64 {
+        let channels: std::collections::BTreeSet<&IntakeKey> = channels.into_iter().collect();
+        let counts = self.counts();
+        channels.iter().filter_map(|key| counts.get(*key)).sum()
+    }
+
+    /// The messages in progress on every channel.
+    pub fn total(&self) -> u64 {
+        self.counts().values().sum()
+    }
+}
+
+/// Counts down once, when its last clone is dropped, also on a panic. An entry at zero is removed.
+#[derive(Clone)]
+pub struct IntakeGuard(
+    // Held for its drop alone.
+    #[allow(dead_code)] Arc<IntakeEntry>,
+);
+
+struct IntakeEntry {
+    gauge: Arc<IntakeGauge>,
+    key: IntakeKey,
+}
+
+impl Drop for IntakeEntry {
+    fn drop(&mut self) {
+        let mut counts = self.gauge.counts();
+        if let Some(count) = counts.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
+}
 
 // ---- engine actor -------------------------------------------------------------------------
 
 enum EngineRequest {
     Dispatch {
         message: InboundMessage,
+        /// Counts the message until the lane has finished with the request.
+        intake: IntakeGuard,
         respond: tokio::sync::oneshot::Sender<Result<DispatchOutcome, Diagnostic>>,
     },
     /// An `ack-mode: on-complete` broker delivery: the settle callbacks ride
@@ -50,6 +141,7 @@ enum EngineRequest {
     /// "transport told Deferred ⇒ registered ∧ committed").
     DispatchDeferred {
         message: InboundMessage,
+        intake: IntakeGuard,
         settle: crate::source::DeferredSettle,
         respond:
             tokio::sync::oneshot::Sender<Result<crate::dispatch::DeferredDispatch, Diagnostic>>,
@@ -105,12 +197,6 @@ enum EngineRequest {
         node_id: String,
         result: crate::inline_chain::InlineCallResult,
         respond: tokio::sync::oneshot::Sender<crate::inline_chain::InlineStep>,
-    },
-    /// Keep a synchronous chain's instance claim alive (fire-and-forget): the chain's router
-    /// task sends it while calls are in flight, so a slow call outlives no claim timeout.
-    RefreshClaim {
-        deployment: crate::DeploymentId,
-        instance_id: String,
     },
 }
 
@@ -213,10 +299,58 @@ impl ShardSender {
     }
 }
 
+/// What the lanes and every handle of one router share about its stop.
+struct LaneStop {
+    /// New work is refused with `engine_gone()`.
+    refusing: AtomicBool,
+    /// The lanes finish what is queued and end.
+    stop: tokio::sync::watch::Sender<bool>,
+    /// Lane threads that have not ended.
+    running: tokio::sync::watch::Sender<usize>,
+}
+
+impl Default for LaneStop {
+    /// Nothing refused, no lane.
+    fn default() -> LaneStop {
+        LaneStop {
+            refusing: AtomicBool::new(false),
+            stop: tokio::sync::watch::Sender::new(false),
+            running: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+/// Counts one lane down when its thread ends, also on a panic.
+struct RunningLane(Arc<LaneStop>);
+
+impl RunningLane {
+    /// Count one lane up; the returned value counts it down.
+    fn start(stop: &Arc<LaneStop>) -> RunningLane {
+        stop.running.send_modify(|running| *running += 1);
+        RunningLane(Arc::clone(stop))
+    }
+}
+
+impl Drop for RunningLane {
+    fn drop(&mut self) {
+        self.0.running.send_modify(|running| *running -= 1);
+    }
+}
+
+/// Waits until the lanes are told to stop; never answers when nobody can tell them any more.
+async fn stop_asked(stopped: &mut tokio::sync::watch::Receiver<bool>) {
+    let nobody_left = stopped.wait_for(|stop| *stop).await.is_err();
+    if nobody_left {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// The receiving half of a shard mailbox, drained by that shard's single actor task.
 struct ShardReceiver {
     queue: ShardQueueReceiver,
     priority: tokio::sync::mpsc::UnboundedReceiver<EngineRequest>,
+    /// Set when the lane is to finish what is queued and end.
+    stopped: tokio::sync::watch::Receiver<bool>,
 }
 
 enum ShardQueueReceiver {
@@ -227,9 +361,13 @@ enum ShardQueueReceiver {
 impl ShardReceiver {
     /// Async dequeue, awaited by the lane's actor loop between requests (execution
     /// scale-out §3(a): the loop is `while let Some(req) = rx.recv().await { handle(req).await }`);
-    /// `None` once every handle is dropped — the actor's exit condition. The continuation
-    /// queue is served first; each queue is FIFO on its own.
+    /// `None` once every handle is dropped, or once the lane is told to stop and both queues are
+    /// empty — the actor's exit condition. The continuation queue is served first; each queue is
+    /// FIFO on its own.
     async fn recv(&mut self) -> Option<EngineRequest> {
+        if *self.stopped.borrow() {
+            return self.queued();
+        }
         if let Ok(request) = self.priority.try_recv() {
             return Some(request);
         }
@@ -240,10 +378,27 @@ impl ShardReceiver {
                 ShardQueueReceiver::Bounded(rx) => rx.recv().await,
             }
         };
-        tokio::select! {
+        // `None`: told to stop while waiting.
+        let received = tokio::select! {
             biased;
-            Some(request) = self.priority.recv() => Some(request),
-            request = intake => request,
+            Some(request) = self.priority.recv() => Some(Some(request)),
+            request = intake => Some(request),
+            () = stop_asked(&mut self.stopped) => None,
+        };
+        match received {
+            Some(request) => request,
+            None => self.queued(),
+        }
+    }
+
+    /// The next request that is queued already, the continuation queue first.
+    fn queued(&mut self) -> Option<EngineRequest> {
+        if let Ok(request) = self.priority.try_recv() {
+            return Some(request);
+        }
+        match &mut self.queue {
+            ShardQueueReceiver::Unbounded(rx) => rx.try_recv().ok(),
+            ShardQueueReceiver::Bounded(rx) => rx.try_recv().ok(),
         }
     }
 }
@@ -251,6 +406,7 @@ impl ShardReceiver {
 fn shard_queue(
     capacity: Option<usize>,
     metrics: Arc<ShardLaneMetrics>,
+    stopped: tokio::sync::watch::Receiver<bool>,
 ) -> (ShardSender, ShardReceiver) {
     let (queue, rx) = match capacity {
         None => {
@@ -278,6 +434,7 @@ fn shard_queue(
         ShardReceiver {
             queue: rx,
             priority: priority_rx,
+            stopped,
         },
     )
 }
@@ -301,12 +458,98 @@ pub struct EngineHandle {
     /// Where transports report broker connectivity changes: empty (a no-op) until the engine
     /// installs a sink, which every clone of the handle then shares.
     connectivity: crate::connectivity::ConnectivityReporter,
+    /// Where this engine's transports append their audit events: empty unless the engine gives
+    /// the handle its own registry, which every clone of the handle then shares.
+    transport_audit: Arc<TransportAuditRegistry>,
+    /// The messages taken in and not yet answered.
+    intake: Arc<IntakeGauge>,
+    /// The engine's own body ceiling; `None` answers the process's.
+    http_max_body_bytes: Option<usize>,
+    /// Which engine of the process this is, and the state kept for it.
+    scope: EngineScope,
+    /// The stop of the router, shared with its lanes.
+    stop: Arc<LaneStop>,
 }
 
 impl EngineHandle {
+    /// The messages this replica has taken in and not yet answered, by channel.
+    pub fn intake(&self) -> Arc<IntakeGauge> {
+        Arc::clone(&self.intake)
+    }
+
+    /// Refuses work that would begin after [`Self::stop_lanes`] was called. What goes on with
+    /// work already taken in does not ask.
+    fn admit(&self) -> Result<(), Diagnostic> {
+        if self.stop.refusing.load(Ordering::SeqCst) {
+            return Err(engine_gone());
+        }
+        Ok(())
+    }
+
+    /// Refuse new work, let what was taken in finish, end the lanes; at most `bound` in all.
+    /// Returns how many lanes still run.
+    pub async fn stop_lanes(&self, bound: Duration) -> usize {
+        let started = tokio::time::Instant::now();
+        self.stop.refusing.store(true, Ordering::SeqCst);
+        while self.intake.total() > 0 && started.elapsed() < bound / 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.stop.stop.send_replace(true);
+        let mut running = self.stop.running.subscribe();
+        // The count says what happened, whether the wait ended or ran out.
+        let _ = tokio::time::timeout(
+            bound.saturating_sub(started.elapsed()),
+            running.wait_for(|running| *running == 0),
+        )
+        .await;
+        let left = *running.borrow();
+        left
+    }
+
+    fn take_in(&self, message: &InboundMessage) -> IntakeGuard {
+        self.intake
+            .enter(IntakeKey::of(&message.module_key, &message.channel))
+    }
+
     /// The reporter the transports wired to this engine report connectivity changes through.
     pub fn connectivity(&self) -> crate::connectivity::ConnectivityReporter {
         self.connectivity.clone()
+    }
+
+    /// Give the handle the body ceiling of its engine (clamped into the accepted range).
+    pub fn with_http_max_body_bytes(mut self, bytes: usize) -> Self {
+        self.http_max_body_bytes = Some(clamp_http_max_body_bytes(bytes as u64).0);
+        self
+    }
+
+    /// The body ceiling every HTTP channel of this engine without its own override serves with:
+    /// the handle's own, else the process's ([`http_max_body_bytes`]).
+    pub fn http_max_body_bytes(&self) -> usize {
+        self.http_max_body_bytes.unwrap_or_else(http_max_body_bytes)
+    }
+
+    /// Give the handle the scope of its engine.
+    #[must_use]
+    pub fn with_scope(mut self, scope: EngineScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// The scope of the engine behind this handle; the process's default one for a handle that
+    /// was given none.
+    pub fn scope(&self) -> &EngineScope {
+        &self.scope
+    }
+
+    /// Give the handle the registry the engine installs its transport audit journal into.
+    pub fn with_transport_audit(mut self, registry: Arc<TransportAuditRegistry>) -> Self {
+        self.transport_audit = registry;
+        self
+    }
+
+    /// The registry the transports wired to this engine append their audit events through.
+    pub fn transport_audit(&self) -> Arc<TransportAuditRegistry> {
+        Arc::clone(&self.transport_audit)
     }
 
     fn arrival_shard(&self) -> &ShardSender {
@@ -358,9 +601,15 @@ impl EngineHandle {
         &self,
         message: InboundMessage,
     ) -> Result<DispatchOutcome, Diagnostic> {
+        self.admit()?;
+        let held = self.take_in(&message);
         let (respond, rx) = tokio::sync::oneshot::channel();
         self.arrival_shard()
-            .send_priority(EngineRequest::Dispatch { message, respond })?;
+            .send_priority(EngineRequest::Dispatch {
+                message,
+                intake: held.clone(),
+                respond,
+            })?;
         match rx.await.map_err(|_| engine_gone())?? {
             DispatchOutcome::Handoff { resolved, .. } => self.resume_resolved(*resolved).await,
             DispatchOutcome::InlineCalls(handoff) => {
@@ -375,10 +624,20 @@ impl EngineHandle {
     /// [`DispatchOutcome::Handoff`] and is re-enqueued HERE, on the caller's async task,
     /// onto the owner shard (shard loops never send into other shards' queues). Transports
     /// therefore never observe `Handoff`.
-    pub async fn dispatch(&self, message: InboundMessage) -> Result<DispatchOutcome, Diagnostic> {
+    pub async fn dispatch(
+        &self,
+        mut message: InboundMessage,
+    ) -> Result<DispatchOutcome, Diagnostic> {
+        self.admit()?;
+        drop_coverage_cycle(&mut message);
+        let held = self.take_in(&message);
         let (respond, rx) = tokio::sync::oneshot::channel();
         self.arrival_shard()
-            .send(EngineRequest::Dispatch { message, respond })
+            .send(EngineRequest::Dispatch {
+                message,
+                intake: held.clone(),
+                respond,
+            })
             .await?;
         match rx.await.map_err(|_| engine_gone())?? {
             DispatchOutcome::Handoff { resolved, .. } => self.resume_resolved(*resolved).await,
@@ -397,12 +656,19 @@ impl EngineHandle {
     /// answered exactly as by [`Self::dispatch`].
     pub async fn dispatch_streaming(
         &self,
-        message: InboundMessage,
+        mut message: InboundMessage,
         frames: tokio::sync::mpsc::UnboundedSender<crate::inline_chain::StreamFrame>,
     ) -> Result<DispatchOutcome, Diagnostic> {
+        self.admit()?;
+        drop_coverage_cycle(&mut message);
+        let held = self.take_in(&message);
         let (respond, rx) = tokio::sync::oneshot::channel();
         self.arrival_shard()
-            .send(EngineRequest::Dispatch { message, respond })
+            .send(EngineRequest::Dispatch {
+                message,
+                intake: held.clone(),
+                respond,
+            })
             .await?;
         let tap = std::sync::Arc::new(crate::inline_chain::StreamTap::new(frames));
         match rx.await.map_err(|_| engine_gone())?? {
@@ -424,13 +690,17 @@ impl EngineHandle {
     /// owner shard before this returns, exactly like [`Self::dispatch`].
     pub async fn dispatch_deferred(
         &self,
-        message: InboundMessage,
+        mut message: InboundMessage,
         settle: crate::source::DeferredSettle,
     ) -> Result<crate::dispatch::DeferredDispatch, Diagnostic> {
+        self.admit()?;
+        drop_coverage_cycle(&mut message);
+        let held = self.take_in(&message);
         let (respond, rx) = tokio::sync::oneshot::channel();
         self.arrival_shard()
             .send(EngineRequest::DispatchDeferred {
                 message,
+                intake: held.clone(),
                 settle,
                 respond,
             })
@@ -513,11 +783,7 @@ impl EngineHandle {
         tap: Option<std::sync::Arc<crate::inline_chain::StreamTap>>,
     ) -> ChainEnded {
         use crate::inline_chain::{run_inline_call, InlineStep};
-        let crate::inline_chain::InlineContinuation {
-            mut chain,
-            calls,
-            heartbeat,
-        } = continuation;
+        let crate::inline_chain::InlineContinuation { mut chain, calls } = continuation;
         let lane = self
             .shards
             .get(chain.lane as usize)
@@ -529,25 +795,8 @@ impl EngineHandle {
         for call in calls {
             in_flight.spawn(run_inline_call(call, tap.clone()));
         }
-        // Well inside the default claim timeout (PT5M), so a slow call never lets the stuck-
-        // instance sweep take a stored instance from under its chain.
-        let mut refresh = tokio::time::interval(INLINE_CLAIM_REFRESH);
-        refresh.tick().await;
         loop {
-            let joined = tokio::select! {
-                joined = in_flight.join_next() => joined,
-                _ = refresh.tick(), if heartbeat.is_some() => {
-                    if let Some((deployment, instance_id)) = &heartbeat {
-                        let _ = lane
-                            .send(EngineRequest::RefreshClaim {
-                                deployment: deployment.clone(),
-                                instance_id: instance_id.clone(),
-                            })
-                            .await;
-                    }
-                    continue;
-                }
-            };
+            let joined = in_flight.join_next().await;
             let (node_id, result) = match joined {
                 Some(Ok(answered)) => answered,
                 Some(Err(e)) => {
@@ -605,6 +854,7 @@ impl EngineHandle {
         &self,
         fire: sutra_executor::TimerFire,
     ) -> Result<TimerFireOutcome, Diagnostic> {
+        self.admit()?;
         let (respond, rx) = tokio::sync::oneshot::channel();
         self.shard_for_instance(&fire.instance_id)
             .send(EngineRequest::FireTimer { fire, respond })
@@ -637,6 +887,7 @@ impl EngineHandle {
         &self,
         fire: crate::dispatch::ChannelCallPoisonFire,
     ) -> Result<crate::dispatch::ChannelCallPoisonOutcome, Diagnostic> {
+        self.admit()?;
         let (respond, rx) = tokio::sync::oneshot::channel();
         self.shard_for_instance(&fire.instance_id)
             .send(EngineRequest::FailChannelCall { fire, respond })
@@ -651,6 +902,7 @@ impl EngineHandle {
         &self,
         fire: crate::dispatch::ScheduledStartFire,
     ) -> Result<crate::dispatch::ScheduledStartOutcome, Diagnostic> {
+        self.admit()?;
         let (respond, rx) = tokio::sync::oneshot::channel();
         let node_id = fire.node_id.clone();
         self.arrival_shard()
@@ -718,6 +970,7 @@ impl EngineHandle {
         &self,
         mut lane_apply: impl FnMut() -> Box<dyn FnOnce(&mut ChannelEngine) + Send>,
     ) -> Result<(), Diagnostic> {
+        self.admit()?;
         // Enqueue on ALL lanes first (lanes flip concurrently), then await all. A send
         // failure (engine gone — shutdown) is recorded, never an early return, so no
         // lane's swap is left in flight unobserved behind an error path.
@@ -752,9 +1005,6 @@ impl EngineHandle {
         }
     }
 }
-
-/// How often a chain over a stored instance refreshes the instance's claim.
-const INLINE_CLAIM_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How a synchronous chain ended, as the router side reports it.
 struct ChainEnded {
@@ -803,7 +1053,8 @@ async fn catch_actor_panic<T>(
 }
 
 /// Spawn the engine actor: `build` runs ON the actor thread (the engine is `Rc`-based
-/// and never crosses threads). The actor drains requests until every handle is dropped.
+/// and never crosses threads). The actor drains requests until every handle is dropped, or
+/// until [`EngineHandle::stop_lanes`].
 /// `runtime` is the process runtime whose I/O driver the lane's awaits register with
 /// (see [`spawn_engine_sharded`]). The single-lane form of [`spawn_engine_sharded`] —
 /// same one actor thread, same unbounded queue, same drain order.
@@ -865,6 +1116,7 @@ where
          (config validation refuses 0 before this)"
     );
     let metrics = Arc::new(ShardRouterMetrics::new(shard_count));
+    let stop = Arc::new(LaneStop::default());
     let mut lanes: Vec<ShardSender> = Vec::with_capacity(shard_count as usize);
     for index in 0..shard_count {
         let shard = EngineShard {
@@ -872,12 +1124,19 @@ where
             count: shard_count,
         };
         let lane_metrics = metrics.lane(index);
-        let (tx, mut rx) = shard_queue(queue_capacity, Arc::clone(&lane_metrics));
+        let (tx, mut rx) = shard_queue(
+            queue_capacity,
+            Arc::clone(&lane_metrics),
+            stop.stop.subscribe(),
+        );
+        let running = RunningLane::start(&stop);
         let build = build.clone();
         let runtime = runtime.clone();
         std::thread::Builder::new()
             .name(format!("sutra-channel-engine-{index}"))
             .spawn(move || {
+                // First local of the thread, so dropped after the engine and its stores.
+                let _running = running;
                 // The engine BUILD runs on the plain thread, BEFORE the runtime context is
                 // entered: build-time seams may drive the process runtime's `Handle` with
                 // `block_on`, which panics from inside a runtime context. (The activation
@@ -902,10 +1161,14 @@ where
                 runtime.block_on(local.run_until(async move {
                     while let Some(request) = rx.recv().await {
                         // Whether the request succeeded: settles the audit attempts it left open.
-                        let mut audit_ok = true;
+                        let audit_ok;
                         lane_metrics.dequeued();
                         match request {
-                            EngineRequest::Dispatch { message, respond } => {
+                            EngineRequest::Dispatch {
+                                message,
+                                intake: _intake,
+                                respond,
+                            } => {
                                 lane_metrics.dispatched();
                                 let outcome = catch_actor_panic(engine.dispatch(&message)).await;
                                 audit_ok = outcome.is_ok();
@@ -913,6 +1176,7 @@ where
                             }
                             EngineRequest::DispatchDeferred {
                                 message,
+                                intake: _intake,
                                 settle,
                                 respond,
                             } => {
@@ -987,16 +1251,6 @@ where
                                 };
                                 let _ = respond.send(step);
                             }
-                            EngineRequest::RefreshClaim {
-                                deployment,
-                                instance_id,
-                            } => {
-                                let _ = catch_actor_panic(async {
-                                    engine.refresh_inline_claim(&deployment, &instance_id).await;
-                                    Ok(())
-                                })
-                                .await;
-                            }
                         }
                         // An attempt still open never reached a commit: the request needed no
                         // database write. It happened if the request succeeded (its records
@@ -1013,7 +1267,21 @@ where
         arrival: Arc::new(AtomicUsize::new(0)),
         metrics,
         connectivity: Default::default(),
+        transport_audit: Default::default(),
+        scope: Default::default(),
+        intake: Default::default(),
+        http_max_body_bytes: None,
+        stop,
     }
+}
+
+/// No sender outside the engine names a compliance cycle: the header is dropped before such a
+/// message is queued. Only [`EngineHandle::dispatch_continuation`], the in-process hand-over, lets
+/// it through.
+fn drop_coverage_cycle(message: &mut InboundMessage) {
+    message
+        .headers
+        .retain(|name, _| !name.eq_ignore_ascii_case(sutra_executor::COVERAGE_CYCLE_HEADER));
 }
 
 // ---- channel routing ------------------------------------------------------------------------
@@ -1053,7 +1321,7 @@ struct HttpChannel {
     deployment_id: String,
     labels: std::collections::BTreeMap<String, String>,
     /// The channel's own request-body ceiling (`max-body-bytes`), already clamped; `None`
-    /// takes the engine-wide [`http_max_body_bytes`].
+    /// takes the engine's ([`EngineHandle::http_max_body_bytes`]).
     max_body_bytes: Option<usize>,
 }
 
@@ -1064,9 +1332,8 @@ pub const MIN_HTTP_MAX_BODY_BYTES: usize = 1024;
 /// The largest body ceiling the engine accepts (1 GiB); a larger value is lowered to it.
 pub const MAX_HTTP_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024;
 
-/// The engine-wide body ceiling every HTTP channel without its own override serves with.
-/// Process-wide like the other boot-time installs: the engine sets it once from
-/// `sutra.http.max-body-bytes` before it serves, and each request reads it.
+/// The process's body ceiling, for a router whose handle has none of its own (one built outside
+/// the engine). An engine gives its handle [`EngineHandle::with_http_max_body_bytes`].
 static ENGINE_HTTP_MAX_BODY_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_HTTP_MAX_BODY_BYTES);
 
 /// Clamp a requested body ceiling into `MIN_HTTP_MAX_BODY_BYTES..=MAX_HTTP_MAX_BODY_BYTES`.
@@ -1329,7 +1596,8 @@ async fn serve_route(
     // 1b. Read the body under the channel's ceiling (its own `max-body-bytes`, else the
     //     engine-wide `sutra.http.max-body-bytes`). The body is read here, after the route
     //     and the caller are known, so an override can raise the ceiling for one channel.
-    let body = match read_body(channel, &headers, body).await {
+    let max_body_bytes = state.handle.http_max_body_bytes();
+    let body = match read_body(channel, &headers, body, max_body_bytes).await {
         Ok(bytes) => bytes,
         Err((status, diagnostic)) => return problem_response(status, &diagnostic, problem_ct),
     };
@@ -1849,8 +2117,9 @@ async fn read_body(
     channel: &HttpChannel,
     headers: &HeaderMap,
     body: axum::body::Body,
+    engine_max_body_bytes: usize,
 ) -> Result<Bytes, (u16, Diagnostic)> {
-    let limit = channel.max_body_bytes.unwrap_or_else(http_max_body_bytes);
+    let limit = channel.max_body_bytes.unwrap_or(engine_max_body_bytes);
     let too_large = || {
         (
             413,
@@ -1913,6 +2182,9 @@ fn status_for_code(code: &str) -> u16 {
         // A data task's database was unreachable: nothing was committed, and the same request
         // succeeds once it is back.
         sutra_executor::codes::RUNTIME_DATASTORE_UNAVAILABLE => return 503,
+        // The audit of a step could not be made durable: no pass starts, and a step that was
+        // refused at its commit changed nothing.
+        crate::audit_spool::AUDIT_SPOOL_SYNC_FAILED => return 503,
         _ => {}
     }
     if code.starts_with("SUTRA.INBOUND.REJECTED.") {
@@ -2106,6 +2378,10 @@ mod local_channel_tests {
         assert_eq!(status_for_code(codes::INBOUND_DEDUP_CHECK_UNAVAILABLE), 503);
         assert_eq!(status_for_code(codes::INBOUND_DEDUP_IN_DOUBT), 503);
         assert_eq!(
+            status_for_code(crate::audit_spool::AUDIT_SPOOL_SYNC_FAILED),
+            503
+        );
+        assert_eq!(
             status_for_code(sutra_executor::codes::RUNTIME_DATASTORE_UNAVAILABLE),
             503
         );
@@ -2276,18 +2552,192 @@ mod local_channel_tests {
 mod lane_queue_tests {
     use super::*;
 
-    fn refresh(instance: &str) -> EngineRequest {
-        EngineRequest::RefreshClaim {
-            deployment: crate::DeploymentId::of("dep-0000000000000000000000d1").expect("id"),
-            instance_id: instance.to_string(),
+    fn request(instance: &str) -> EngineRequest {
+        let (respond, _) = tokio::sync::oneshot::channel();
+        EngineRequest::FailChannelCall {
+            fire: crate::dispatch::ChannelCallPoisonFire {
+                deployment: crate::DeploymentId::of("dep-0000000000000000000000d1").expect("id"),
+                instance_id: instance.to_string(),
+                node_id: "Call".to_string(),
+            },
+            respond,
         }
+    }
+
+    fn fake_handle() -> (EngineHandle, ShardReceiver) {
+        let router = Arc::new(ShardRouterMetrics::new(1));
+        let (tx, rx) = shard_queue(None, router.lane(0), LaneStop::default().stop.subscribe());
+        let handle = EngineHandle {
+            shards: Arc::from(vec![tx]),
+            arrival: Arc::new(AtomicUsize::new(0)),
+            metrics: router,
+            connectivity: Default::default(),
+            transport_audit: Default::default(),
+            scope: Default::default(),
+            intake: Default::default(),
+            http_max_body_bytes: None,
+            stop: Default::default(),
+        };
+        (handle, rx)
+    }
+
+    fn inbound(module_key: &str, channel: &str) -> InboundMessage {
+        InboundMessage {
+            tenant: "acme".to_string(),
+            module_key: module_key.to_string(),
+            channel: channel.to_string(),
+            headers: Default::default(),
+            body: Vec::new().into(),
+            content_type: None,
+            idempotency_key: String::new(),
+            explicit_event_id: false,
+            received_at: "2026-12-01T00:00:00Z".to_string(),
+            cloud_event: None,
+        }
+    }
+
+    #[test]
+    fn an_intake_key_leaves_the_version_out() {
+        assert_eq!(
+            IntakeKey::of("acme/pay/v1", "in"),
+            IntakeKey::of("acme/pay/v2", "in")
+        );
+        assert_ne!(
+            IntakeKey::of("acme/pay/v1", "in"),
+            IntakeKey::of("other/pay/v1", "in")
+        );
+        assert_ne!(
+            IntakeKey::of("acme/pay/v1", "in"),
+            IntakeKey::of("acme/pay/v1", "out")
+        );
+        for module_key in ["unlabeled/pay", "acme/unlabeled"] {
+            assert_ne!(
+                IntakeKey::of(&format!("{module_key}/v1"), "in"),
+                IntakeKey::of(&format!("{module_key}/v2"), "in"),
+                "{module_key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_in_a_lane_is_counted() {
+        let (handle, mut rx) = fake_handle();
+        let gauge = handle.intake();
+        let key = IntakeKey::of("acme/pay/v2", "in");
+        let lane = async {
+            let request = rx.recv().await.expect("queued");
+            assert_eq!(gauge.on_channels([&key, &key]), 1, "each channel once");
+            // Dropping the request answers the caller with an error.
+            drop(request);
+        };
+        let (answer, ()) = tokio::join!(handle.dispatch(inbound("acme/pay/v1", "in")), lane);
+        assert!(answer.is_err());
+        assert_eq!(gauge.on_channels([&key]), 0);
+        assert!(gauge.counts().is_empty(), "an entry at zero is removed");
+    }
+
+    #[tokio::test]
+    async fn a_message_whose_caller_went_away_is_still_counted() {
+        let (handle, mut rx) = fake_handle();
+        let gauge = handle.intake();
+        let key = IntakeKey::of("acme/pay/v1", "in");
+        let caller = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.dispatch(inbound("acme/pay/v1", "in")).await }
+        });
+        let request = rx.recv().await.expect("queued");
+        caller.abort();
+        assert!(caller.await.expect_err("aborted").is_cancelled());
+        assert_eq!(gauge.on_channels([&key]), 1, "the lane still works on it");
+        drop(request);
+        assert_eq!(gauge.on_channels([&key]), 0);
+    }
+
+    #[test]
+    fn the_gauge_counts_down_on_a_panic() {
+        let gauge = Arc::new(IntakeGauge::default());
+        let key = IntakeKey::of("acme/pay/v1", "in");
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = gauge.enter(key.clone());
+            let _clone = guard.clone();
+            assert_eq!(gauge.on_channels([&key]), 1);
+            panic!("the lane's work fails");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(gauge.on_channels([&key]), 0);
     }
 
     fn instance_of(request: EngineRequest) -> String {
         match request {
-            EngineRequest::RefreshClaim { instance_id, .. } => instance_id,
+            EngineRequest::FailChannelCall { fire, .. } => fire.instance_id,
             _ => panic!("unexpected request"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_cycle_named_from_outside_is_not_taken() {
+        let router = Arc::new(ShardRouterMetrics::new(1));
+        let (tx, mut rx) = shard_queue(None, router.lane(0), LaneStop::default().stop.subscribe());
+        let handle = EngineHandle {
+            shards: Arc::from(vec![tx]),
+            arrival: Arc::new(AtomicUsize::new(0)),
+            metrics: router,
+            connectivity: Default::default(),
+            transport_audit: Default::default(),
+            scope: Default::default(),
+            intake: Default::default(),
+            http_max_body_bytes: None,
+            stop: Default::default(),
+        };
+        let message = || InboundMessage {
+            tenant: "acme".to_string(),
+            module_key: "acme/pay/v1".to_string(),
+            channel: "in".to_string(),
+            headers: std::collections::BTreeMap::from([
+                ("X-Sutra-Coverage-CYCLE".to_string(), "2026-12".to_string()),
+                ("x-other".to_string(), "kept".to_string()),
+            ]),
+            body: Vec::new().into(),
+            content_type: None,
+            idempotency_key: String::new(),
+            explicit_event_id: false,
+            received_at: "2026-12-01T00:00:00Z".to_string(),
+            cloud_event: None,
+        };
+        // What the lane receives: whether it names a cycle. The request is then dropped, which
+        // answers the caller with an error.
+        async fn received(rx: &mut ShardReceiver) -> bool {
+            let message = match rx.recv().await.expect("queued") {
+                EngineRequest::Dispatch { message, .. }
+                | EngineRequest::DispatchDeferred { message, .. } => message,
+                _ => panic!("unexpected request"),
+            };
+            assert!(message.headers.contains_key("x-other"));
+            message
+                .headers
+                .keys()
+                .any(|n| n.eq_ignore_ascii_case(sutra_executor::COVERAGE_CYCLE_HEADER))
+        }
+
+        let (_, named) = tokio::join!(handle.dispatch(message()), received(&mut rx));
+        assert!(!named, "dispatch");
+        let (frames, _keep) = tokio::sync::mpsc::unbounded_channel();
+        let (_, named) = tokio::join!(
+            handle.dispatch_streaming(message(), frames),
+            received(&mut rx)
+        );
+        assert!(!named, "dispatch_streaming");
+        let settle = crate::source::DeferredSettle {
+            ack: Box::new(|| {}),
+            nack: Box::new(|| {}),
+        };
+        let (_, named) = tokio::join!(
+            handle.dispatch_deferred(message(), settle),
+            received(&mut rx)
+        );
+        assert!(!named, "dispatch_deferred");
+        let (_, named) = tokio::join!(handle.dispatch_continuation(message()), received(&mut rx));
+        assert!(named, "dispatch_continuation");
     }
 
     /// Continuations are served before queued intake; each queue stays FIFO; both drain.
@@ -2295,11 +2745,15 @@ mod lane_queue_tests {
     async fn continuations_are_served_before_intake_and_each_queue_stays_fifo() {
         let metrics = ShardRouterMetrics::new(1).lane(0);
         for capacity in [None, Some(8)] {
-            let (tx, mut rx) = shard_queue(capacity, Arc::clone(&metrics));
-            tx.send(refresh("intake-1")).await.unwrap();
-            tx.send(refresh("intake-2")).await.unwrap();
-            tx.send_priority(refresh("cont-1")).unwrap();
-            tx.send_priority(refresh("cont-2")).unwrap();
+            let (tx, mut rx) = shard_queue(
+                capacity,
+                Arc::clone(&metrics),
+                LaneStop::default().stop.subscribe(),
+            );
+            tx.send(request("intake-1")).await.unwrap();
+            tx.send(request("intake-2")).await.unwrap();
+            tx.send_priority(request("cont-1")).unwrap();
+            tx.send_priority(request("cont-2")).unwrap();
             let mut order = Vec::new();
             for _ in 0..4 {
                 order.push(instance_of(rx.recv().await.unwrap()));
@@ -2311,5 +2765,33 @@ mod lane_queue_tests {
                 "the lane exits once every sender is gone"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod body_ceiling_tests {
+    use super::*;
+
+    fn handle() -> EngineHandle {
+        EngineHandle {
+            shards: Arc::from(Vec::new()),
+            arrival: Arc::new(AtomicUsize::new(0)),
+            metrics: Arc::new(ShardRouterMetrics::new(1)),
+            connectivity: Default::default(),
+            transport_audit: Default::default(),
+            scope: Default::default(),
+            intake: Default::default(),
+            http_max_body_bytes: None,
+            stop: Default::default(),
+        }
+    }
+
+    #[test]
+    fn two_handles_keep_their_own_body_ceiling() {
+        let small = handle().with_http_max_body_bytes(4096);
+        let large = handle().with_http_max_body_bytes(8 * 1024 * 1024);
+        assert_eq!(small.http_max_body_bytes(), 4096);
+        assert_eq!(large.http_max_body_bytes(), 8 * 1024 * 1024);
+        assert_eq!(handle().http_max_body_bytes(), http_max_body_bytes());
     }
 }

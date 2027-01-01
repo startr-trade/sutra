@@ -48,17 +48,14 @@ fn container_port() -> u16 {
     *port
 }
 
-/// The FULL shipped migration set as a ':'-joined `SUTRA_DB_MIGRATIONS` value
-/// (core:audit:deploy). Every IT that boots an engine writes this SAME value, so the
-/// process-global env var is race-benign across threaded tests — and the `db` deployment
-/// source gets its `deployment_archive` table (the `deploy` family) like the image does.
-pub fn shipped_migration_roots_env() -> String {
+/// The FULL shipped migration set (core, audit, deploy), so that the `db` deployment source gets
+/// its `deployment_archive` table (the `deploy` family) like the image does.
+pub fn shipped_migration_roots() -> Vec<PathBuf> {
     let shipped = repo_root().join("rust/crates/sutra-persistence/migrations/shipped");
     ["core", "audit", "deploy"]
         .iter()
-        .map(|family| shipped.join(family).display().to_string())
-        .collect::<Vec<_>>()
-        .join(":")
+        .map(|family| shipped.join(family))
+        .collect()
 }
 
 fn repo_root() -> PathBuf {
@@ -237,7 +234,6 @@ async fn three_emissions_from_one_instance_all_deliver() {
     // Callback listener + the ${ENV} indirections the resource tree references.
     let (callback_addr, capture) = callback_server().await;
     std::env::set_var("WSA_CALLBACK_HOST", callback_addr.to_string());
-    std::env::set_var("SUTRA_DB_MIGRATIONS", shipped_migration_roots_env());
 
     let engine = serve(EngineConfig {
         deployment_source: DeploymentSourceKind::Dir,
@@ -271,6 +267,10 @@ async fn three_emissions_from_one_instance_all_deliver() {
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: sutra_engine::config::BootSettings {
+            migration_roots: Some(shipped_migration_roots()),
+            ..Default::default()
+        },
     })
     .await
     .expect("engine boots");

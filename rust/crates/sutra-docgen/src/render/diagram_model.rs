@@ -54,7 +54,11 @@ fn map_node(n: &Node) -> FlowNode {
             let glyph = timer.as_ref().map(|_| EventGlyph::Timer);
             node(id, name, NodeKind::StartEvent(glyph))
         }
-        Node::EndEvent { name, .. } => node(id, name, NodeKind::EndEvent(None)),
+        Node::EndEvent { name, throws, .. } => node(
+            id,
+            name,
+            NodeKind::EndEvent(throws.as_ref().map(|throw| throw_glyph(&throw.kind))),
+        ),
         Node::TerminateEndEvent { name, .. } => {
             node(id, name, NodeKind::EndEvent(Some(EventGlyph::Terminate)))
         }
@@ -64,17 +68,11 @@ fn map_node(n: &Node) -> FlowNode {
         Node::CancelEndEvent { name, .. } => {
             node(id, name, NodeKind::EndEvent(Some(EventGlyph::Cancel)))
         }
-        Node::IntermediateThrowEvent { name, kind, .. } => {
-            // The kind enums are not exported by the loader, so they are read by name.
-            let glyph = match format!("{kind:?}").as_str() {
-                k if k.starts_with("Signal") => EventGlyph::Signal,
-                k if k.starts_with("Escalation") => EventGlyph::Escalation,
-                k if k.starts_with("Link") => EventGlyph::Link,
-                k if k.starts_with("Compensat") => EventGlyph::Compensate,
-                _ => EventGlyph::Message,
-            };
-            node(id, name, NodeKind::IntermediateThrowEvent(Some(glyph)))
-        }
+        Node::IntermediateThrowEvent { name, kind, .. } => node(
+            id,
+            name,
+            NodeKind::IntermediateThrowEvent(Some(throw_glyph(kind))),
+        ),
         Node::LinkCatchEvent { name, .. } => node(
             id,
             name,
@@ -193,5 +191,17 @@ fn map_node(n: &Node) -> FlowNode {
             mapped.markers.push(LoopMarker::Loop);
             mapped
         }
+    }
+}
+
+/// The glyph of a throwing event. The kind enums are not exported by the loader, so they are
+/// read by name.
+fn throw_glyph(kind: &impl std::fmt::Debug) -> EventGlyph {
+    match format!("{kind:?}").as_str() {
+        k if k.starts_with("Signal") => EventGlyph::Signal,
+        k if k.starts_with("Escalation") => EventGlyph::Escalation,
+        k if k.starts_with("Link") => EventGlyph::Link,
+        k if k.starts_with("Compensat") => EventGlyph::Compensate,
+        _ => EventGlyph::Message,
     }
 }

@@ -12,10 +12,11 @@ use std::rc::Rc;
 
 use sutra_bpmn::BpmnModelLoader;
 use sutra_channels::{
-    AliasStore, ChannelBinding, ChannelEngine, CodecRegistry, ContentValidator, Diagnostic,
-    DispatchOutcome, DmnContentValidator, DrainingSink, InMemoryAliasStore, InMemoryInboxStore,
-    InMemoryIncidentSink, InboundChain, InboundMessage, InboxStore, IncidentSink, Namespace,
-    SrlContentValidator, ValidatorRegistry, ValidatorTier, ACK_DISPOSITION_ATTR,
+    AliasStore, AuditListener, AuditSpool, AuditSpoolConfig, ChannelBinding, ChannelEngine,
+    CodecRegistry, ContentValidator, Diagnostic, DispatchOutcome, DmnContentValidator,
+    DrainingSink, InMemoryAliasStore, InMemoryInboxStore, InMemoryIncidentSink, InboundChain,
+    InboundMessage, InboxStore, IncidentSink, Namespace, SrlContentValidator, ValidatorRegistry,
+    ValidatorTier, ACK_DISPOSITION_ATTR,
 };
 use sutra_codec_spi::{CodecValue, DecodeResult, IssueSeverity, PayloadCodec, ValidationIssue};
 use sutra_executor::{
@@ -229,7 +230,48 @@ impl sutra_channels::ContentRedactor for CardRedactor {
 fn card_redactors() -> sutra_channels::RedactorRegistry {
     let mut registry = sutra_channels::RedactorRegistry::new();
     registry.register_under("urn:sutra:redactor:card:internal", CardRedactor);
+    registry.register_under("urn:sutra:redactor:declaring:internal", DeclaringRedactor);
+    registry.register_under("urn:sutra:redactor:crashing:internal", CrashingRedactor);
     registry
+}
+
+/// Fails with a message that quotes what it read.
+struct CrashingRedactor;
+
+impl sutra_channels::ContentRedactor for CrashingRedactor {
+    fn name(&self) -> &str {
+        "crashing"
+    }
+    fn locate(
+        &self,
+        _payload: &FeelValue,
+        _variables: &Variables,
+    ) -> Result<Vec<sutra_redactor_spi::RedactionLocator>, String> {
+        Err("crashed reading 4111-RAW".to_string())
+    }
+}
+
+/// Locates `/card` with a reason code that is not among the classes it declares.
+struct DeclaringRedactor;
+
+impl sutra_channels::ContentRedactor for DeclaringRedactor {
+    fn name(&self) -> &str {
+        "declaring"
+    }
+    fn locate(
+        &self,
+        payload: &FeelValue,
+        variables: &Variables,
+    ) -> Result<Vec<sutra_redactor_spi::RedactionLocator>, String> {
+        CardRedactor.locate(payload, variables)
+    }
+    fn classes(&self) -> Vec<sutra_redactor_spi::RedactionClass> {
+        vec![sutra_redactor_spi::RedactionClass {
+            code: "ACME.REDACT.ID".into(),
+            description: "An identifier.".into(),
+            paths: Vec::new(),
+        }]
+    }
 }
 
 fn masking_flow(variables: &str, source_children: &str) -> String {
@@ -389,6 +431,16 @@ fn build_harness(
     codec: &str,
     register: impl FnOnce(&mut CodecRegistry, &mut ValidatorRegistry),
 ) -> Harness {
+    build_listening_harness(bpmn, codec, register, None)
+}
+
+/// [`build_harness`], with an audit listener on the executor when one is given.
+fn build_listening_harness(
+    bpmn: &str,
+    codec: &str,
+    register: impl FnOnce(&mut CodecRegistry, &mut ValidatorRegistry),
+    listener: Option<AuditListener>,
+) -> Harness {
     let module = BpmnModelLoader::new()
         .load(bpmn.as_bytes())
         .expect("BPMN loads");
@@ -403,10 +455,13 @@ fn build_harness(
     });
 
     let sink = Rc::new(DrainingSink::new());
-    let executor = TokenExecutor::builder(tasks)
+    let mut executor = TokenExecutor::builder(tasks)
         .with_feel()
-        .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>)
-        .build();
+        .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>);
+    if let Some(listener) = listener {
+        executor = executor.with_listener(Rc::new(listener));
+    }
+    let executor = executor.build();
 
     let mut codecs = CodecRegistry::with_builtins();
     let mut validators = ValidatorRegistry::new();
@@ -2278,4 +2333,446 @@ fn a_data_task_whose_database_is_unreachable_is_refused_for_a_retry_not_dead_let
         Some(sutra_channels::ACK_DISPOSITION_REQUEUE)
     );
     assert!(incidents.incidents().is_empty(), "nothing dead-lettered");
+}
+
+// ===== values copied out of a masked message =====
+
+const CARD_REDACTORS: &str = r#"<q:redactors><q:redactor ref="card"/></q:redactors>"#;
+const QUOTING_VALIDATOR: &str =
+    r#"<q:validators><q:complexValidator source="quoting"/></q:validators>"#;
+const SENSITIVE_PAYLOAD: &str = r#"<q:variable name="payload" type="object" sensitive="true"/>"#;
+
+/// Refuses the card with a text and a value that both quote it, as a facet check does.
+struct QuotingValidator;
+
+impl ContentValidator for QuotingValidator {
+    fn name(&self) -> &str {
+        "quoting"
+    }
+    fn validate(&self, _p: &FeelValue, _v: &Variables) -> Result<Vec<ValidationIssue>, String> {
+        Ok(vec![ValidationIssue {
+            code: "ACME.PATTERN".to_string(),
+            severity: IssueSeverity::Error,
+            path: "/card".to_string(),
+            message: "value '4111-RAW' does not match pattern".to_string(),
+            value: Some("4111-RAW".to_string()),
+        }])
+    }
+}
+
+/// A JSON codec that copies the card into a message attribute.
+struct CardAttributeCodec;
+
+impl PayloadCodec for CardAttributeCodec {
+    fn name(&self) -> &str {
+        "card-attr"
+    }
+    fn accepted_content_types(&self) -> Vec<String> {
+        vec!["application/json".to_string()]
+    }
+    fn decode(&self, body: &[u8], content_type: Option<&str>) -> DecodeResult {
+        let json: serde_json::Value = serde_json::from_slice(body).expect("JSON body");
+        let card = json["card"].as_str().expect("card").to_string();
+        let mut result = DecodeResult::ok(
+            CodecValue::Json(json),
+            content_type.unwrap_or("application/json"),
+        );
+        result.attributes.insert(
+            "summary".to_string(),
+            FeelValue::String(format!("card {card}")),
+        );
+        result
+            .attributes
+            .insert("kind".to_string(), FeelValue::String("plain".to_string()));
+        result
+    }
+    fn encode(&self, _p: &CodecValue, _ct: Option<&str>) -> Result<Vec<u8>, String> {
+        Err("decode-only".to_string())
+    }
+}
+
+/// A process that records every event with the payload, starting on `orders-in`.
+fn audited_flow(variables: &str, source_children: &str) -> String {
+    masking_flow(variables, source_children)
+        .replace(
+            "</q:variables></bpmn:extensionElements>",
+            r#"</q:variables><q:audit events="all" capture="payload"/></bpmn:extensionElements>"#,
+        )
+        .replace(
+            "</q:source>",
+            r#"</q:source><q:onValidation mode="route"/>"#,
+        )
+}
+
+/// Run [`RAW_BODY`] through `bpmn` with an audit spool. Answers the variables the flow saw and
+/// every spooled record, rendered.
+fn audited_run(bpmn: &str, codec: &str) -> (BTreeMap<String, FeelValue>, String) {
+    let (vars, records) = audited_dispatches(bpmn, codec, &[RAW_BODY]);
+    let rendered: Vec<String> = records.iter().map(|e| format!("{e:?}")).collect();
+    (vars, rendered.join("\n"))
+}
+
+/// Dispatch `bodies` in turn through `bpmn` with an audit spool. Answers the variables the flow
+/// saw last and every spooled record.
+fn audited_dispatches(
+    bpmn: &str,
+    codec: &str,
+    bodies: &[&[u8]],
+) -> (BTreeMap<String, FeelValue>, Vec<sutra_channels::AuditEvent>) {
+    let dir = std::env::temp_dir().join(format!("sutra-intake-audit-{}", uuid::Uuid::new_v4()));
+    let spool = AuditSpool::open(AuditSpoolConfig {
+        dir: dir.clone(),
+        sync_linger: std::time::Duration::ZERO,
+        // No manifest names a store here, so the events name the empty one.
+        sinks: ["", "sql"].map(String::from).into_iter().collect(),
+        ..AuditSpoolConfig::default()
+    })
+    .expect("spool opens");
+    let listener = AuditListener::new(spool.sender(), || "t".to_string());
+    let h = build_listening_harness(
+        bpmn,
+        codec,
+        |codecs, validators| {
+            codecs.register(CardAttributeCodec);
+            validators.register(QuotingValidator);
+        },
+        Some(listener),
+    );
+    for body in bodies {
+        drive(
+            h.engine
+                .dispatch(&inbound("orders-in", body, "application/json")),
+        )
+        .expect("dispatch succeeds");
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime")
+        .block_on(spool.sender().barrier())
+        .expect("synced");
+    let records: Vec<sutra_channels::AuditEvent> = spool
+        .reader(0)
+        .next_batch(10_000, spool.durable_through(), usize::MAX)
+        .expect("records read")
+        .into_iter()
+        .map(|record| record.event)
+        .collect();
+    drop(spool);
+    let _ = std::fs::remove_dir_all(dir);
+    let vars = h.captured.borrow().vars.clone().expect("the task ran");
+    (vars, records)
+}
+
+#[test]
+fn a_validation_result_does_not_show_a_masked_value() {
+    for (variables, children) in [
+        ("", format!("{CARD_REDACTORS}{QUOTING_VALIDATOR}")),
+        (SENSITIVE_PAYLOAD, QUOTING_VALIDATOR.to_string()),
+    ] {
+        let (_, records) = audited_run(&audited_flow(variables, &children), "json");
+        assert!(records.contains("ACME.PATTERN"), "no snapshot: {records}");
+        assert!(!records.contains("4111-RAW"), "{records}");
+    }
+}
+
+#[test]
+fn a_message_attribute_that_copies_a_masked_field_is_masked() {
+    for (variables, children) in [("", CARD_REDACTORS), (SENSITIVE_PAYLOAD, "")] {
+        let (vars, records) = audited_run(&audited_flow(variables, children), "card-attr");
+        assert!(records.contains("summary"), "no snapshot: {records}");
+        assert!(!records.contains("4111-RAW"), "{records}");
+        // The flow itself still reads the real value.
+        assert_eq!(
+            field(&vars["attr"], "summary"),
+            FeelValue::String("card 4111-RAW".to_string())
+        );
+    }
+}
+
+#[test]
+fn a_flow_still_reads_the_real_validation_values() {
+    let bpmn = audited_flow("", &format!("{CARD_REDACTORS}{QUOTING_VALIDATOR}")).replace(
+        r#"<bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="T"/>"#,
+        r#"<bpmn:exclusiveGateway id="G" default="other"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="G"/>
+            <bpmn:sequenceFlow id="real" sourceRef="G" targetRef="T">
+              <bpmn:conditionExpression>validation.firstReasonCode = "4111-RAW"</bpmn:conditionExpression>
+            </bpmn:sequenceFlow>
+            <bpmn:sequenceFlow id="other" sourceRef="G" targetRef="E"/>"#,
+    );
+    // `audited_run` fails unless the flow reached the task.
+    let (vars, _) = audited_run(&bpmn, "json");
+    assert_eq!(
+        field(&vars["validation"], "firstReasonCode"),
+        FeelValue::String("4111-RAW".to_string())
+    );
+}
+
+// ===== what a record says was masked =====
+
+/// The `masked` list of the `NODE_ENTERED` record that carries the payload, as its line has it.
+fn masked_list_of(records: &[sutra_channels::AuditEvent]) -> Vec<serde_json::Value> {
+    let line = records
+        .iter()
+        .filter(|e| e.event_type == "NODE_ENTERED" && e.payload_json.contains("payload"))
+        .map(|e| serde_json::from_str::<serde_json::Value>(&e.to_jsonl()).expect("a JSON line"))
+        .next()
+        .expect("a record with the payload");
+    line["masked"].as_array().cloned().unwrap_or_default()
+}
+
+#[test]
+fn a_masked_record_says_what_was_masked_and_by_whom() {
+    let (_, records) = audited_dispatches(&audited_flow("", CARD_REDACTORS), "json", &[RAW_BODY]);
+    let masked = masked_list_of(&records);
+    let span = serde_json::json!({
+        "in": "payload", "name": "payload", "path": "/card", "code": "test", "redactor": "card"
+    });
+    assert!(masked.contains(&span), "{masked:?}");
+}
+
+#[test]
+fn a_redactor_that_reports_an_undeclared_code_is_named() {
+    let log = WarnLog::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let children = r#"<q:redactors><q:redactor ref="declaring"/></q:redactors>"#;
+    let (_, records) = tracing::subscriber::with_default(subscriber, || {
+        audited_dispatches(
+            &audited_flow("", children),
+            "json",
+            &[RAW_BODY, br#"{"ref":"r-2","card":"4222-RAW"}"#],
+        )
+    });
+    let masked = masked_list_of(&records);
+    let span = serde_json::json!({
+        "in": "payload", "name": "payload", "path": "/card", "code": "test",
+        "redactor": "declaring", "undeclared": true
+    });
+    assert!(masked.contains(&span), "{masked:?}");
+    assert!(records.iter().all(|e| !e.payload_json.contains("-RAW")));
+    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        logged.matches("SUTRA.REDACT.UNDECLARED_CODE").count(),
+        1,
+        "{logged}"
+    );
+}
+
+/// How often decoding with each chain logs the warning for an undeclared code.
+fn undeclared_code_warnings(chains: &[InboundChain]) -> usize {
+    use sutra_executor::MessageDecodeSeam as _;
+
+    let log = WarnLog::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let binding = sutra_bpmn::qbindings::MessageDecodeBinding {
+        name: "message".to_string(),
+        expression: "text".to_string(),
+        codec: "json".to_string(),
+        content_type_expression: None,
+        redactors: vec!["declaring".to_string()],
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        for chain in chains {
+            chain
+                .decode_message(
+                    &deployment(),
+                    &binding,
+                    r#"{"card":"4111-RAW"}"#,
+                    Some("application/json"),
+                    &Variables::new(),
+                )
+                .expect("the text decodes");
+        }
+    });
+    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    logged.matches("SUTRA.REDACT.UNDECLARED_CODE").count()
+}
+
+#[test]
+fn each_engine_warns_of_an_undeclared_code() {
+    use sutra_channels::intake::ReportedCodes;
+
+    let chain = |reported: &std::sync::Arc<ReportedCodes>| {
+        InboundChain::new(
+            CodecRegistry::with_builtins(),
+            sutra_channels::FormatRegistry::with_builtins(),
+            ValidatorRegistry::new(),
+        )
+        .with_redactors(card_redactors())
+        .with_reported_codes(std::sync::Arc::clone(reported))
+    };
+    let (one, other) = (std::sync::Arc::default(), std::sync::Arc::default());
+    assert_eq!(
+        undeclared_code_warnings(&[chain(&one), chain(&other)]),
+        2,
+        "two engines"
+    );
+    let shared = std::sync::Arc::default();
+    assert_eq!(
+        undeclared_code_warnings(&[chain(&shared), chain(&shared)]),
+        1,
+        "two chains of one engine"
+    );
+}
+
+#[derive(Clone, Default)]
+struct WarnLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WarnLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_alias_over_a_masked_field_is_masked_in_the_payload() {
+    for (variables, children) in [("", CARD_REDACTORS), (SENSITIVE_PAYLOAD, "")] {
+        let bpmn = audited_flow(variables, children).replace(
+            "</q:source>",
+            r#"</q:source><q:alias name="cardKey" expression="payload.card"/>"#,
+        );
+        let (vars, records) = audited_run(&bpmn, "json");
+        assert!(records.contains("cardKey"), "no snapshot: {records}");
+        assert!(!records.contains("4111-RAW"), "{records}");
+        // The flow itself still reads the real value.
+        assert_eq!(vars["cardKey"], FeelValue::String("4111-RAW".to_string()));
+    }
+}
+
+// ===== a failed decode =====
+
+/// Refuses every text, and puts the text into the path of its issue.
+struct QuotingRefusal;
+
+impl PayloadCodec for QuotingRefusal {
+    fn name(&self) -> &str {
+        "quoting-refusal"
+    }
+    fn accepted_content_types(&self) -> Vec<String> {
+        vec!["*/*".to_string()]
+    }
+    fn decode(&self, body: &[u8], content_type: Option<&str>) -> DecodeResult {
+        let text = String::from_utf8_lossy(body).into_owned();
+        DecodeResult::fatal(
+            vec![ValidationIssue::error(
+                "ACME.UNREADABLE",
+                &format!("/{text}"),
+                format!("cannot read '{text}'"),
+            )],
+            content_type.unwrap_or("text/plain"),
+        )
+    }
+    fn encode(&self, _p: &CodecValue, _ct: Option<&str>) -> Result<Vec<u8>, String> {
+        Err("decode-only".to_string())
+    }
+}
+
+#[test]
+fn a_failed_decode_does_not_quote_a_protected_text() {
+    let bpmn = r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:q="urn:sutra:q:1.0">
+          <bpmn:process id="decoding">
+            <bpmn:startEvent id="S"/>
+            <bpmn:serviceTask id="T">
+              <bpmn:extensionElements>
+                <q:decode name="message" expression="text" codec="quoting-refusal">
+                  <q:redactors><q:redactor ref="card"/></q:redactors>
+                </q:decode>
+              </bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:endEvent id="E"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="T"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="T" targetRef="E"/>
+          </bpmn:process>
+        </bpmn:definitions>"#;
+    let module = BpmnModelLoader::new()
+        .load(bpmn.as_bytes())
+        .expect("BPMN loads");
+    let mut codecs = CodecRegistry::with_builtins();
+    codecs.register(QuotingRefusal);
+    let chain = InboundChain::new(
+        codecs,
+        sutra_channels::FormatRegistry::with_builtins(),
+        ValidatorRegistry::new(),
+    )
+    .with_redactors(card_redactors());
+    let executor = TokenExecutor::builder(TaskRegistry::new())
+        .with_feel()
+        .with_message_decode_seam(Rc::new(chain))
+        .build();
+    let variables: Variables = [(
+        "text".to_string(),
+        FeelValue::String("4111-RAW".to_string()),
+    )]
+    .into_iter()
+    .collect();
+    let failed =
+        drive(executor.execute_sync(module.process("decoding").expect("process"), variables))
+            .expect_err("the codec refuses");
+    assert!(
+        failed.message().contains("ACME.UNREADABLE"),
+        "{}",
+        failed.message()
+    );
+    assert!(
+        !failed.message().contains("4111-RAW"),
+        "{}",
+        failed.message()
+    );
+}
+
+#[test]
+fn a_redactor_without_classes_works_and_is_attributed() {
+    let (_, records) = audited_dispatches(&audited_flow("", CARD_REDACTORS), "json", &[RAW_BODY]);
+    let masked = masked_list_of(&records);
+    assert!(
+        masked
+            .iter()
+            .any(|entry| entry["redactor"] == "card" && entry.get("undeclared").is_none()),
+        "{masked:?}"
+    );
+}
+
+#[test]
+fn a_failed_redactor_is_attributed_without_its_message() {
+    let log = WarnLog::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let children = r#"<q:redactors><q:redactor ref="crashing"/></q:redactors>"#;
+    let (_, records) = tracing::subscriber::with_default(subscriber, || {
+        audited_dispatches(&audited_flow("", children), "json", &[RAW_BODY])
+    });
+    let masked = masked_list_of(&records);
+    let whole = serde_json::json!({
+        "in": "payload", "name": "payload", "path": "",
+        "code": "SUTRA.REDACT.FAILED", "redactor": "crashing"
+    });
+    assert!(masked.contains(&whole), "{masked:?}");
+    let rendered: String = records.iter().map(|e| e.to_jsonl()).collect();
+    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("SUTRA.REDACT.FAILED"), "{logged}");
+    for text in [&rendered, &logged] {
+        assert!(!text.contains("crashed reading"), "{text}");
+        assert!(!text.contains("4111-RAW"), "{text}");
+    }
 }

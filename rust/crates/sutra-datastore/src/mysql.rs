@@ -77,6 +77,12 @@ struct StoreInner {
 }
 
 impl MysqlDataStore {
+    /// Close the store's connections: every clone of this handle shares the pool, which gives no
+    /// connection afterwards. Waits for the connections that are out to come back.
+    pub async fn close(&self) {
+        self.inner.pool.close().await;
+    }
+
     /// Build a store from its declaration on the cutover table shape.
     pub fn from_definition(
         def: &StoreDefinition,
@@ -274,6 +280,12 @@ pub struct MysqlCoverageStore {
 }
 
 impl MysqlCoverageStore {
+    /// Close the store's connections: every clone of this handle shares the pool, which gives no
+    /// connection afterwards. Waits for the connections that are out to come back.
+    pub async fn close(&self) {
+        self.inner.pool.close().await;
+    }
+
     /// Build the coverage store over the declared `coverage` store's own connection.
     pub fn from_definition(def: &StoreDefinition) -> Result<MysqlCoverageStore, DataStoreError> {
         Ok(MysqlCoverageStore {
@@ -1228,6 +1240,28 @@ impl MysqlDataStoreTx {
         ))
     }
 
+    /// Marks a point to go back to inside this transaction. `level` is 1 or more, and a level
+    /// is set again only after it was left.
+    pub fn savepoint<'a>(&'a mut self, level: u32) -> SendFuture<'a, Result<(), DataStoreError>> {
+        Box::pin(tx_savepoint_owned(self, level))
+    }
+
+    /// Undoes everything since savepoint `level` and forgets it. The transaction stays usable.
+    pub fn rollback_to_savepoint<'a>(
+        &'a mut self,
+        level: u32,
+    ) -> SendFuture<'a, Result<(), DataStoreError>> {
+        Box::pin(tx_rollback_to_savepoint_owned(self, level))
+    }
+
+    /// Forgets savepoint `level` and keeps what followed it.
+    pub fn release_savepoint<'a>(
+        &'a mut self,
+        level: u32,
+    ) -> SendFuture<'a, Result<(), DataStoreError>> {
+        Box::pin(tx_release_savepoint_owned(self, level))
+    }
+
     /// Commits and releases the transaction.
     pub async fn commit(mut self) -> Result<(), DataStoreError> {
         let store = self.store.clone();
@@ -1297,6 +1331,43 @@ async fn tx_put_owned(
     value: Json,
 ) -> Result<(), DataStoreError> {
     tx_put(tx, &key, &value).await
+}
+
+async fn tx_savepoint_owned(tx: &mut MysqlDataStoreTx, level: u32) -> Result<(), DataStoreError> {
+    scope_savepoint_stmt(tx, format!("SAVEPOINT sutra_scope_{level}"), level).await
+}
+
+async fn tx_rollback_to_savepoint_owned(
+    tx: &mut MysqlDataStoreTx,
+    level: u32,
+) -> Result<(), DataStoreError> {
+    // Going back to a savepoint leaves it set, so it is released after.
+    let undo = format!("ROLLBACK TO SAVEPOINT sutra_scope_{level}");
+    scope_savepoint_stmt(tx, undo, level).await?;
+    tx_release_savepoint_owned(tx, level).await
+}
+
+async fn tx_release_savepoint_owned(
+    tx: &mut MysqlDataStoreTx,
+    level: u32,
+) -> Result<(), DataStoreError> {
+    scope_savepoint_stmt(tx, format!("RELEASE SAVEPOINT sutra_scope_{level}"), level).await
+}
+
+/// Runs one statement that sets, undoes or releases a scope savepoint, as plain text: these
+/// statements cannot be prepared. The name carries only the level the caller counts, so no
+/// outside text reaches the statement.
+async fn scope_savepoint_stmt(
+    tx: &mut MysqlDataStoreTx,
+    sql: String,
+    level: u32,
+) -> Result<(), DataStoreError> {
+    let store = tx.store.clone();
+    let conn: &mut MySqlConnection = tx.conn()?;
+    conn.execute(sql.as_str()).await.map_err(|e| {
+        DataStoreError::with_source(format!("savepoint {level} failed for '{store}'"), e)
+    })?;
+    Ok(())
 }
 
 async fn tx_delete_owned(tx: &mut MysqlDataStoreTx, key: String) -> Result<(), DataStoreError> {

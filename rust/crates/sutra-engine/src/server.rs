@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
@@ -22,20 +22,57 @@ use axum::Router;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, PgPool};
 use sutra_channels::{LeaderGate, LiveDeploymentSet};
+use sutra_persistence::placement::{
+    cancel_instance_gated_in, find_alias_in, find_instance_in, find_subject_instances_in,
+};
+use sutra_persistence::scope::AuditOwner;
 use sutra_persistence::snapshot::{InstanceSnapshot, STATUS_COMPLETED, STATUS_TERMINATED};
-use sutra_persistence::step::{commit_instance_cancel, InstanceCancelOutcome};
+use sutra_persistence::step::InstanceCancelOutcome;
 use sutra_persistence::stores::{
-    AliasStore, AuditEventRecord, InstanceFilter, InstanceStore, InstanceSummary, PgAliasStore,
-    PgAuditEventStore, PgDeadLetterStore, PgInstanceStore, PgWaitStateStore,
-    AUDIT_HISTORY_PAGE_DEFAULT, AUDIT_HISTORY_PAGE_MAX, DEAD_LETTER_PAGE_DEFAULT,
+    AuditEventRecord, EmptiedRows, InstanceFilter, InstanceState, InstanceStore, InstanceSummary,
+    OtherEngineRows, PgAuditAcrossStore, PgAuditEventStore, PgDeadLetterStore, PgInstanceStore,
+    PgWaitStateStore, AUDIT_HISTORY_PAGE_DEFAULT, AUDIT_HISTORY_PAGE_MAX, DEAD_LETTER_PAGE_DEFAULT,
     DEAD_LETTER_PAGE_MAX,
 };
+use sutra_persistence::stores::{OpenWorkPage, OpenWorkState, PgOpenWorkStore};
 use sutra_persistence::DeploymentId as PersistDeploymentId;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::admin::AdminActor;
+use crate::admin_audit::{record_admin_event, CancelAudit};
+use crate::audit_owner::AuditIdentity;
 use crate::config::EngineConfig;
+
+/// The SQL audit store as one request uses it: this engine's rows, and the acts over engines.
+pub(crate) struct OwnAudit {
+    pool: PgPool,
+    owner: AuditOwner,
+    /// The names the engine database had before.
+    former: Vec<String>,
+    pub(crate) store: PgAuditEventStore,
+    pub(crate) across: PgAuditAcrossStore,
+}
+
+/// `None` without a SQL audit store; an error when the engine is not known.
+pub(crate) async fn own_audit(
+    state: &AppState,
+) -> Result<Option<OwnAudit>, sutra_channels::Diagnostic> {
+    let (Some(pool), Some(identity)) = (&state.audit_pool, &state.audit_identity) else {
+        return Ok(None);
+    };
+    let owner = identity.owner().await?;
+    let former = identity.former().await;
+    let keys = former.iter().map(|name| AuditOwner::of(name)).collect();
+    Ok(Some(OwnAudit {
+        former,
+        store: PgAuditEventStore::new(pool.clone(), owner),
+        across: PgAuditAcrossStore::new(pool.clone(), owner, keys),
+        pool: pool.clone(),
+        owner,
+    }))
+}
 
 /// Shared server state: the readiness gate (set once the assembly completes) and the
 /// live deployment-id set (readiness payload — tracks activation flips). `pub(crate)` so the
@@ -80,12 +117,42 @@ pub(crate) struct AppState {
     /// journal carry on migration) use it; `None` means there is no SQL audit store and they
     /// report themselves unavailable.
     audit_pool: Option<PgPool>,
+    /// Which engine the rows of the SQL audit store are read and written for; `None` without one.
+    audit_identity: Option<AuditIdentity>,
+    /// The engine's object stores, in which an erasure deletes recordings.
+    object_stores: sutra_objectstore::ObjectStores,
     /// The durable audit spool, when an audit store is configured. Readiness is DOWN while it
     /// cannot sync (a step commit would fail): no new work is routed here until it recovers.
     audit_spool: Option<sutra_channels::AuditSpoolSender>,
     /// The SQL audit store's shipper progress (`None` = no SQL audit store). The journal carry on
     /// migration waits for it to reach the spool's durable point first.
     audit_sql_shipped: Option<sutra_channels::ShipperProgress>,
+    /// Decides the audit attempt of a cancel whose commit outcome is unknown.
+    audit_resolver: Option<crate::audit_recovery::ResolverTx>,
+    /// The hand-over of audit records through the engine database: a cancel's event takes it.
+    hand_over: Option<crate::audit_hand_over::HandOverLink>,
+    /// The engine database as the audit path sees it: a cancel's event is marked with where its
+    /// transaction ran.
+    step_database: Option<Arc<crate::step_database::StepDatabase>>,
+    /// Which audit store the events of administrative acts go to.
+    audit_routes: crate::admin_audit::AuditRoutes,
+    /// The redaction-off window and what removes the records written while it was open.
+    clear_records: crate::audit_clear::ClearRecords,
+    /// What the `/admin/audit/engines` routes answer with of the configuration.
+    audit_rows: crate::audit_engines::AuditRowSettings,
+}
+
+impl AppState {
+    /// The replica id of the engine behind this state; the default scope's where the state has
+    /// no engine.
+    fn replica_id(&self) -> String {
+        match &self.engine {
+            Some(engine) => engine.scope().replica_id().to_string(),
+            None => sutra_channels::EngineScope::default()
+                .replica_id()
+                .to_string(),
+        }
+    }
 }
 
 /// A running engine: the bound address (port `0` resolves here), the serve task, and —
@@ -95,6 +162,16 @@ pub(crate) struct AppState {
 pub struct RunningEngine {
     pub local_addr: SocketAddr,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// The lanes, stopped after the outbox.
+    engine: sutra_channels::EngineHandle,
+    /// The `db` source's listener for other replicas' deploys.
+    deploy_listen: Option<tokio::task::JoinHandle<()>>,
+    /// The audit database's migration, while the database has not answered.
+    audit_migration: Option<tokio::task::JoinHandle<()>>,
+    /// The pools of the served data stores and coverage stores.
+    store_pools: Arc<crate::stores::ServedStorePools>,
+    /// The engine's own pools, each with the name a failed close is reported under.
+    pools: Vec<(&'static str, PgPool)>,
     outbox: Option<sutra_channels::OutboxDispatcherHandle>,
     /// The deployments-dir watcher (two-phase activation) — aborted on shutdown.
     deployments_watch: Option<tokio::task::JoinHandle<()>>,
@@ -107,6 +184,9 @@ pub struct RunningEngine {
     /// The [`crate::sweeper::StuckInstanceScanner`] loop (`sutra.instance.sweep-interval`),
     /// leader-gated under [`crate::sweeper::INSTANCE_SWEEPER_ROLE`] — aborted on shutdown.
     instance_sweeper: Option<tokio::task::JoinHandle<()>>,
+    /// The claim keeper ([`crate::claim_keeper`]) — aborted on shutdown. `None` with no
+    /// database.
+    claim_keeper: Option<tokio::task::JoinHandle<()>>,
     /// The [`crate::sweeper::TerminalRetentionSweeper`] loop
     /// (`sutra.instance.retention-sweep-interval`), leader-gated under
     /// [`crate::sweeper::RETENTION_SWEEPER_ROLE`] — aborted on shutdown.
@@ -115,6 +195,12 @@ pub struct RunningEngine {
     /// under [`crate::sweeper::AUDIT_RETENTION_ROLE`] — aborted on shutdown. `None` without a SQL
     /// audit store or a retention.
     audit_retention_sweeper: Option<tokio::task::JoinHandle<()>>,
+    /// The engine's running lease, taken again until the engine is dropped. `None` without a
+    /// datasource.
+    _running_lease: Option<Arc<crate::running_lease::RunningLease>>,
+    /// [`AuditIdentity::spawn_heartbeat`] — aborted on shutdown. `None` without a SQL audit
+    /// store.
+    audit_heartbeat: Option<tokio::task::JoinHandle<()>>,
     /// The deferred-ack `sweep_timeouts()` interval task
     /// (`sutra.ack.deferred.sweep-interval`) — aborted on shutdown.
     ack_sweep: tokio::task::JoinHandle<()>,
@@ -128,7 +214,12 @@ pub struct RunningEngine {
     transports: Vec<std::sync::Arc<dyn sutra_transport_spi::TransportChannels>>,
     /// The durable audit spool and its shippers: drained, synced and shipped on shutdown.
     audit: Option<crate::assembly::AuditRuntime>,
+    /// Announces an open redaction-off window and records its end — aborted on shutdown.
+    redaction_recorder: Option<tokio::task::JoinHandle<()>>,
     runtime: tokio::runtime::Handle,
+    /// This engine's instruments; `None` when metrics are not wired. The last field, so that the
+    /// flush of [`Self::drain`] and [`Self::shutdown`] still carries its figures.
+    _meters: Option<crate::otel::EngineMeters>,
 }
 
 impl RunningEngine {
@@ -178,44 +269,98 @@ impl RunningEngine {
         }
     }
 
-    /// Async drain for process shutdown — the same steps as [`Self::shutdown`] but
-    /// AWAITED, so consumer cancellation and lease releases complete before the caller
-    /// lets the process exit.
+    /// Async drain for process shutdown — the same steps as [`Self::shutdown`], waiting for
+    /// the message consumers as long as they take.
     pub async fn drain(self) {
-        if let Some(watch) = &self.deployments_watch {
-            watch.abort();
+        self.stop(None).await;
+    }
+
+    /// Stop the engine (the restart-conformance hook: a durable timer must survive this and
+    /// fire on the NEXT engine). The steps it has begun finish, their audit records are
+    /// shipped, every lease is released and every database connection is closed. The message
+    /// consumers are waited for, for at most five seconds; [`Self::drain`] waits for them as
+    /// long as they take.
+    pub async fn shutdown(self) {
+        self.stop(Some(SHUTDOWN_TRANSPORTS)).await;
+    }
+
+    /// The one order of stopping: nothing new comes in, what was taken in finishes while what
+    /// it needs still runs, and the pools close last. Every step but the message consumers of
+    /// [`Self::drain`] is bounded.
+    async fn stop(self, transports: Option<std::time::Duration>) {
+        // What would change the served deployments.
+        end(self.deployments_watch).await;
+        end(self.deploy_listen).await;
+        end(self.deploy_sweep).await;
+
+        // The message consumers, all at once, each releasing its leases.
+        let draining: Vec<_> = self
+            .transports
+            .iter()
+            .map(|transport| {
+                let transport = Arc::clone(transport);
+                self.runtime.spawn(async move { transport.drain().await })
+            })
+            .collect();
+        let drained = async {
+            for transport in draining {
+                if let Err(e) = transport.await {
+                    warn!(error = %e, "a message consumer's stop failed");
+                }
+            }
+        };
+        match transports {
+            None => drained.await,
+            Some(bound) => {
+                if tokio::time::timeout(bound, drained).await.is_err() {
+                    warn!(
+                        bound_ms = bound.as_millis() as u64,
+                        "message consumers have not stopped in time; their stop goes on"
+                    );
+                }
+            }
         }
-        if let Some(sweep) = &self.deploy_sweep {
-            sweep.abort();
-        }
-        for transport in &self.transports {
-            transport.drain().await;
-        }
-        if let Some(poller) = self.timer_poller {
-            poller.abort();
-        }
-        if let Some(sweeper) = self.instance_sweeper {
-            sweeper.abort();
-        }
-        if let Some(sweeper) = self.retention_sweeper {
-            sweeper.abort();
-        }
-        if let Some(sweeper) = self.audit_retention_sweeper {
-            sweeper.abort();
-        }
-        self.ack_sweep.abort();
+
+        // The background loops.
+        end(self.timer_poller).await;
+        end(self.instance_sweeper).await;
+        end(self.retention_sweeper).await;
+        end(self.audit_retention_sweeper).await;
+        end(self.audit_heartbeat).await;
+        end(Some(self.ack_sweep)).await;
+        end(self.audit_migration).await;
         if let Some(election) = &self.timer_election {
             election.release_all().await;
         }
-        if let Some(outbox) = &self.outbox {
-            outbox.drain();
+
+        // The outbox, while the lanes still run: a `local://` send is answered by one.
+        if let Some(mut outbox) = self.outbox {
+            if !outbox.stop(SHUTDOWN_OUTBOX).await {
+                warn!("the outbox has not stopped in time; a send still out is delivered again");
+            }
         }
+
+        // No new connection; the open ones go on and are refused new work by the lanes.
+        end(Some(self.task)).await;
+        let lanes_left = self.engine.stop_lanes(SHUTDOWN_LANES).await;
+        if lanes_left > 0 {
+            warn!(
+                lanes = lanes_left,
+                "engine lanes are still running a step; the next start settles it"
+            );
+        }
+
+        // The claims and the running lease, only now: until here a step may hold a claim.
+        end(self.claim_keeper).await;
+        drop(self._running_lease);
+
+        end(self.redaction_recorder).await;
         if let Some(audit) = self.audit {
             audit.shutdown().await;
         }
-        crate::audit_sinks::flush_audit();
+
+        close_pools(self.pools, self.store_pools).await;
         crate::otel::flush_active();
-        self.task.abort();
     }
 
     /// The engine's work counts so far: outbox claims, sends and deliveries, and timer claims
@@ -253,51 +398,50 @@ impl RunningEngine {
             outbox.drain();
         }
     }
+}
 
-    /// Stop serving + stop the background loops (the restart-conformance hook: a durable
-    /// timer must survive this and fire on the NEXT engine). Drain order: broker
-    /// consumers stop detached (idempotent — in-flight deliveries settle their acks),
-    /// every held lease is released AND AWAITED (timer leader + singleton channels — a
-    /// fire-and-forget release loses the race against process/runtime teardown in a
-    /// short-lived caller, stranding the lease for its full TTL so the successor cannot
-    /// fire timers; proven by the simulate CLI's IT), the outbox loop refuses further
-    /// ticks, and the telemetry exporters flush. [`Self::drain`] additionally awaits the
-    /// transports.
-    pub async fn shutdown(self) {
-        if let Some(watch) = &self.deployments_watch {
-            watch.abort();
-        }
-        if let Some(sweep) = &self.deploy_sweep {
-            sweep.abort();
-        }
-        for transport in &self.transports {
-            transport.stop_all_detached(&self.runtime);
-        }
-        if let Some(poller) = self.timer_poller {
-            poller.abort();
-        }
-        if let Some(sweeper) = self.instance_sweeper {
-            sweeper.abort();
-        }
-        if let Some(sweeper) = self.retention_sweeper {
-            sweeper.abort();
-        }
-        if let Some(sweeper) = self.audit_retention_sweeper {
-            sweeper.abort();
-        }
-        self.ack_sweep.abort();
-        if let Some(election) = self.timer_election {
-            election.release_all().await;
-        }
-        if let Some(outbox) = &self.outbox {
-            outbox.drain();
-        }
-        if let Some(audit) = self.audit {
-            audit.shutdown().await;
-        }
-        crate::audit_sinks::flush_audit();
-        crate::otel::flush_active();
-        self.task.abort();
+/// How long [`RunningEngine::shutdown`] waits for the message consumers.
+const SHUTDOWN_TRANSPORTS: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the stop waits for the outbox dispatcher's loop.
+const SHUTDOWN_OUTBOX: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the stop waits for the work taken in and the lanes.
+const SHUTDOWN_LANES: std::time::Duration = std::time::Duration::from_secs(7);
+/// How long the stop waits for the connections that are still out.
+const SHUTDOWN_POOLS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Abort a background task and wait until it is gone, so that nothing it held is left.
+async fn end<T>(task: Option<tokio::task::JoinHandle<T>>) {
+    if let Some(task) = task {
+        task.abort();
+        // Aborted, or ended before: either way it holds nothing now.
+        let _ = task.await;
+    }
+}
+
+/// Close every pool of the engine and of its served stores, all at once. A pool gives no
+/// connection from the moment it is told to close, and one that is out is closed when it comes
+/// back, so at the bound nothing stays open longer than its user.
+async fn close_pools(
+    pools: Vec<(&'static str, PgPool)>,
+    stores: Arc<crate::stores::ServedStorePools>,
+) {
+    let mut closing = tokio::task::JoinSet::new();
+    for (_, pool) in &pools {
+        let pool = pool.clone();
+        closing.spawn(async move { pool.close().await });
+    }
+    closing.spawn(async move { stores.close().await });
+    let closed = async { while closing.join_next().await.is_some() {} };
+    if tokio::time::timeout(SHUTDOWN_POOLS, closed).await.is_err() {
+        let open: Vec<&str> = pools
+            .iter()
+            .filter(|(_, pool)| pool.size() > 0)
+            .map(|(name, _)| *name)
+            .collect();
+        warn!(
+            open = %open.join(","),
+            "database connections are still out; each closes when its user gives it back"
+        );
     }
 }
 
@@ -309,9 +453,8 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
     crate::install_tls_provider();
     let ready = Arc::new(AtomicBool::new(false));
 
-    // ---- capacity pools: engine configuration every deployment's `pool:` is checked against
-    // (installed before the first archive is planned) ------------------------------------------
-    crate::capacity::install_configured_pools(&config.capacity_pools);
+    // ---- capacity pools: engine configuration every deployment's `pool:` is checked against ----
+    let capacity_pools = Arc::new(crate::capacity::declared_pools(&config.capacity_pools));
     // ---- the inbound HTTP request-body ceiling every HTTP channel without its own
     // `max-body-bytes` serves with (`sutra.http.max-body-bytes`) --------------------------------
     sutra_channels::install_http_max_body_bytes(config.http_max_body_bytes);
@@ -326,9 +469,20 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
         );
     }
 
+    // ---- which engine of the process this is ---------------------------------------------------
+    let scope = sutra_channels::EngineScope::start();
+    if scope.number() > 0 {
+        info!(
+            "engine {} of this process, replica {}",
+            scope.number(),
+            scope.replica_id()
+        );
+    }
+
     // ---- object stores: read by `llm` media references, deleted from by erasure and
     // retention (installed before the first archive is planned) ------------------------------
-    crate::media::install_object_stores(&config.object_stores)?;
+    let object_stores = crate::media::install_object_stores(&config.object_stores)?;
+    scope.set_part(object_stores.clone());
     if !config.object_stores.is_empty() {
         info!(
             stores = ?config
@@ -357,22 +511,61 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
     };
     // The MAIN pool (actor lanes) and the DISPATCH pool (outbox dispatcher, timer poller,
     // sweepers) — see `DatasourcePools`.
-    let (pool, dispatch_pool) = match pools {
-        Some((main, dispatch)) => (Some(main), Some(dispatch)),
-        None => (None, None),
+    let (pool, dispatch_pool, step_database) = match pools {
+        Some((main, dispatch, database)) => (Some(main), Some(dispatch), Some(database)),
+        None => (None, None, None),
+    };
+
+    // The engine's running lease, before any lane or transport can leave a marker: the sweeps
+    // of another engine of this host, in this process or another, spare a holder that has one.
+    // Markers and slots name the engine's replica id, so the lease is held under it.
+    let running_lease = match &dispatch_pool {
+        Some(pool) => Some(Arc::new(
+            crate::running_lease::RunningLease::take(
+                sutra_persistence::stores::PgLeaseStore::new(pool.clone()),
+                scope.replica_id(),
+                &tokio::runtime::Handle::current(),
+            )
+            .await
+            .map_err(|e| format!("the engine's running lease could not be taken: {e}"))?,
+        )),
+        None => None,
     };
 
     // ---- the SQL audit store: a database of its own, never the engine's ----------------------
     // Configured (`sutra.audit.sql.url`) ⇒ open its pool and apply the audit migration family
     // there. Not configured ⇒ no SQL audit store: history, erasure redaction and the journal carry
     // report themselves unavailable.
-    let (audit_pool, audit_reachable) = match config.audit.sql.url.as_deref() {
+    let (audit_pool, audit_reachable, audit_migration) = match config.audit.sql.url.as_deref() {
         Some(url) => {
-            let (pool, reachable) = connect_audit_pool(url, &config).await?;
-            (Some(pool), reachable)
+            let (pool, reachable, migration) = connect_audit_pool(url, &config).await?;
+            (Some(pool), reachable, migration)
         }
-        None => (None, false),
+        None => (None, false, None),
     };
+    // Which engine the audit rows are of. With a SQL audit store an engine database that cannot
+    // be named refuses the start; so does having no engine database.
+    let audit_identity = match (&audit_pool, &pool) {
+        (None, _) => None,
+        (Some(audit), Some(engine)) => {
+            let identity = AuditIdentity::new(engine.clone(), audit.clone());
+            identity
+                .name_known()
+                .await
+                .map_err(|d| format!("{}: {}", d.code, d.message))?;
+            Some(identity)
+        }
+        (Some(_), None) => {
+            return Err(format!(
+                "{}: the SQL audit store needs the engine's datasource \
+                 (SUTRA_DATASOURCE_URL), whose database names the engine on its audit rows",
+                crate::audit_owner::AUDIT_ENGINE_UNKNOWN
+            )
+            .into())
+        }
+    };
+    crate::config::warn_unbounded_audit_stores(&config.audit);
+    crate::config::warn_audit_redaction_keys(&config.audit.redaction);
 
     // ---- RLS-bypass posture check (the two-layer isolation model) -------
     // If the engine's DB role can bypass RLS (superuser / BYPASSRLS), the explicit
@@ -419,6 +612,7 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
             } = crate::deploy::settled_store_set(
                 &store,
                 &crate::deploy::AuditStores::of_config(&config.audit),
+                &capacity_pools,
             )
             .await?;
             let specs = plans
@@ -464,6 +658,7 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
             };
             let persistence = pool.is_some();
             let audit_stores = crate::deploy::AuditStores::of_config(&config.audit);
+            let directory_pools = Arc::clone(&capacity_pools);
             let directory = tokio::task::spawn_blocking(
                 move || -> Result<crate::deploy::DeploymentDirectory, String> {
                     crate::deploy::DeploymentDirectory::open(
@@ -471,6 +666,7 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
                         holders,
                         persistence,
                         audit_stores,
+                        directory_pools,
                     )
                     .map_err(|e| e.to_string())
                 },
@@ -559,6 +755,10 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
         })
     };
 
+    // The claims this process is working on: every lane's bridge records them, and the claim
+    // keeper (below, with a database) keeps them fresh.
+    let held_claims = Arc::new(sutra_channels::HeldClaims::default());
+
     // The boot ACTIVE set's timer-start schedules, captured BEFORE the plans move into the
     // actor. Armed just below, once the pool is known to be live — boot does not run the
     // activation flip, so this is the only thing that arms a statically-deployed schedule.
@@ -605,6 +805,7 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
         config.incident_sql,
         config.instance_retention.retention,
         Arc::clone(&deferred_acks),
+        Arc::clone(&held_claims),
         config.external_task.clone(),
         config.now_override.clone(),
         config.engine_shards.clone(),
@@ -613,7 +814,11 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
         outbox_signal.clone(),
         dispatch_pool.clone(),
         config.connectivity_events_channel.clone(),
-        audit_pool.clone(),
+        audit_identity.clone(),
+        step_database,
+        capacity_pools,
+        config.http_max_body_bytes,
+        scope.clone(),
     )?;
     let crate::assembly::EngineRuntime {
         router: channel_routes,
@@ -623,12 +828,32 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
         outbox,
         transports,
         audit,
+        redaction_window,
+        redaction_recorder,
+        owned,
+        outbox_lease_pool,
     } = runtime;
+    let store_pools = Arc::clone(&owned.store_pools);
+    let pools: Vec<(&'static str, PgPool)> = [
+        ("main", pool.clone()),
+        ("dispatch", dispatch_pool.clone()),
+        ("outbox-lease", outbox_lease_pool),
+        ("audit", audit_pool.clone()),
+    ]
+    .into_iter()
+    .filter_map(|(name, pool)| pool.map(|pool| (name, pool)))
+    .collect();
     let audit_link = audit.as_ref().map(crate::assembly::AuditRuntime::link);
-    if metrics_labels.is_some() {
-        if let Some(audit) = &audit {
-            let (spool, replay_duplicates) = audit.metrics();
-            crate::otel::register_audit_spool_meters(spool, audit.link().spool, replay_duplicates);
+    // This engine's instruments, when metrics are wired. The running engine keeps them: once
+    // dropped they report nothing.
+    let meters = metrics_labels
+        .is_some()
+        .then(|| crate::otel::EngineMeters::new(&owned.scope));
+    if let (Some(meters), Some(audit)) = (&meters, &audit) {
+        let link = audit.link();
+        crate::otel::register_audit_spool_meters(meters, audit.metrics(), link.spool);
+        if let Some(hand_over) = link.hand_over {
+            crate::otel::register_audit_hand_over_meters(meters, hand_over);
         }
     }
 
@@ -636,12 +861,17 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
     // §6.1) — registered ONCE per boot (the counter registry is router-owned and
     // survives activation flips), and only when telemetry metrics are wired, in parity
     // with the execution-listener wiring above.
-    let metrics_wired = metrics_labels.is_some();
-    if metrics_labels.is_some() {
-        crate::otel::register_shard_router_meters(engine_handle.shard_metrics());
-        crate::otel::register_transport_audit_meters();
+    if let Some(meters) = &meters {
+        crate::otel::register_shard_router_meters(meters, engine_handle.shard_metrics());
+        crate::otel::register_redaction_meter(meters, Arc::clone(&redaction_window));
+        crate::otel::register_transport_audit_meters(meters, engine_handle.transport_audit());
+        let claims = Arc::clone(&held_claims);
+        let age = config.instance_sweep.claim_timeout;
+        crate::otel::register_claim_meters(meters, move || {
+            claims.held_longer_than(std::time::Instant::now(), age)
+        });
         if let Some(outbox) = &outbox {
-            crate::otel::register_outbox_meters(outbox.gauge_reader());
+            crate::otel::register_outbox_meters(meters, outbox.gauge_reader());
         }
     }
 
@@ -679,13 +909,16 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
         specs: api_specs.clone(),
         node_indexes: node_indexes.clone(),
         audit: audit_link.clone(),
+        redaction_window: Arc::clone(&redaction_window),
         audit_stores: crate::deploy::AuditStores::of_config(&config.audit),
         key_provider: key_provider.clone(),
         incident_sql: config.incident_sql,
         instance_retention: config.instance_retention.retention,
         outbox_signal,
         deferred_acks,
+        held_claims: Arc::clone(&held_claims),
         now_override: config.now_override.clone(),
+        owned,
     };
     let (deployments_watch, deploy_controller) = match (directory, db_boot) {
         (Some(directory), _) => {
@@ -719,12 +952,13 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
     // db source: the multi-replica convergence listener (pg LISTEN/NOTIFY) — re-activate when any
     // replica commits a deploy/undeploy. A no-op for a single replica (it receives its own notify,
     // and the re-activate is idempotent).
-    if let (Some(controller), Some(pool)) = (&deploy_controller, &pool) {
-        let (controller, pool) = (controller.clone(), pool.clone());
-        handle.spawn(async move {
-            crate::deploy::spawn_deploy_listen(pool, controller).await;
-        });
-    }
+    let deploy_listen = match (&deploy_controller, &pool) {
+        (Some(controller), Some(pool)) => Some(handle.spawn(crate::deploy::spawn_deploy_listen(
+            pool.clone(),
+            controller.clone(),
+        ))),
+        _ => None,
+    };
 
     // db source: the retire-when-quiescent sweep. The dir watcher runs this inside its poll
     // loop; the db source has no watcher, so the sweep gets its own task — without it the
@@ -752,21 +986,18 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
         timer_work,
         timer_election,
         instance_sweeper,
+        claim_keeper,
         retention_sweeper,
         audit_retention_sweeper,
     ) = match pool {
         Some(pool) => {
             let poller_config = crate::timer::TimerPollerConfig {
-                tick: std::time::Duration::from_millis(
-                    std::env::var("SUTRA_TIMER_TICK_MS")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(500),
-                ),
+                tick: timer_tick(&config),
                 // TEST-ONLY (P1-7): `None` on every production boot (no `SUTRA_*` env sets it —
                 // see `EngineConfig::now_override`'s doc), in which case the poller reads the
                 // real wall clock exactly as before this field existed.
                 now_override: config.now_override.clone(),
+                holder: scope.replica_id().to_owned(),
                 ..Default::default()
             };
             let timer_work = Arc::clone(&poller_config.work);
@@ -774,7 +1005,7 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
                 Arc::new(crate::leadership::PgLeaseHandle(
                     sutra_persistence::stores::PgLeaseStore::new(pool.clone()),
                 )),
-                None,
+                Some(scope.replica_id().to_owned()),
                 handle.clone(),
             ));
             let gate = election.gate(crate::timer::TIMER_LEADER_ROLE);
@@ -797,7 +1028,7 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
                 claim_timeout_s = config.instance_sweep.claim_timeout.as_secs(),
                 role = crate::sweeper::INSTANCE_SWEEPER_ROLE,
                 leading = sweep_gate.is_leading(),
-                owner = sutra_channels::replica_id(),
+                owner = scope.replica_id(),
                 "stuck-instance scanner starting (DB-lease leader-gated)"
             );
             let sweeper = crate::sweeper::StuckInstanceScanner::new(
@@ -806,9 +1037,23 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
                 sweep_gate,
                 config.instance_sweep.clone(),
             )
+            .with_holder(scope.replica_id())
             // Capacity pools declared ⇒ the same tick also returns stranded pool slots.
-            .with_capacity_sweep(!config.capacity_pools.is_empty())
+            .with_capacity_sweep(!config.capacity_pools.is_empty());
+            let sweeper = match &running_lease {
+                Some(lease) => sweeper.with_running_lease(Arc::clone(lease)),
+                None => sweeper,
+            }
             .spawn();
+
+            // The claim keeper: a pass that runs longer than the claim timeout keeps its
+            // instance. Every replica runs its own, for its own claims; no lease.
+            let claim_keeper = crate::claim_keeper::spawn_claim_keeper(
+                Arc::clone(&held_claims),
+                pool.clone(),
+                config.instance_sweep.claim_timeout,
+                config.instance_sweep.max_pass_duration,
+            );
 
             // The terminal-retention purge: drops finished instances past
             // `sutra.instance.retention`. Its own lease role — a days-scale destructive sweep
@@ -829,17 +1074,27 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
             );
             let retention = crate::sweeper::TerminalRetentionSweeper::new(
                 pool.clone(),
-                audit_pool.clone(),
+                audit_identity.clone(),
                 live_deployments.clone(),
                 retention_gate,
                 config.instance_retention.clone(),
             )
+            .with_object_stores(object_stores.clone());
+            let retention = match (&audit_link, &audit) {
+                (Some(link), Some(runtime)) => retention.with_unowned_adoption(
+                    link.spool.clone(),
+                    runtime.sinks(),
+                    config.audit.sql_adopt_unowned,
+                    config.audit.retention.retention,
+                ),
+                _ => retention,
+            }
             .spawn();
 
             // The audit retention sweep (`sutra.audit.retention`): deletes old rows from the SQL
             // audit store's database. Its own lease role; the lease is in the engine database.
-            let audit_retention = match &audit_pool {
-                Some(audit) if config.audit.retention.retention.is_some() => {
+            let audit_retention = match &audit_identity {
+                Some(identity) if config.audit.retention.retention.is_some() => {
                     let gate = election.gate(crate::sweeper::AUDIT_RETENTION_ROLE);
                     election
                         .poll_now(crate::sweeper::AUDIT_RETENTION_ROLE)
@@ -857,7 +1112,7 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
                         "audit retention sweeper starting (DB-lease leader-gated)"
                     );
                     crate::sweeper::AuditRetentionSweeper::new(
-                        audit.clone(),
+                        identity.clone(),
                         live_deployments.clone(),
                         gate,
                         config.audit.retention.clone(),
@@ -879,18 +1134,29 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
                 Some(timer_work),
                 Some(election),
                 Some(sweeper),
+                Some(claim_keeper),
                 Some(retention),
                 audit_retention,
             )
         }
-        None => (None, None, None, None, None, None),
+        None => (None, None, None, None, None, None, None),
     };
-    if metrics_wired {
+    if let Some(meters) = &meters {
         crate::otel::register_work_meters(
+            meters,
             outbox.as_ref().map(|o| o.work_counters()),
             timer_work.clone(),
         );
     }
+
+    let audit_heartbeat = audit_identity.clone().map(AuditIdentity::spawn_heartbeat);
+
+    let audit_routes = crate::admin_audit::AuditRoutes::new(
+        node_indexes.clone(),
+        audit_link
+            .as_ref()
+            .and_then(|link| link.default_store.clone()),
+    );
 
     // The GDPR erasure surface recomputes subject blind indexes with the SAME key provider the
     // persist path used (built once above; None ⇒ blind-indexing off). Move it into the AppState.
@@ -906,10 +1172,29 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
         engine: Some(engine_handle.clone()),
         instance_retention: config.instance_retention.retention,
         audit_pool: audit_pool.clone(),
+        audit_identity: audit_identity.clone(),
+        object_stores,
         audit_spool: audit_link.as_ref().map(|link| link.spool.clone()),
         audit_sql_shipped: audit_link
             .as_ref()
             .and_then(|link| link.sql_shipped.clone()),
+        audit_resolver: audit_link.as_ref().and_then(|link| link.resolver.clone()),
+        hand_over: audit_link.as_ref().and_then(|link| link.hand_over.clone()),
+        step_database: audit_link.as_ref().and_then(|link| link.database.clone()),
+        audit_routes,
+        audit_rows: crate::audit_engines::AuditRowSettings {
+            adopt_unowned: config.audit.sql_adopt_unowned,
+            retention: config.audit.retention.retention,
+        },
+        clear_records: match &audit {
+            Some(audit) => {
+                audit.clear_records(Arc::clone(&redaction_window), config.audit.retention.batch)
+            }
+            None => crate::audit_clear::ClearRecords {
+                window: Arc::clone(&redaction_window),
+                ..Default::default()
+            },
+        },
     };
 
     // The `/admin/*` OIDC gate, resolved from config (fail-closed). A bad JWKS / OIDC
@@ -921,7 +1206,7 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
 
     // NB: this route set is the canonical [`PLATFORM_ROUTES`] table — keep the two in sync (the
     // openapi/platform.yaml drift gate enforces the spec side).
-    let instance_reads = instance_read_routes(&admin_gate);
+    let instance_routes = gated_instance_routes(&admin_gate);
     let router = Router::new()
         .route("/sutra/health/live", get(live))
         .route("/sutra/health/ready", get(readiness))
@@ -930,11 +1215,10 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
         // The per-deployment OpenAPI 3.1 surface, generated from the archive manifest and
         // served live (YAML by default; Accept: application/json / ?format=json for JSON).
         .route("/sutra/deployments/{id}/openapi", get(deployment_openapi))
-        // Operate-time inspection surface: the reads answer to the admin gate once admin auth is
-        // on, because an instance's variables and aliases are business data. Cancel keeps the
-        // internal-ops posture of the other `/sutra/*` routes; its gated twin is under `/admin/*`.
-        .merge(instance_reads)
-        .route("/sutra/instances/{id}/cancel", post(instance_cancel))
+        // Operate-time surface of one instance: the reads and the cancel answer to the admin
+        // gate once admin auth is on, because an instance's variables and aliases are business
+        // data and a cancel ends it.
+        .merge(instance_routes)
         // Structured JSON logs to stdout are the baseline observability surface.
         .with_state(state.clone())
         // The worker-facing PULL surface (fetch-and-lock / complete / failure). Same operate
@@ -961,38 +1245,50 @@ pub async fn serve(config: EngineConfig) -> Result<RunningEngine, Box<dyn std::e
     Ok(RunningEngine {
         local_addr,
         task,
+        engine: engine_handle,
+        deploy_listen,
+        audit_migration,
+        store_pools,
+        pools,
         outbox,
         deployments_watch,
         deploy_sweep,
         timer_poller,
         timer_work,
         instance_sweeper,
+        claim_keeper,
         retention_sweeper,
         audit_retention_sweeper,
+        _running_lease: running_lease,
+        audit_heartbeat,
         ack_sweep,
         timer_election,
         transports,
         audit,
+        redaction_recorder,
         runtime: handle,
+        _meters: meters,
     })
 }
 
-/// The instance reads (`GET /sutra/instances`, with its `?alias=` search, and
-/// `GET /sutra/instances/{id}`), behind the admin gate. See
-/// [`crate::admin::gate_instance_reads`] for which postures that closes.
-fn instance_read_routes(gate: &crate::admin::AdminGate) -> Router<AppState> {
-    crate::admin::gate_instance_reads(
+/// The platform's instance routes (`GET /sutra/instances`, with its `?alias=` search,
+/// `GET /sutra/instances/{id}` and `POST /sutra/instances/{id}/cancel`), behind the admin gate.
+/// See [`crate::admin::gate_instance_routes`] for which postures that closes.
+fn gated_instance_routes(gate: &crate::admin::AdminGate) -> Router<AppState> {
+    crate::admin::gate_instance_routes(
         Router::new()
             .route("/sutra/instances", get(instances_list))
-            .route("/sutra/instances/{id}", get(instance_by_id)),
+            .route("/sutra/instances/{id}", get(instance_by_id))
+            .route("/sutra/instances/{id}/cancel", post(instance_cancel))
+            .route("/sutra/deployments/{id}/open-work", get(open_work)),
         gate,
     )
 }
 
-/// The instance read routes alone, as [`serve`] mounts them, for the gate's unit tests.
+/// The gated instance routes alone, as [`serve`] mounts them, for the gate's unit tests.
 #[cfg(test)]
 pub(crate) fn instance_read_router_for_test(gate: &crate::admin::AdminGate) -> Router {
-    instance_read_routes(gate).with_state(app_state_for_test())
+    gated_instance_routes(gate).with_state(app_state_for_test())
 }
 
 /// Open the engine-internal pool (`postgres://` / `postgresql://` URL — the canonical
@@ -1004,7 +1300,7 @@ pub(crate) fn instance_read_router_for_test(gate: &crate::admin::AdminGate) -> R
 async fn init_engine_db(
     url: &str,
     config: &EngineConfig,
-) -> Result<(PgPool, PgPool), Box<dyn std::error::Error>> {
+) -> Result<(PgPool, PgPool, Arc<crate::step_database::StepDatabase>), Box<dyn std::error::Error>> {
     let mut options = PgConnectOptions::from_str(url)
         .map_err(|e| format!("engine datasource URL '{url}' is invalid: {e}"))?;
     if let Some(user) = &config.datasource_username {
@@ -1018,7 +1314,7 @@ async fn init_engine_db(
     // dir, but an in-repo run points at the shipped sibling families (core:audit:deploy) —
     // `collect_migrations` interleaves multiple roots into one global V-number order. The engine
     // database takes every family except audit (V2xx), which only the audit database takes.
-    let migration_roots = migration_roots_from_env("SUTRA_DB_MIGRATIONS");
+    let migration_roots = migration_roots(config, "SUTRA_DB_MIGRATIONS");
     let (present, missing): (Vec<PathBuf>, Vec<PathBuf>) =
         migration_roots.into_iter().partition(|r| r.is_dir());
     for root in &missing {
@@ -1058,11 +1354,19 @@ async fn init_engine_db(
     // poller and the sweepers — so neither side can take the other's connections. Sizes are
     // `sutra.datasource.max-connections` (default 8, the pre-0.6.5 size) and
     // `sutra.datasource.dispatch-max-connections` (default 4).
-    let pool = engine_pool_options(config.datasource_pools.max_connections)
+    // Every connection a step may commit through says where the server stands when it opens:
+    // that is how a server that lost its last transactions is noticed.
+    let database = crate::step_database::StepDatabase::observed();
+    let pool = database
+        .observe(engine_pool_options(config.datasource_pools.max_connections))
         .connect_lazy_with(options.clone());
-    let dispatch = engine_pool_options(config.datasource_pools.dispatch_max_connections)
+    let dispatch = database
+        .observe(engine_pool_options(
+            config.datasource_pools.dispatch_max_connections,
+        ))
         .connect_lazy_with(options);
-    Ok((pool, dispatch))
+    database.bind(pool.clone());
+    Ok((pool, dispatch, database))
 }
 
 /// A pooled connection idle at least this long is pinged before it is handed out.
@@ -1096,6 +1400,27 @@ fn migration_roots_from_env(var: &str) -> Vec<PathBuf> {
     std::env::var(var)
         .map(|v| v.split(':').map(PathBuf::from).collect())
         .unwrap_or_else(|_| vec![PathBuf::from("/opt/sutra/db/migration")])
+}
+
+/// The migration roots the configuration gives, else those `var` names.
+fn migration_roots(config: &EngineConfig, var: &str) -> Vec<PathBuf> {
+    config
+        .boot
+        .migration_roots
+        .clone()
+        .unwrap_or_else(|| migration_roots_from_env(var))
+}
+
+/// The timer poller's tick: the configuration's, else `SUTRA_TIMER_TICK_MS`, else 500 ms.
+fn timer_tick(config: &EngineConfig) -> std::time::Duration {
+    config.boot.timer_tick.unwrap_or_else(|| {
+        std::time::Duration::from_millis(
+            std::env::var("SUTRA_TIMER_TICK_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(500),
+        )
+    })
 }
 
 /// Blocking-thread body: dedicated connection + the ordered `V<number>__*.sql` runner, over the
@@ -1162,11 +1487,12 @@ const AUDIT_MIGRATION_RETRY: std::time::Duration = std::time::Duration::from_sec
 /// An unreachable audit database is not fatal: the pool is lazy, the shipper retries and the
 /// spool absorbs the backlog, and the migrations are applied by a background task as soon as the
 /// database answers. A failed migration at startup is fatal, like the engine database's. Returns
-/// the pool and whether the database answered at startup.
+/// the pool, whether the database answered at startup and, when it did not, the task that
+/// migrates it once it does.
 async fn connect_audit_pool(
     url: &str,
     config: &EngineConfig,
-) -> Result<(PgPool, bool), Box<dyn std::error::Error>> {
+) -> Result<(PgPool, bool, Option<tokio::task::JoinHandle<()>>), Box<dyn std::error::Error>> {
     let sql = &config.audit.sql;
     let mut options = PgConnectOptions::from_str(url)
         .map_err(|e| format!("sutra.audit.sql.url '{url}' is invalid: {e}"))?;
@@ -1203,8 +1529,8 @@ async fn connect_audit_pool(
     }
 
     let roots = match std::env::var("SUTRA_AUDIT_DB_MIGRATIONS") {
-        Ok(_) => migration_roots_from_env("SUTRA_AUDIT_DB_MIGRATIONS"),
-        Err(_) => migration_roots_from_env("SUTRA_DB_MIGRATIONS"),
+        Ok(_) => migration_roots(config, "SUTRA_AUDIT_DB_MIGRATIONS"),
+        Err(_) => migration_roots(config, "SUTRA_DB_MIGRATIONS"),
     };
     let (present, missing): (Vec<PathBuf>, Vec<PathBuf>) =
         roots.into_iter().partition(|r| r.is_dir());
@@ -1216,6 +1542,7 @@ async fn connect_audit_pool(
         );
     }
     let mut reachable = true;
+    let mut migration = None;
     if !present.is_empty() {
         let family = sutra_persistence::migrate::MigrationFamily::Audit;
         let (opts, roots) = (options.clone(), present.clone());
@@ -1234,7 +1561,7 @@ async fn connect_audit_pool(
                      until it answers; its migrations are retried in the background"
                 );
                 let options = options.clone();
-                tokio::spawn(async move {
+                migration = Some(tokio::spawn(async move {
                     loop {
                         tokio::time::sleep(AUDIT_MIGRATION_RETRY).await;
                         let (opts, roots) = (options.clone(), present.clone());
@@ -1262,13 +1589,14 @@ async fn connect_audit_pool(
                             }
                         }
                     }
-                });
+                }));
             }
         }
     }
     Ok((
         engine_pool_options(sql.max_connections).connect_lazy_with(options),
         reachable,
+        migration,
     ))
 }
 
@@ -1740,7 +2068,7 @@ pub const PLATFORM_ROUTES: &[(&str, &str)] = &[
     ("GET", "/sutra/deployments"),
     ("GET", "/sutra/deployments/{id}"),
     ("GET", "/sutra/deployments/{id}/openapi"),
-    // Admin-gated once admin auth is on (`crate::admin::gate_instance_reads`).
+    // Admin-gated once admin auth is on (`crate::admin::gate_instance_routes`).
     ("GET", "/sutra/instances"),
     ("GET", "/sutra/instances/{id}"),
     ("POST", "/sutra/instances/{id}/cancel"),
@@ -1759,6 +2087,9 @@ pub const PLATFORM_ROUTES: &[(&str, &str)] = &[
     ("POST", "/admin/deployments"),
     ("POST", "/admin/deployments/check"),
     ("GET", "/admin/deployments/{id}"),
+    // What a deployment still has to do, and its gated twin of the platform's instance routes.
+    ("GET", "/admin/deployments/{id}/open-work"),
+    ("GET", "/sutra/deployments/{id}/open-work"),
     ("DELETE", "/admin/deployments/{id}"),
     ("GET", "/admin/instances"),
     ("GET", "/admin/instances/{id}"),
@@ -1781,6 +2112,14 @@ pub const PLATFORM_ROUTES: &[(&str, &str)] = &[
     // The GDPR erasure/disclosure surface: resolve a data subject's instances via the blind
     // index, then hard-delete their state + null captured audit payloads (`dryRun` = disclose only).
     ("POST", "/admin/subjects/erase"),
+    // Remove the values of the records written while redaction was off ([`crate::audit_clear`]).
+    ("POST", "/admin/audit/clear-records/erase"),
+    // How far the audit spool has been shipped to each store.
+    ("GET", "/admin/audit/position"),
+    // The engines on the audit database, and the acts on their rows ([`crate::audit_engines`]).
+    ("GET", "/admin/audit/engines"),
+    ("POST", "/admin/audit/engines/adopt"),
+    ("POST", "/admin/audit/engines/remove"),
     // The dead-letter (DLQ) surface: read what was consumed-and-dropped, and redrive it through
     // the normal intake path. Admin-only by construction — a dead letter holds the raw payload.
     ("GET", "/admin/dead-letters"),
@@ -1892,6 +2231,134 @@ pub(crate) async fn instances_list_response(
 /// variables with `@sensitive` values redacted (see [`inspect_projection`]). The id alone is
 /// the row's UUID; the owning deployment is found by walking the live set (instances are
 /// keyed by `(deployment_id, instance_id)`). 404 when no live deployment owns the id.
+async fn open_work(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    open_work_response(&state, &id, &params).await
+}
+
+/// The instances listed when `limit` is not given, and the most one answer lists.
+const OPEN_WORK_PAGE: u32 = 100;
+const OPEN_WORK_PAGE_MAX: u32 = 1000;
+
+/// The page an open-work call asks for.
+fn open_work_page(params: &HashMap<String, String>) -> Result<OpenWorkPage, String> {
+    let limit = match params.get("limit") {
+        None => OPEN_WORK_PAGE,
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|limit| *limit >= 1)
+            .ok_or_else(|| format!("'limit' is a number from 1, not '{raw}'"))?
+            .min(OPEN_WORK_PAGE_MAX),
+    };
+    let after = match params.get("after") {
+        None => None,
+        Some(raw) => {
+            Some(Uuid::parse_str(raw).map_err(|_| format!("'after' is an instance id: '{raw}'"))?)
+        }
+    };
+    Ok(OpenWorkPage { limit, after })
+}
+
+/// What a deployment still has to do, shared by `/sutra/deployments/{id}/open-work` and its
+/// `/admin` twin. Every figure is of the one deployment; `messagesInProgress` is what this replica
+/// has taken in on the channels the deployment declares.
+pub(crate) async fn open_work_response(
+    state: &AppState,
+    id: &str,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let refused = |status, error: String| (status, Json(serde_json::json!({ "error": error })));
+    let channels = state
+        .node_indexes
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(id)
+        .map(|index| index.intake().to_vec());
+    let (Some(channels), Ok(deployment)) = (channels, PersistDeploymentId::new(id)) else {
+        return refused(
+            StatusCode::NOT_FOUND,
+            format!("no deployment '{id}' is served"),
+        );
+    };
+    let Some(pool) = state.pool.clone() else {
+        return refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this engine has no database".to_string(),
+        );
+    };
+    let page = match open_work_page(params) {
+        Ok(page) => page,
+        Err(message) => return refused(StatusCode::BAD_REQUEST, message),
+    };
+    // The lanes first and the database second: work goes from a lane into the database, so the
+    // other order could miss a message that commits in between.
+    let in_progress = state
+        .engine
+        .as_ref()
+        .map_or(0, |engine| engine.intake().on_channels(&channels));
+    let work = match PgOpenWorkStore::new(pool)
+        .read(&deployment, Some(page))
+        .await
+    {
+        Ok(work) => work,
+        Err(e) => {
+            warn!(deployment = id, error = %e, "open work could not be read");
+            return refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the open work could not be read".to_string(),
+            );
+        }
+    };
+    let instant = |at: Option<time::OffsetDateTime>| {
+        at.and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+    };
+    let items: Vec<serde_json::Value> = work
+        .items
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "instanceId": item.instance_id.to_string(),
+                "processId": item.process_id,
+                "state": match item.state {
+                    OpenWorkState::Working => "working",
+                    OpenWorkState::Waiting => "waiting",
+                    OpenWorkState::Failed => "failed",
+                },
+                "waits": item.waits,
+                "nextTimerAt": instant(item.next_timer_at),
+                "coverageCycle": item.coverage_cycle,
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "deploymentId": id,
+            "replica": state.replica_id(),
+            "instances": {
+                "open": work.open,
+                "working": work.working,
+                "waiting": work.waiting,
+                "failed": work.failed,
+                "nextTimerAt": instant(work.next_timer_at),
+            },
+            "deliveries": { "pending": work.pending, "poisoned": work.poisoned },
+            "externalTasks": work.external_tasks,
+            "callChains": work.call_chains,
+            "messagesInProgress": in_progress,
+            "items": items,
+            "next": work.next.map(|id| id.to_string()),
+        })),
+    )
+}
+
 async fn instance_by_id(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1899,9 +2366,67 @@ async fn instance_by_id(
     instance_inspect_response(&state, &id).await
 }
 
+/// How often a search by instance id is made while the live set changes under it, before the
+/// answer is "not found".
+const LIVE_SET_READS: u32 = 3;
+
+/// The live deployment set, as persistence names it.
+fn live_pins(state: &AppState) -> Vec<PersistDeploymentId> {
+    state
+        .deployments
+        .snapshot()
+        .iter()
+        .filter_map(|d| PersistDeploymentId::new(d.value()).ok())
+        .collect()
+}
+
+/// Makes `search` over the live deployment set. An instance can be moved into a deployment that
+/// joins the set after it was read, so a search that finds nothing is made again while the set has
+/// changed since.
+async fn search_live_set<T, F, Fut>(
+    state: &AppState,
+    search: F,
+) -> sutra_persistence::Result<Option<T>>
+where
+    F: Fn(Vec<PersistDeploymentId>) -> Fut,
+    Fut: std::future::Future<Output = sutra_persistence::Result<Option<T>>>,
+{
+    let mut asked = live_pins(state);
+    let mut reads = 1;
+    loop {
+        if let Some(found) = search(asked.clone()).await? {
+            return Ok(Some(found));
+        }
+        let now = live_pins(state);
+        if reads == LIVE_SET_READS || now == asked {
+            return Ok(None);
+        }
+        asked = now;
+        reads += 1;
+    }
+}
+
+/// A finished instance in a deployment that is no longer live: its row is kept for the retention
+/// after the deployment retired. The store says in one statement which deployment holds it. No
+/// placement lock is needed to ask: a finished instance is never moved.
+async fn find_retired_instance(
+    pool: &PgPool,
+    instance_id: Uuid,
+) -> sutra_persistence::Result<Option<(PersistDeploymentId, InstanceState)>> {
+    let holder = PgInstanceStore::new(pool.clone())
+        .finished_deployment_of(instance_id)
+        .await?;
+    match holder {
+        Some(deployment) => find_instance_in(pool, &[deployment], instance_id).await,
+        None => Ok(None),
+    }
+}
+
 /// Inspect one instance by id — shared by `/sutra/instances/{id}` and the OIDC-gated
-/// `/admin/instances/{id}`. Walks the live deployment set to find the owner; `@sensitive`
-/// values are redacted by [`inspect_projection`].
+/// `/admin/instances/{id}`. Searches the live deployment set for the owner, also while the
+/// instance is being moved between two of them, and then asks for a finished instance of a
+/// retired deployment; `@sensitive` values are redacted by
+/// [`inspect_projection`].
 pub(crate) async fn instance_inspect_response(
     state: &AppState,
     id: &str,
@@ -1912,50 +2437,50 @@ pub(crate) async fn instance_inspect_response(
     let Some(pool) = state.pool.clone() else {
         return instance_not_found(id).into_response();
     };
-    let store = PgInstanceStore::new(pool);
-    for dep in state.deployments.snapshot() {
-        let Ok(pdep) = PersistDeploymentId::new(dep.value()) else {
-            continue;
-        };
-        match store.load(&pdep, instance_id).await {
-            Ok(Some(row)) => {
-                // Decrypt with the engine's key provider (an instance with an encrypted
-                // `sensitive` variable carries a keyId); the projection then redacts the
-                // sensitive values exactly as for a plaintext row.
-                return match crate::bridge::decode_persisted_snapshot(
-                    state.key_provider.as_deref(),
-                    &row.serialised,
-                    &instance_id.to_string(),
-                ) {
-                    Ok(snapshot) => (
-                        StatusCode::OK,
-                        Json(inspect_projection(instance_id, &snapshot)),
-                    )
-                        .into_response(),
-                    Err(e) => {
-                        warn!(instance_id = %id, error = %e.message, "instance snapshot decode failed");
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({
-                                "instanceId": id, "error": "snapshot decode failed"
-                            })),
-                        )
-                            .into_response()
-                    }
-                };
-            }
-            Ok(None) => continue,
-            Err(e) => {
-                warn!(instance_id = %id, error = %e, "instance load failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "instanceId": id, "error": e.to_string() })),
-                )
-                    .into_response();
-            }
+    let pool = &pool;
+    let mut found = search_live_set(state, |deployments| async move {
+        find_instance_in(pool, &deployments, instance_id).await
+    })
+    .await;
+    if matches!(found, Ok(None)) {
+        found = find_retired_instance(pool, instance_id).await;
+    }
+    let row = match found {
+        Ok(Some((_, row))) => row,
+        Ok(None) => return instance_not_found(id).into_response(),
+        Err(e) => {
+            warn!(instance_id = %id, error = %e, "instance load failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "instanceId": id, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    // Decrypt with the engine's key provider (an instance with an encrypted `sensitive` variable
+    // carries a keyId); the projection then redacts the sensitive values exactly as for a
+    // plaintext row.
+    match crate::bridge::decode_persisted_snapshot(
+        state.key_provider.as_deref(),
+        &row.serialised,
+        &instance_id.to_string(),
+    ) {
+        Ok(snapshot) => (
+            StatusCode::OK,
+            Json(inspect_projection(instance_id, &snapshot)),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!(instance_id = %id, error = %e.message, "instance snapshot decode failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "instanceId": id, "error": "snapshot decode failed"
+                })),
+            )
+                .into_response()
         }
     }
-    instance_not_found(id).into_response()
 }
 
 /// Terminate a parked instance. Finds the owning deployment and ends the instance there in one
@@ -1966,15 +2491,17 @@ pub(crate) async fn instance_inspect_response(
 /// id; 409 when it has already finished.
 async fn instance_cancel(
     State(state): State<AppState>,
+    Extension(actor): Extension<AdminActor>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    instance_cancel_response(&state, &id).await
+    instance_cancel_response(&state, &id, &actor, "platform").await
 }
 
 /// Cancel/terminate one instance — shared by `/sutra/instances/{id}/cancel` and the OIDC-gated
-/// `/admin/instances/{id}/cancel`. The writes are [`commit_instance_cancel`]'s: one transaction,
-/// all of it or nothing, so a failed call leaves the instance as it was and can be repeated, and a
-/// step that commits at the same moment is never overwritten. 404 when no live deployment owns it.
+/// `/admin/instances/{id}/cancel`. The writes are [`cancel_instance_gated_in`]'s: one transaction, all
+/// of it or nothing, so a failed call leaves the instance as it was and can be repeated, and a
+/// step that commits at the same moment is never overwritten. The cancel follows an instance that
+/// is being moved between deployments. 404 when no live deployment owns it.
 ///
 /// * **The row is retained**, on the same `sutra.instance.retention` window a completed instance
 ///   gets — an operator who cancels an instance is exactly the operator who later needs to see
@@ -1984,9 +2511,15 @@ async fn instance_cancel(
 ///   COMPLETED verdict with TERMINATED — rewriting history through an endpoint whose job is to end
 ///   things, not to relabel them. A FAILED instance is deliberately still cancellable: cancel is its
 ///   documented release valve.
+/// * **The cancel of an audited instance is recorded** ([`CancelAudit`]): who asked (`by`, on the
+///   route `route`), what the instance was and whether it is kept. The event is durable before the
+///   cancel commits, so while the audit spool cannot write, the answer is `503` with the spool's
+///   code and nothing is cancelled.
 pub(crate) async fn instance_cancel_response(
     state: &AppState,
     id: &str,
+    by: &AdminActor,
+    route: &'static str,
 ) -> axum::response::Response {
     let Some(instance_id) = parse_uuid(id) else {
         return bad_uuid(id).into_response();
@@ -1995,74 +2528,100 @@ pub(crate) async fn instance_cancel_response(
         return instance_not_found(id).into_response();
     };
     let retain = !state.instance_retention.is_zero();
-    // Instances are keyed by (deployment_id, instance_id): ask each live deployment in turn.
-    for dep in state.deployments.snapshot() {
-        let Ok(pdep) = PersistDeploymentId::new(dep.value()) else {
-            continue;
-        };
-        match commit_instance_cancel(&pool, &pdep, instance_id, retain).await {
-            Ok(InstanceCancelOutcome::NotFound) => {}
-            Ok(InstanceCancelOutcome::AlreadyFinished { status }) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "instanceId": id,
-                        "deploymentId": pdep.as_str(),
-                        "status": status,
-                        "error": format!(
-                            "instance {id} already reached {status}; it is retained as history \
-                             until its retention window expires, and there is nothing left to cancel"
-                        ),
-                    })),
-                )
-                    .into_response();
-            }
-            Ok(InstanceCancelOutcome::Cancelled { retained }) => {
-                info!(
-                    instance_id = %id,
-                    deployment = pdep.as_str(),
-                    retained,
-                    "instance cancelled (waits resolved, aliases retired, row retained as \
-                     TERMINATED or deleted)"
-                );
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "instanceId": id,
-                        "deploymentId": pdep.as_str(),
-                        // The reported outcome is unchanged (`CANCELLED` is what every caller keys
-                        // on); the PERSISTED status is `TERMINATED`, which is what a later inspect
-                        // reports, so both are named rather than leaving a caller to guess how the
-                        // two relate.
-                        "status": "CANCELLED",
-                        "persistedStatus": if retained {
-                            serde_json::Value::String(STATUS_TERMINATED.to_owned())
-                        } else {
-                            serde_json::Value::Null
-                        },
-                        "retained": retained,
-                    })),
-                )
-                    .into_response();
-            }
-            Err(sutra_persistence::PersistenceError::InvalidArgument(e)) => {
-                warn!(instance_id = %id, error = %e, "instance snapshot decode failed during cancel");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "instanceId": id, "error": "snapshot decode failed"
-                    })),
-                )
-                    .into_response();
-            }
-            Err(e) => return cancel_error(id, "instance cancel", &e).into_response(),
-        }
+    let pool = &pool;
+    let audit = CancelAudit::new(
+        state.audit_spool.as_ref(),
+        state.audit_resolver.as_ref(),
+        state.hand_over.as_ref(),
+        &state.audit_routes,
+        state.step_database.as_deref(),
+        Some(by.0.clone()),
+        route,
+    );
+    let gate = &audit;
+    let cancelled = search_live_set(state, |deployments| async move {
+        let (owner, outcome) =
+            cancel_instance_gated_in(pool, &deployments, instance_id, retain, gate).await?;
+        Ok(owner.map(|deployment| (deployment, outcome)))
+    })
+    .await;
+    let refused = audit.settle(
+        cancelled
+            .as_ref()
+            .map(|found| matches!(found, Some((_, InstanceCancelOutcome::Cancelled { .. })))),
+    );
+    // The gate's refusal comes first: a sick spool is not reported as anything else.
+    if let Some(refusal) = refused {
+        warn!(instance_id = %id, code = %refusal.code, "instance cancel refused: {}", refusal.message);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "instanceId": id, "code": refusal.code, "error": refusal.message
+            })),
+        )
+            .into_response();
     }
-    instance_not_found(id).into_response()
+    match cancelled {
+        Ok(Some((pdep, InstanceCancelOutcome::AlreadyFinished { status }))) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "instanceId": id,
+                "deploymentId": pdep.as_str(),
+                "status": status,
+                "error": format!(
+                    "instance {id} already reached {status}; it is retained as history \
+                     until its retention window expires, and there is nothing left to cancel"
+                ),
+            })),
+        )
+            .into_response(),
+        Ok(Some((pdep, InstanceCancelOutcome::Cancelled { retained }))) => {
+            info!(
+                instance_id = %id,
+                deployment = pdep.as_str(),
+                retained,
+                "instance cancelled (waits resolved, aliases retired, row retained as \
+                 TERMINATED or deleted)"
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "instanceId": id,
+                    "deploymentId": pdep.as_str(),
+                    // The reported outcome is unchanged (`CANCELLED` is what every caller keys
+                    // on); the PERSISTED status is `TERMINATED`, which is what a later inspect
+                    // reports, so both are named rather than leaving a caller to guess how the
+                    // two relate.
+                    "status": "CANCELLED",
+                    "persistedStatus": if retained {
+                        serde_json::Value::String(STATUS_TERMINATED.to_owned())
+                    } else {
+                        serde_json::Value::Null
+                    },
+                    "retained": retained,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Some((_, InstanceCancelOutcome::NotFound)) | None) => {
+            instance_not_found(id).into_response()
+        }
+        Err(sutra_persistence::PersistenceError::InvalidArgument(e)) => {
+            warn!(instance_id = %id, error = %e, "instance snapshot decode failed during cancel");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "instanceId": id, "error": "snapshot decode failed"
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => cancel_error(id, "instance cancel", &e).into_response(),
+    }
 }
 
 /// Resolve one live instance by an alias/business key — the `/admin/instances/by-alias/{key}/{value}`
-/// backing. Scans the live deployment set, uses [`AliasStore::find_live`] to correlate, then
+/// backing. Searches the live deployment set with [`find_alias_in`], then
 /// returns the same inspect projection as [`instance_inspect_response`]. A persistence-less engine or
 /// an unmatched key → 404.
 pub(crate) async fn instance_by_alias_response(
@@ -2073,27 +2632,20 @@ pub(crate) async fn instance_by_alias_response(
     let Some(pool) = state.pool.clone() else {
         return alias_not_found(alias_name, alias_value).into_response();
     };
-    let aliases = PgAliasStore::new(pool);
-    for dep in state.deployments.snapshot() {
-        let Ok(pdep) = PersistDeploymentId::new(dep.value()) else {
-            continue;
-        };
-        match aliases.find_live(&pdep, alias_name, alias_value).await {
-            Ok(Some(instance_id)) => {
-                return instance_inspect_response(state, &instance_id.to_string()).await;
-            }
-            Ok(None) => continue,
-            Err(e) => {
-                warn!(alias = %alias_name, error = %e, "alias findLive failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
+    match find_alias_in(&pool, &live_pins(state), alias_name, alias_value).await {
+        Ok(Some((_, instance_id))) => {
+            instance_inspect_response(state, &instance_id.to_string()).await
+        }
+        Ok(None) => alias_not_found(alias_name, alias_value).into_response(),
+        Err(e) => {
+            warn!(alias = %alias_name, error = %e, "alias findLive failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
         }
     }
-    alias_not_found(alias_name, alias_value).into_response()
 }
 
 // ---- instance migration (P1-8 single instance; F2 batch / cross-process / resume) -----------
@@ -2109,7 +2661,7 @@ pub(crate) async fn instance_by_alias_response(
 // instance validates, claims and commits INDEPENDENTLY" is therefore structural rather than
 // promised: the batch is a loop over the single-instance operation, with the target resolved once.
 
-/// The migrate operation's ownership identity — the process replica id with a `::migrate` suffix.
+/// The migrate operation's ownership identity — the engine's replica id with a `::migrate` suffix.
 ///
 /// The suffix is load-bearing, not decoration. The instance claim CAS is deliberately RE-ENTRANT
 /// for the same owner (one process advances instances on a single actor thread, so re-claiming
@@ -2118,8 +2670,8 @@ pub(crate) async fn instance_by_alias_response(
 /// flight — the one race the claim exists to prevent. Under a distinct owner the CAS fails, the
 /// migration refuses with `SUTRA.ADMIN.MIGRATE.CLAIM_HELD`, and a resume that starts afterwards
 /// bounces off the migration's claim in turn.
-fn migrate_claim_owner() -> String {
-    format!("{}::migrate", sutra_channels::bridge::replica_id())
+fn migrate_claim_owner(replica_id: &str) -> String {
+    format!("{replica_id}::migrate")
 }
 
 /// Stamp one structured refusal into a report body: the code, and `valid`/`migrated` set false.
@@ -2232,6 +2784,7 @@ pub(crate) async fn spool_engine_audit_event(
         payload_json: row.payload_json.clone(),
         correlation: Default::default(),
         attempt: None,
+        ..Default::default()
     });
     spool
         .barrier()
@@ -2239,33 +2792,29 @@ pub(crate) async fn spool_engine_audit_event(
         .map_err(|e| format!("the audit spool did not sync the event: {e}"))
 }
 
-/// Move a migrated instance's journal in the SQL audit store from `from` to `to`, then record the
-/// migration's own event under `to`, so the journal opens with how the instance got there. Runs
-/// after the instance move has committed, and only once the SQL store's shipper has shipped
-/// everything the spool holds, so no row of the instance is still on its way under `from`. The
-/// migration event goes through the spool like every audit event. `Ok(rows carried)`; `Ok(0)`
-/// with no SQL audit store (there is no journal to carry). An `Err` leaves the instance migrated
-/// and its journal where it was: the caller reports it, and the instance itself is not touched
-/// again.
+/// Move a migrated instance's journal in the SQL audit store from `from` to `to`. Runs after the
+/// instance move has committed, and only once no record of this instance waits for the SQL store
+/// in the engine database (`hand_over`) and the store's shipper has shipped what the spool holds
+/// of it, so no row of it is still on its way under `from`. A running step of another instance is
+/// not waited for. `Ok(rows carried)`;
+/// `Ok(0)` with no SQL audit store (there is no journal to carry). An `Err` leaves the instance
+/// migrated and its journal where it was: the caller reports it, and the instance itself is not
+/// touched again.
 pub(crate) async fn carry_migrated_journal(
-    audit: Option<&PgPool>,
+    audit: Option<(&PgPool, AuditOwner)>,
     spool: Option<&sutra_channels::AuditSpoolSender>,
     sql_shipped: Option<&sutra_channels::ShipperProgress>,
+    hand_over: Option<&crate::audit_hand_over::HandOverLink>,
     from: &PersistDeploymentId,
     to: &PersistDeploymentId,
     instance: Uuid,
-    event: &sutra_persistence::stores::AuditEventRow,
 ) -> Result<u64, String> {
-    let Some(audit) = audit else {
+    let Some((audit, owner)) = audit else {
         return Ok(0);
     };
-    if let (Some(spool), Some(shipped)) = (spool, sql_shipped) {
-        spool
-            .barrier()
-            .await
-            .map_err(|e| format!("the audit spool did not sync before the journal carry: {e}"))?;
-        shipped
-            .ship_through(spool.durable_through(), AUDIT_CARRY_SHIP_TIMEOUT)
+    if let Some(hand_over) = hand_over {
+        hand_over
+            .settle_instances(&[instance], &["sql"], AUDIT_CARRY_SHIP_TIMEOUT)
             .await
             .map_err(|d| {
                 format!(
@@ -2274,19 +2823,28 @@ pub(crate) async fn carry_migrated_journal(
                 )
             })?;
     }
-    let carried = sutra_persistence::step::carry_instance_journal(audit, from, to, instance)
+    if let (Some(spool), Some(shipped)) = (spool, sql_shipped) {
+        spool
+            .barrier()
+            .await
+            .map_err(|e| format!("the audit spool did not sync before the journal carry: {e}"))?;
+        shipped
+            .settle_instances(
+                &[instance.to_string()],
+                spool.durable_through(),
+                AUDIT_CARRY_SHIP_TIMEOUT,
+            )
+            .await
+            .map_err(|d| {
+                format!(
+                    "the instance migrated but its journal did not move: {}",
+                    d.message
+                )
+            })?;
+    }
+    let carried = sutra_persistence::step::carry_instance_journal(audit, owner, from, to, instance)
         .await
         .map_err(|e| format!("the instance migrated but its journal did not move: {e}"))?;
-    match spool {
-        Some(spool) => spool_engine_audit_event(spool, "sql", event).await,
-        // A SQL pool with no spool is a test wiring only; record the event directly there.
-        None => PgAuditEventStore::new(audit.clone())
-            .insert(event)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-    }
-    .map_err(|e| format!("the journal moved but the migration event was not recorded: {e}"))?;
     if carried > 0 {
         info!(
             instance_id = %instance,
@@ -2299,6 +2857,9 @@ pub(crate) async fn carry_migrated_journal(
     Ok(carried)
 }
 
+/// The answer's `auditEvent` when this engine has no audit store to record an act in.
+const NO_AUDIT_STORE: &str = "no audit store";
+
 /// Everything one migrate call resolves ONCE, then applies to each instance it touches.
 struct MigrateContext<'a> {
     state: &'a AppState,
@@ -2308,6 +2869,8 @@ struct MigrateContext<'a> {
     /// The target deployment's published node index.
     target_index: Arc<crate::migrate::DeploymentNodeIndex>,
     plan: &'a crate::migrate::MigrationPlan,
+    /// Who asked, for the migration's audit event.
+    by: &'a AdminActor,
 }
 
 /// Migrate exactly ONE instance and report what happened to it — the whole operation, for both
@@ -2431,7 +2994,7 @@ async fn migrate_one(
     };
 
     // 2. Claim — real runs only. A dry run mutates NOTHING, and a claim is a mutation of the row.
-    let claim_owner = migrate_claim_owner();
+    let claim_owner = migrate_claim_owner(&ctx.state.replica_id());
     if !dry_run {
         match store.claim(&source, instance_id, &claim_owner).await {
             Ok(true) => {}
@@ -2647,12 +3210,21 @@ async fn migrate_one(
                 "mapping": report.effective_mapping,
                 "mappingSource": plan.mapping_source(),
                 "resumed": plan.resume,
+                "by": ctx.by.0,
             })
             .to_string(),
         ),
         payload_json: "{}".to_owned(),
         spool_ref: None,
         attempt: None,
+        undecided: None,
+        masked_json: None,
+        redaction_off: false,
+        point: None,
+        point_key: None,
+        fields_json: None,
+        correlation_json: None,
+        trace_id: None,
     };
     let migration = sutra_persistence::step::InstanceMigration {
         from: source.clone(),
@@ -2669,22 +3241,63 @@ async fn migrate_one(
             // The journal is in the audit database: it moves after the instance has, always —
             // the history endpoint resolves scope from the row's owning deployment, so a trail
             // left behind would be silently unreachable.
-            let carry = carry_migrated_journal(
-                ctx.state.audit_pool.as_ref(),
+            let own = own_audit(ctx.state).await;
+            let carry = match &own {
+                Ok(own) => {
+                    carry_migrated_journal(
+                        own.as_ref().map(|a| (&a.pool, a.owner)),
+                        ctx.state.audit_spool.as_ref(),
+                        ctx.state.audit_sql_shipped.as_ref(),
+                        ctx.state.hand_over.as_ref(),
+                        &source,
+                        &ctx.target,
+                        instance_id,
+                    )
+                    .await
+                }
+                Err(d) => Err(format!(
+                    "the instance migrated but its journal did not move: {}",
+                    d.message
+                )),
+            };
+            outcome.audit_rows = carry.as_ref().copied().unwrap_or(0);
+            // The event is written whatever became of the journal, after it, and says so when
+            // the journal stayed behind.
+            let mut event = audit;
+            if carry.is_err() {
+                event.diagnostic_json = event.diagnostic_json.map(|raw| {
+                    let mut body: serde_json::Value =
+                        serde_json::from_str(&raw).unwrap_or_default();
+                    body["journalCarried"] = serde_json::Value::Bool(false);
+                    body.to_string()
+                });
+            }
+            let store = ctx
+                .state
+                .audit_routes
+                .for_admin(ctx.target.as_str(), Some(&target_process_id));
+            let sql = own.ok().flatten().map(|a| a.store);
+            let recorded = record_admin_event(
                 ctx.state.audit_spool.as_ref(),
-                ctx.state.audit_sql_shipped.as_ref(),
-                &source,
-                &ctx.target,
-                instance_id,
-                &audit,
+                sql.as_ref(),
+                store.as_deref(),
+                &event,
             )
             .await;
-            outcome.audit_rows = carry.as_ref().copied().unwrap_or(0);
-            if let (Err(e), Some(map)) = (&carry, response.as_object_mut()) {
-                map.insert(
-                    "auditCarryError".to_owned(),
-                    serde_json::Value::String(e.clone()),
-                );
+            let audit_error = match (&carry, &recorded) {
+                (Err(e), _) => Some(e.clone()),
+                (Ok(_), Err(e)) => Some(format!(
+                    "the instance migrated but the migration event was not recorded: {e}"
+                )),
+                (Ok(_), Ok(_)) => None,
+            };
+            if let Some(map) = response.as_object_mut() {
+                if let Some(e) = audit_error {
+                    map.insert("auditCarryError".to_owned(), serde_json::Value::String(e));
+                }
+                if recorded == Ok(false) {
+                    map.insert("auditEvent".to_owned(), NO_AUDIT_STORE.into());
+                }
             }
             info!(
                 instance_id = %id,
@@ -2813,6 +3426,7 @@ pub(crate) async fn instance_migrate_response(
     state: &AppState,
     id: &str,
     body: serde_json::Value,
+    by: &AdminActor,
 ) -> axum::response::Response {
     let Some(instance_id) = parse_uuid(id) else {
         return bad_uuid(id).into_response();
@@ -2862,6 +3476,7 @@ pub(crate) async fn instance_migrate_response(
         target,
         target_index,
         plan: &plan,
+        by,
     };
     let attempt = migrate_one(&ctx, instance_id, None).await;
     let status = StatusCode::from_u16(attempt.outcome.http_status()).unwrap_or(StatusCode::OK);
@@ -2910,6 +3525,7 @@ pub(crate) async fn instance_migrate_response(
 pub(crate) async fn instances_migrate_batch_response(
     state: &AppState,
     body: serde_json::Value,
+    by: &AdminActor,
 ) -> axum::response::Response {
     use sutra_persistence::stores::{InstanceFilter, InstanceStore};
 
@@ -3032,6 +3648,7 @@ pub(crate) async fn instances_migrate_batch_response(
         target: target.clone(),
         target_index,
         plan: &plan,
+        by,
     };
     // The loop IS the partial-failure contract: one instance per iteration, one verdict per
     // instance, and no way for one to end the run. Sequential on purpose — a batch that fanned out
@@ -3160,7 +3777,7 @@ fn audit_event_json(record: &AuditEventRecord) -> serde_json::Value {
     let as_json = |raw: &str| -> serde_json::Value {
         serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_owned()))
     };
-    serde_json::json!({
+    let mut event = serde_json::json!({
         "seq": record.seq,
         "ordinal": record.ordinal,
         "at": record.at.format(rfc3339).unwrap_or_default(),
@@ -3169,7 +3786,46 @@ fn audit_event_json(record: &AuditEventRecord) -> serde_json::Value {
         "diagnosticCode": record.diagnostic_code,
         "diagnostic": record.diagnostic_json.as_deref().map(as_json),
         "payload": as_json(&record.payload_json),
-    })
+    });
+    // The pass that wrote the row, and why nobody knows whether its step committed: both left
+    // out where the row has none.
+    if let Some(attempt) = &record.attempt {
+        event["attempt"] = serde_json::json!({
+            "id": attempt.id,
+            "base": attempt.base,
+            "at": attempt.at.format(rfc3339).unwrap_or_default(),
+        });
+    }
+    // The record was written while redaction was off: it is shown as stored.
+    if record.redaction_off {
+        event["redactionOff"] = serde_json::Value::Bool(true);
+    }
+    // What the record's content had masked: paths and codes, never a value.
+    if let Some(masked) = &record.masked_json {
+        event["masked"] = as_json(masked);
+    }
+    if let Some(undecided) = &record.undecided {
+        event["undecided"] = serde_json::Value::String(undecided.clone());
+    }
+    // An audit point's members, under the names the audit line gives them; no other row has any.
+    if let Some(point) = &record.point {
+        event["point"] = serde_json::Value::String(point.clone());
+        if let Some(key) = &record.point_key {
+            event["key"] = serde_json::Value::String(key.clone());
+        }
+        event["fields"] = record
+            .fields_json
+            .as_deref()
+            .map(as_json)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(correlation) = &record.correlation_json {
+            event["correlation"] = as_json(correlation);
+        }
+        if let Some(trace_id) = &record.trace_id {
+            event["traceId"] = serde_json::Value::String(trace_id.clone());
+        }
+    }
+    event
 }
 
 /// Where an instance-history page starts.
@@ -3230,14 +3886,26 @@ pub(crate) async fn instance_history_response(
         return bad_uuid(id).into_response();
     };
     let (cursor, limit) = history_paging(params);
-    let Some(audit_pool) = state.audit_pool.clone() else {
+    if state.audit_pool.is_none() || state.audit_identity.is_none() {
         return no_sql_audit_store(id).into_response();
-    };
+    }
     let Some(pool) = state.pool.clone() else {
         return instance_not_found(id).into_response();
     };
-    let instances = PgInstanceStore::new(pool);
-    let audit = PgAuditEventStore::new(audit_pool);
+    let failed = |error: String| {
+        warn!(instance_id = %id, %error, "instance history read failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "instanceId": id, "error": error })),
+        )
+            .into_response()
+    };
+    let audit = match own_audit(state).await {
+        Ok(Some(audit)) => audit,
+        Ok(None) => return no_sql_audit_store(id).into_response(),
+        Err(d) => return failed(d.message),
+    };
+    let instances = PgInstanceStore::new(pool.clone());
 
     // Prefer the deployment that still owns the instance row; fall back to the whole live set for
     // an instance whose snapshot was already purged.
@@ -3262,6 +3930,20 @@ pub(crate) async fn instance_history_response(
             }
         }
     }
+    // Then a finished instance whose deployment has retired: its row is still kept.
+    if owner.is_none() {
+        match find_retired_instance(&pool, instance_id).await {
+            Ok(found) => owner = found.map(|(deployment, _)| deployment),
+            Err(e) => {
+                warn!(instance_id = %id, error = %e, "instance load failed during history read");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "instanceId": id, "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let scopes: Vec<PersistDeploymentId> = match &owner {
         Some(dep) => vec![dep.clone()],
         None => state
@@ -3272,16 +3954,24 @@ pub(crate) async fn instance_history_response(
             .collect(),
     };
 
+    // The instance is this engine's: rows of it without an engine are its own.
+    if let Some(dep) = &owner {
+        if let Err(e) = audit.store.adopt_instances(dep, &[instance_id]).await {
+            return failed(e.to_string());
+        }
+    }
     let mut found: Option<(PersistDeploymentId, Vec<AuditEventRecord>)> = None;
     for dep in &scopes {
         let page = match cursor {
             HistoryCursor::Ordinal(after) => {
                 audit
+                    .store
                     .list_for_instance_after_ordinal(dep, instance_id, after, limit)
                     .await
             }
             HistoryCursor::Seq(after) => {
                 audit
+                    .store
                     .list_for_instance(dep, instance_id, after, limit)
                     .await
             }
@@ -3303,11 +3993,35 @@ pub(crate) async fn instance_history_response(
         }
     }
 
+    // The first page, and an answer that finds nothing, count the rows this history leaves out.
+    let first_page = matches!(cursor, HistoryCursor::Ordinal(0) | HistoryCursor::Seq(0));
+    let unknown = found.is_none() && owner.is_none();
+    let elsewhere = if first_page || unknown {
+        match audit.across.rows_elsewhere(instance_id).await {
+            Ok(rows) => Some(rows)
+                .filter(|r| r.without_engine + r.other_engines > 0)
+                .map(|r| {
+                    serde_json::json!({
+                        "withoutEngine": r.without_engine,
+                        "otherEngines": r.other_engines,
+                    })
+                }),
+            Err(e) => return failed(e.to_string()),
+        }
+    } else {
+        None
+    };
     let (deployment, records) = match found {
         Some((dep, rows)) => (Some(dep), rows),
         // No journal rows anywhere. If nothing owns the instance either, the id is simply unknown
         // — that is a genuine 404, not an empty history.
-        None if owner.is_none() => return instance_not_found(id).into_response(),
+        None if unknown => {
+            let (status, Json(mut body)) = instance_not_found(id);
+            if let Some(elsewhere) = elsewhere {
+                body["recordsElsewhere"] = elsewhere;
+            }
+            return (status, Json(body)).into_response();
+        }
         None => (owner, Vec::new()),
     };
 
@@ -3333,6 +4047,9 @@ pub(crate) async fn instance_history_response(
         "nextAfterSeq": next_after_seq,
         "auditEnabled": true,
     });
+    if let Some(elsewhere) = elsewhere {
+        body["recordsElsewhere"] = elsewhere;
+    }
     if records.is_empty() {
         let note = "no audit events are recorded for this instance in the SQL audit store — \
                     either this process declares no <q:audit>, its audit goes to another store, \
@@ -3746,8 +4463,9 @@ fn inspect_projection(instance_id: Uuid, snapshot: &InstanceSnapshot) -> serde_j
     let variables: serde_json::Map<String, serde_json::Value> = snapshot
         .variables()
         .iter()
-        // The companions themselves are internal — surfaced via their base variable, not on their own.
-        .filter(|(name, _)| !name.ends_with(sutra_bpmn::REDACTION_COMPANION_SUFFIX))
+        // The companions (a masked projection, and the list of what it masks) are internal: the
+        // projection is surfaced through its base variable, neither on its own.
+        .filter(|(name, _)| !sutra_bpmn::is_companion_name(name))
         .map(|(name, value)| {
             let shown = if sensitive.contains(name.as_str()) {
                 REDACTED_PLACEHOLDER.to_owned()
@@ -3759,11 +4477,19 @@ fn inspect_projection(instance_id: Uuid, snapshot: &InstanceSnapshot) -> serde_j
             (name.clone(), serde_json::Value::String(shown))
         })
         .collect();
+    // A node completed several times is listed once, at its first completion: the snapshot of a
+    // process with a compensation boundary keeps an entry for each repeat.
+    let mut listed = std::collections::BTreeSet::new();
+    let completed: Vec<&String> = snapshot
+        .completed_nodes()
+        .iter()
+        .filter(|node| listed.insert(node.as_str()))
+        .collect();
     let mut projection = serde_json::json!({
         "instanceId": instance_id.to_string(),
         "deploymentId": snapshot.deployment_id(),
         "status": snapshot.status(),
-        "completedNodes": snapshot.completed_nodes(),
+        "completedNodes": completed,
         "waitingNodes": snapshot.waiting_nodes(),
         "sensitive": snapshot.sensitive(),
         "variables": variables,
@@ -3871,15 +4597,542 @@ fn health_body(status: &str, check: &str, check_status: &str) -> serde_json::Val
 /// how the instance later ended, and deletes by key. So the population an erasure request most
 /// often means — the subject's COMPLETED cases — is exactly the population retention keeps, and
 /// exactly the population this reaches.
+///
+/// **Instances that move while it runs.** The erasure works in rounds: it reads the deployment set,
+/// finds the subject's instances over all of it at one moment, erases them, and reads the set again.
+/// It is complete when a round found nothing and the set did not change meanwhile. After
+/// [`ERASURE_ROUNDS`] rounds without that, or when a search gives up behind a migration, the answer
+/// is `503`: the erasure is not complete and the call is to be repeated. With `deploymentId` given,
+/// it covers only instances stored under that deployment when the call runs.
 pub(crate) async fn subject_erase_response(
     state: &AppState,
     body: serde_json::Value,
+    by: &AdminActor,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    use sutra_persistence::stores::{
-        AliasStore, AuditEventRow, InstanceStore, PgAliasStore, PgAuditEventStore,
-        PgDeploymentArchiveStore, PgInstanceStore, PgSubjectIndexStore, SubjectIndexStore,
-    };
+    subject_erase_in_rounds(state, body, by, AUDIT_CARRY_SHIP_TIMEOUT, &|| {
+        Box::pin(async {})
+    })
+    .await
+}
 
+/// The rounds an erasure makes before it answers that it is not complete.
+const ERASURE_ROUNDS: u32 = 5;
+
+/// The deployments of retired instances that one search of an erasure covers. Each group is
+/// searched on its own, so that the placement lock is given back between them.
+const FINISHED_SEARCH_GROUP: usize = 50;
+
+/// Runs between a round's search and its erasure. It does nothing outside tests, which move an
+/// instance here.
+type BetweenSearchAndErasure =
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync;
+
+/// An HTTP answer that ends an erasure early.
+type ErasureRefusal = (StatusCode, Json<serde_json::Value>);
+
+/// What the rounds of an erasure have seen and done so far.
+#[derive(Default)]
+struct ErasureTally {
+    /// The subject's instances, each once, in the order found.
+    matched: Vec<Uuid>,
+    /// The deployments the answer counts: those of the live set a round searched, and every
+    /// other one an instance was found in.
+    scanned: std::collections::BTreeSet<String>,
+    /// The instances erased, by the deployment they were erased under.
+    erased: std::collections::BTreeMap<String, Vec<(PersistDeploymentId, Uuid)>>,
+    /// The audit rows emptied, by instance.
+    emptied: std::collections::BTreeMap<Uuid, EmptiedRows>,
+    /// The audit rows of other engines, which stay, by instance.
+    elsewhere: std::collections::BTreeMap<Uuid, Vec<OtherEngineRows>>,
+    clear_file_records: u64,
+    clear_files_skipped: std::collections::BTreeSet<String>,
+    spool_quarantined: std::collections::BTreeSet<String>,
+}
+
+/// The audit rows of a set of instances: those emptied, and those of other engines.
+#[derive(Default)]
+struct RowsReport {
+    emptied: EmptiedRows,
+    /// `otherEngineRecords`, by engine.
+    others: Vec<serde_json::Value>,
+}
+
+impl RowsReport {
+    /// Adds the three counts to `target`, and the list of other engines when it is not empty.
+    fn write(&self, target: &mut serde_json::Value) {
+        target["ownRecords"] = self.emptied.own.into();
+        target["recordsWithoutEngine"] = self.emptied.without_engine.into();
+        target["formerNameRecords"] = self.emptied.former.into();
+        if !self.others.is_empty() {
+            target["otherEngineRecords"] = self.others.clone().into();
+        }
+    }
+}
+
+impl ErasureTally {
+    fn report(&self, instances: &std::collections::BTreeSet<Uuid>) -> RowsReport {
+        let mut report = RowsReport::default();
+        for rows in instances.iter().filter_map(|id| self.emptied.get(id)) {
+            report.emptied.own += rows.own;
+            report.emptied.without_engine += rows.without_engine;
+            report.emptied.former += rows.former;
+        }
+        let mut engines = std::collections::BTreeMap::new();
+        for rows in instances
+            .iter()
+            .filter_map(|id| self.elsewhere.get(id))
+            .flatten()
+        {
+            let of_engine = engines.entry(rows.engine).or_insert((rows, 0u64, 0u64));
+            of_engine.1 += 1;
+            of_engine.2 += rows.rows;
+        }
+        report.others = engines
+            .into_values()
+            .map(|(engine, instances, records)| {
+                let last_seen = engine.last_seen_at.and_then(|at| {
+                    at.format(&time::format_description::well_known::Rfc3339)
+                        .ok()
+                });
+                serde_json::json!({
+                    "engine": engine.engine_database,
+                    "lastSeenAt": last_seen,
+                    "instances": instances,
+                    "records": records,
+                })
+            })
+            .collect();
+        report
+    }
+
+    fn erased_count(&self) -> usize {
+        self.erased
+            .values()
+            .flatten()
+            .map(|(_, id)| id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    fn record_erased(&mut self, deployment: &PersistDeploymentId, id: Uuid) {
+        let of_deployment = self
+            .erased
+            .entry(deployment.as_str().to_owned())
+            .or_default();
+        if !of_deployment.iter().any(|(_, seen)| *seen == id) {
+            of_deployment.push((deployment.clone(), id));
+        }
+    }
+}
+
+/// The deployments one round of an erasure searches: the one the caller named, or every
+/// ACTIVE-or-DRAINING deployment of this tenant (keyId == the tenant label). DRAINING must be
+/// included: instances stay parked on a flipped-away deployment until it retires, and erasure has
+/// to reach them there. The live set comes from what this engine is serving (the watcher-published
+/// per-deployment index, which covers a watched directory too), unioned with the deployment archive
+/// table (the `db` source, and deployments other replicas serve).
+async fn erasure_deployments(
+    state: &AppState,
+    pool: &PgPool,
+    tenant: &str,
+    named: Option<&str>,
+) -> Result<Vec<PersistDeploymentId>, ErasureRefusal> {
+    use sutra_persistence::stores::PgDeploymentArchiveStore;
+
+    let ids: Vec<String> = match named {
+        Some(d) => vec![d.to_owned()],
+        None => {
+            let archive = PgDeploymentArchiveStore::new(pool.clone());
+            let served = archive.list_active_and_draining().await.map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(
+                        serde_json::json!({ "error": format!("deployment enumeration failed: {e}") }),
+                    ),
+                )
+            })?;
+            tenant_deployments(
+                tenant,
+                &state.node_indexes,
+                served
+                    .into_iter()
+                    .map(|row| (row.archive.deployment_id, row.archive.tenant)),
+            )
+        }
+    };
+    ids.into_iter()
+        .map(|id| {
+            PersistDeploymentId::new(&id).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(
+                        serde_json::json!({ "error": format!("invalid deploymentId '{id}': {e}") }),
+                    ),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Whether a search gave up behind a lock another transaction holds (`55P03`, `40P01`).
+fn gave_up_on_a_lock(e: &sutra_persistence::PersistenceError) -> bool {
+    matches!(
+        e,
+        sutra_persistence::PersistenceError::Database {
+            source: sqlx::Error::Database(db),
+            ..
+        } if matches!(db.code().as_deref(), Some("55P03" | "40P01"))
+    )
+}
+
+fn erasure_incomplete(why: &str, erased: usize) -> ErasureRefusal {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": format!("the erasure is not complete, repeat the call: {why}"),
+            "erasedCount": erased,
+        })),
+    )
+}
+
+/// The rounds of [`subject_erase_response`]'s erasure. `tally` holds what was done, also when the
+/// answer is a refusal.
+struct ErasureRounds<'a> {
+    state: &'a AppState,
+    pool: &'a PgPool,
+    audit: Option<&'a OwnAudit>,
+    /// The longest the rounds together wait for the audit stores.
+    wait: std::time::Duration,
+    tenant: &'a str,
+    named: Option<&'a str>,
+    subject_name: &'a str,
+    blind: &'a str,
+    dry_run: bool,
+}
+
+impl ErasureRounds<'_> {
+    async fn run(
+        &self,
+        between: &BetweenSearchAndErasure,
+        tally: &mut ErasureTally,
+    ) -> Result<(), ErasureRefusal> {
+        // One wait budget for the audit records of all rounds.
+        let deadline = tokio::time::Instant::now() + self.wait;
+        for _ in 0..ERASURE_ROUNDS {
+            let searched = self.deployments().await?;
+            tally
+                .scanned
+                .extend(searched.iter().map(|d| d.as_str().to_owned()));
+            let mut found = self.search(&searched, tally).await?;
+            // A finished instance stays in its deployment after that retired. Only live
+            // instances move, so the live set stays one search.
+            let finished = self.finished_deployments().await?;
+            let retired: Vec<PersistDeploymentId> = finished
+                .iter()
+                .filter(|d| !searched.contains(d))
+                .cloned()
+                .collect();
+            for group in retired.chunks(FINISHED_SEARCH_GROUP) {
+                let of_group = self.search(group, tally).await?;
+                tally
+                    .scanned
+                    .extend(of_group.iter().map(|(d, _)| d.as_str().to_owned()));
+                found.extend(of_group);
+            }
+            for (_, id) in &found {
+                if !tally.matched.contains(id) {
+                    tally.matched.push(*id);
+                }
+            }
+            // A dry run only discloses, in one round.
+            if self.dry_run {
+                return Ok(());
+            }
+            between().await;
+            self.settle_records(&found, deadline, tally).await?;
+            self.erase_rows(&found, tally).await?;
+            // A step that ran on while the state went has its records in the spool now, or fails
+            // to commit.
+            self.settle_records(&found, deadline, tally).await?;
+            self.finish(&found, tally).await?;
+            // An instance that moved during its erasure kept its subject rows under the new
+            // deployment, and one moved into a deployment that joined meanwhile changes the set.
+            if found.is_empty()
+                && self.deployments().await? == searched
+                && self.finished_deployments().await? == finished
+            {
+                return Ok(());
+            }
+        }
+        Err(erasure_incomplete(
+            "instances of the subject kept appearing while they were erased",
+            tally.erased_count(),
+        ))
+    }
+
+    async fn search(
+        &self,
+        deployments: &[PersistDeploymentId],
+        tally: &ErasureTally,
+    ) -> Result<Vec<(PersistDeploymentId, Uuid)>, ErasureRefusal> {
+        find_subject_instances_in(self.pool, deployments, self.subject_name, self.blind)
+            .await
+            .map_err(|e| {
+                if gave_up_on_a_lock(&e) {
+                    erasure_incomplete(
+                        &format!("a migration held the search: {e}"),
+                        tally.erased_count(),
+                    )
+                } else {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(
+                            serde_json::json!({ "error": format!("disclosure query failed: {e}") }),
+                        ),
+                    )
+                }
+            })
+    }
+
+    /// Waits until the stores whose content an erasure changes, the SQL store and the file store,
+    /// hold what the engine database and the spool have of the instances found: a row still on its
+    /// way would escape it. An attempt of such an instance that is not decided yet is waited for;
+    /// records of other instances and the other stores are not.
+    async fn settle_records(
+        &self,
+        found: &[(PersistDeploymentId, Uuid)],
+        deadline: tokio::time::Instant,
+        tally: &ErasureTally,
+    ) -> Result<(), ErasureRefusal> {
+        let Some(spool) = &self.state.audit_spool else {
+            return Ok(());
+        };
+        if found.is_empty() {
+            return Ok(());
+        }
+        let behind = |e: String| {
+            erasure_incomplete(
+                &format!("an audit store is behind the spool: {e}"),
+                tally.erased_count(),
+            )
+        };
+        // What the steps of every replica have handed over for these instances.
+        if let Some(hand_over) = &self.state.hand_over {
+            let ids: Vec<Uuid> = found.iter().map(|(_, id)| *id).collect();
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            hand_over
+                .settle_instances(&ids, &["sql", "jsonl"], left)
+                .await
+                .map_err(|d| behind(d.message))?;
+        }
+        spool.barrier().await.map_err(|e| behind(e.to_string()))?;
+        let through = spool.durable_through();
+        let instances: Vec<String> = found.iter().map(|(_, id)| id.to_string()).collect();
+        let shippers = [
+            self.state.audit_sql_shipped.as_ref(),
+            self.state.clear_records.file_shipper(),
+        ];
+        for shipper in shippers.into_iter().flatten() {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            shipper
+                .settle_instances(&instances, through, left)
+                .await
+                .map_err(|d| behind(d.message))?;
+        }
+        Ok(())
+    }
+
+    /// For each instance, over every listed deployment with rows of it and the one it was found
+    /// in: the recordings; then, when every recording is gone, the instance row and the aliases,
+    /// and the audit rows are emptied. The subject rows stay.
+    async fn erase_rows(
+        &self,
+        found: &[(PersistDeploymentId, Uuid)],
+        tally: &mut ErasureTally,
+    ) -> Result<(), ErasureRefusal> {
+        use sutra_persistence::stores::{AliasStore, InstanceStore, PgAliasStore};
+
+        let instances = PgInstanceStore::new(self.pool.clone());
+        let aliases = PgAliasStore::new(self.pool.clone());
+        let failed = |message: String| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": message })),
+            )
+        };
+
+        // Recorded media first: every object a media audit event of these instances references
+        // is deleted, and the event amended to say so. A reference that cannot be deleted fails
+        // the erasure before anything else is touched, so a re-run (once the store is declared
+        // or reachable) finishes it — the media is never left dangling behind an erased subject.
+        let mut reached = Vec::with_capacity(found.len());
+        for (found_in, id) in found {
+            let mut of_instance = Vec::new();
+            let mut deployments =
+                match self.audit {
+                    Some(audit) => audit.across.deployments_of(*id).await.map_err(|e| {
+                        failed(format!("media lookup failed on instance {id}: {e}"))
+                    })?,
+                    None => Vec::new(),
+                };
+            if !deployments.contains(found_in) {
+                deployments.push(found_in.clone());
+            }
+            for deployment in deployments {
+                let rows = match self.audit {
+                    Some(audit) => audit
+                        .across
+                        .list_media_for_instance(&deployment, *id)
+                        .await
+                        .map_err(|e| {
+                            failed(format!("media lookup failed on instance {id}: {e}"))
+                        })?,
+                    None => Vec::new(),
+                };
+                let mut amended = Vec::new();
+                for (row_id, payload) in rows {
+                    let erasure = crate::media::erase_media(
+                        &payload,
+                        crate::media::ERASED_FOR_SUBJECT,
+                        &self.state.object_stores,
+                    );
+                    match erasure.await {
+                        Ok(payload) => amended.push((row_id, payload)),
+                        Err(failures) => {
+                            return Err((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({
+                                    "error": format!(
+                                        "erasure stopped on instance {id}: recorded media could \
+                                         not be deleted (nothing of this instance was erased; \
+                                         re-run once resolved)"
+                                    ),
+                                    "media": failures,
+                                    "erasedCount": tally.erased_count(),
+                                })),
+                            ));
+                        }
+                    }
+                }
+                of_instance.push((deployment, amended));
+            }
+            reached.push(of_instance);
+        }
+        for ((found_in, id), of_instance) in found.iter().zip(reached) {
+            let cascade = async {
+                // `delete` is unconditional on `terminal_at`, which is what makes erasure reach
+                // the instances terminal retention now keeps: a finished instance's variables
+                // stay in `instance_state` for the whole retention window.
+                instances.delete(found_in, *id).await?;
+                aliases.delete(found_in, *id).await?;
+                if let Some(audit) = self.audit {
+                    for (deployment, amended) in &of_instance {
+                        let done = audit
+                            .across
+                            .redact_instance(deployment, *id, amended)
+                            .await?;
+                        let emptied = tally.emptied.entry(*id).or_default();
+                        emptied.own += done.own;
+                        emptied.without_engine += done.without_engine;
+                        emptied.former += done.former;
+                    }
+                    let others = audit.across.rows_of_other_engines(*id).await?;
+                    tally.elsewhere.insert(*id, others);
+                }
+                Ok::<(), sutra_persistence::PersistenceError>(())
+            };
+            cascade
+                .await
+                .map_err(|e| failed(format!("erasure failed on instance {id}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// The clear records of the instances in the audit files and the spool, then the subject
+    /// rows: they go last, so a call that stops before finds the instances again.
+    async fn finish(
+        &self,
+        found: &[(PersistDeploymentId, Uuid)],
+        tally: &mut ErasureTally,
+    ) -> Result<(), ErasureRefusal> {
+        use sutra_persistence::stores::{PgSubjectIndexStore, SubjectIndexStore};
+
+        if found.is_empty() {
+            return Ok(());
+        }
+        if let Some(spool) = &self.state.audit_spool {
+            let ids = found.iter().map(|(_, id)| id.to_string()).collect();
+            let done =
+                crate::audit_clear::erase_for_instances(&self.state.clear_records, spool, ids)
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": format!(
+                                    "the clear records in the audit files and spool could not be \
+                                     removed, repeat the call: {e}"
+                                ),
+                                "erasedCount": tally.erased_count(),
+                            })),
+                        )
+                    })?;
+            tally.clear_file_records += done.file_records;
+            tally.clear_files_skipped.extend(done.files_skipped);
+            tally.spool_quarantined.extend(done.spool_quarantined);
+        }
+        let subjects = PgSubjectIndexStore::new(self.pool.clone());
+        for (deployment, id) in found {
+            if let Err(e) = subjects.delete(deployment, *id).await {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("erasure failed on instance {id}: {e}")
+                    })),
+                ));
+            }
+            tally.record_erased(deployment, *id);
+        }
+        Ok(())
+    }
+
+    async fn deployments(&self) -> Result<Vec<PersistDeploymentId>, ErasureRefusal> {
+        erasure_deployments(self.state, self.pool, self.tenant, self.named).await
+    }
+
+    /// The deployments that hold finished instances, and every one the audit database lists,
+    /// whatever its owner: subject rows stay after an instance was purged, and its audit rows can
+    /// be older than any deployment still known. A named deployment is searched alone.
+    async fn finished_deployments(&self) -> Result<Vec<PersistDeploymentId>, ErasureRefusal> {
+        if self.named.is_some() {
+            return Ok(Vec::new());
+        }
+        let failed = |e: sutra_persistence::PersistenceError| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("deployment enumeration failed: {e}") })),
+            )
+        };
+        let mut deployments = PgInstanceStore::new(self.pool.clone())
+            .finished_deployments()
+            .await
+            .map_err(failed)?;
+        if let Some(audit) = self.audit {
+            deployments.extend(audit.across.listed_deployments().await.map_err(failed)?);
+        }
+        deployments.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        deployments.dedup();
+        Ok(deployments)
+    }
+}
+
+async fn subject_erase_in_rounds(
+    state: &AppState,
+    body: serde_json::Value,
+    by: &AdminActor,
+    wait: std::time::Duration,
+    between: &BetweenSearchAndErasure,
+) -> (StatusCode, Json<serde_json::Value>) {
     // Required string fields — a missing / non-string field is a 400.
     let field = |key: &str| -> Result<String, (StatusCode, Json<serde_json::Value>)> {
         body.get(key)
@@ -3908,7 +5161,8 @@ pub(crate) async fn subject_erase_response(
         .get("dryRun")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    // deploymentId is OPTIONAL — omitted ⇒ tenant-wide (every active deployment of this tenant).
+    // deploymentId is OPTIONAL — omitted ⇒ tenant-wide: every active deployment of this tenant,
+    // and every deployment that holds a finished instance.
     let scoped_deployment = body
         .get("deploymentId")
         .and_then(|v| v.as_str())
@@ -3939,230 +5193,453 @@ pub(crate) async fn subject_erase_response(
         }
     };
 
-    // The deployment set: the one explicit deployment, or every ACTIVE-or-DRAINING deployment of
-    // this tenant (keyId == the tenant label). DRAINING must be included: instances stay parked on
-    // a flipped-away deployment until it retires, and erasure has to reach them there. The live
-    // set comes from what this engine is serving (the watcher-published per-deployment index,
-    // which covers a watched directory too), unioned with the deployment archive table (the `db`
-    // source, and deployments other replicas serve).
-    let deployment_ids: Vec<String> = match &scoped_deployment {
-        Some(d) => vec![d.clone()],
-        None => {
-            let archive = PgDeploymentArchiveStore::new(pool.clone());
-            match archive.list_active_and_draining().await {
-                Ok(served) => tenant_deployments(
-                    &key_id,
-                    &state.node_indexes,
-                    served
-                        .into_iter()
-                        .map(|row| (row.archive.deployment_id, row.archive.tenant)),
-                ),
-                Err(e) => {
+    // The journal is in the SQL audit store, a database of its own. Without one there is nothing
+    // to redact here (the file store is append-only), and the response says so.
+    let audit = match own_audit(state).await {
+        Ok(audit) => audit,
+        Err(d) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": format!("nothing was erased: {}", d.message),
+                })),
+            )
+        }
+    };
+    let rounds = ErasureRounds {
+        state,
+        pool: &pool,
+        audit: audit.as_ref(),
+        wait,
+        tenant: &key_id,
+        named: scoped_deployment.as_deref(),
+        subject_name: &subject_name,
+        blind: &blind,
+        dry_run,
+    };
+    let mut tally = ErasureTally::default();
+    let outcome = rounds.run(between, &mut tally).await;
+    // Whatever the outcome, what was erased is recorded, once for each deployment.
+    let recorded =
+        record_subject_erasure(state, audit.as_ref(), by, &subject_name, &blind, &tally).await;
+    if let Err(e) = &recorded {
+        warn!(error = %e, "the SUBJECT_ERASED audit event failed");
+    }
+    if let Err(refusal) = outcome {
+        return refusal;
+    }
+    if let Err(e) = recorded {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("erasure completed but the SUBJECT_ERASED audit event failed: {e}"),
+                "erasedCount": tally.erased_count(),
+            })),
+        );
+    }
+
+    let instance_ids: Vec<String> = tally.matched.iter().map(Uuid::to_string).collect();
+    let mut answer = (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "subjectName": subject_name,
+            "tenantWide": scoped_deployment.is_none(),
+            "deploymentsScanned": tally.scanned.len(),
+            "erased": !dry_run,
+            "matched": instance_ids.len(),
+            "erasedCount": tally.erased_count(),
+            "instanceIds": instance_ids,
+            "auditRedacted": audit.is_some() && !dry_run,
+            "clearFileRecordsErased": tally.clear_file_records,
+            "reason": if audit.is_none() { Some("no SQL audit store") } else { None },
+        })),
+    );
+    tally
+        .report(&tally.matched.iter().copied().collect())
+        .write(&mut answer.1 .0);
+    if !tally.clear_files_skipped.is_empty() {
+        answer.1 .0["clearFilesSkipped"] = serde_json::json!(tally.clear_files_skipped);
+    }
+    if !tally.spool_quarantined.is_empty() {
+        answer.1 .0["spoolQuarantined"] = serde_json::json!(tally.spool_quarantined);
+    }
+    if !dry_run && state.audit_spool.is_none() && audit.is_none() {
+        answer.1 .0["auditEvent"] = NO_AUDIT_STORE.into();
+    }
+    answer
+}
+
+/// The longest `settle` of `GET /admin/audit/position`.
+const POSITION_SETTLE_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `SUTRA.ADMIN.AUDIT.NO_STORE`: the audit position was asked of an engine with no audit store.
+const ADMIN_AUDIT_NO_STORE: &str = "SUTRA.ADMIN.AUDIT.NO_STORE";
+
+/// `GET /admin/audit/position`: how far the audit records have come into each store.
+///
+/// A record comes to a store by one of two ways: over this process's spool, or, where steps hand
+/// their records over, over the table in the engine database.
+///
+/// With `settle=<ISO 8601 duration up to PT30S>`, the spool is first asked for a sync, so that
+/// records nothing waited for are covered, and then every store is waited for, both within that
+/// time: to reach the spool's number, and to have taken the rows that wait in the table.
+/// `settled: true` says that everything done before the request can be read in every store,
+/// whichever way it went; it is the only member that says so. `settled: false` says that the time
+/// ran out or the spool could not sync.
+///
+/// A store's `lastRefs` holds the references of the records it accepted last, one for each way it
+/// has accepted a record by, and is empty when it has accepted none. An observer that is sent the
+/// records waits for every one of them after a settled answer, compares each as a whole and need
+/// not know how many ways there are.
+///
+/// `durable`, `stores[].shipped` and `stores[].last` are numbers of the spool of the process that
+/// answers, and of nothing else. A record that was handed over is in none of them, so equal
+/// numbers do not say that the store has everything. `durable` is the highest record number the
+/// spool has synced. A store's `shipped` says that every record up to it whose outcome is known is
+/// stored, or was not for that store; only the interruption record of a call chain whose calls are
+/// out is left out of it.
+///
+/// `handOver` says for each store, for every replica, how many rows wait in the table (`waiting`),
+/// the id of that stream of records (`source`) and the reference of the last record the store took
+/// from it (`last`, which is also in `lastRefs`). It is absent where nothing is handed over.
+pub(crate) async fn audit_position_response(
+    state: &AppState,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let settle = match params.get("settle") {
+        None => None,
+        Some(raw) => {
+            let duration = Some(raw.as_str())
+                .filter(|r| r.starts_with('P'))
+                .and_then(|r| crate::config::parse_duration(r).ok())
+                .filter(|d| *d <= POSITION_SETTLE_MAX);
+            match duration {
+                Some(duration) => Some(duration),
+                None => {
                     return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(
-                            serde_json::json!({ "error": format!("deployment enumeration failed: {e}") }),
-                        ),
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!(
+                                "settle: '{raw}' is not an ISO 8601 duration up to PT30S"
+                            ),
+                        })),
                     )
                 }
             }
         }
     };
-
-    let subjects = PgSubjectIndexStore::new(pool.clone());
-    let instances = PgInstanceStore::new(pool.clone());
-    let aliases = PgAliasStore::new(pool.clone());
-    // The journal is in the SQL audit store, a database of its own. Without one there is nothing
-    // to redact here (the file store is append-only), and the response says so.
-    let audit = state.audit_pool.clone().map(PgAuditEventStore::new);
-    // Redaction amends rows in the audit database, so it waits until the SQL store holds
-    // everything spooled: a row still on its way would escape the redaction.
-    if let (Some(spool), Some(shipped)) = (&state.audit_spool, &state.audit_sql_shipped) {
-        let flushed = match spool.barrier().await {
-            Ok(()) => shipped
-                .ship_through(spool.durable_through(), AUDIT_CARRY_SHIP_TIMEOUT)
-                .await
-                .map_err(|d| d.message),
-            Err(e) => Err(e.to_string()),
-        };
-        if let Err(e) = flushed {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": format!("the SQL audit store is behind the spool; nothing was erased: {e}"),
-                })),
-            );
-        }
-    }
-
-    let mut all_ids: Vec<String> = Vec::new();
-    let mut erased_total = 0usize;
-    for dep_id in &deployment_ids {
-        let deployment = match sutra_persistence::DeploymentId::new(dep_id) {
-            Ok(d) => d,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(
-                        serde_json::json!({ "error": format!("invalid deploymentId '{dep_id}': {e}") }),
-                    ),
-                )
+    let Some(spool) = &state.audit_spool else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": ADMIN_AUDIT_NO_STORE,
+                "error": "this engine has no audit store",
+            })),
+        );
+    };
+    // A record that no step waited for may not be synced yet: ask for the sync first, so that
+    // `durable` covers every record appended before the request.
+    let deadline = settle.map(|timeout| tokio::time::Instant::now() + timeout);
+    let synced = match deadline {
+        None => false,
+        Some(deadline) => matches!(
+            tokio::time::timeout_at(deadline, spool.barrier()).await,
+            Ok(Ok(()))
+        ),
+    };
+    let durable = spool.durable_through();
+    let settled = match deadline {
+        None => None,
+        Some(_) if !synced => Some(false),
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let mut waits = tokio::task::JoinSet::new();
+            for shipper in &state.clear_records.shippers {
+                if let Some(hand_over) = &state.hand_over {
+                    let (hand_over, sink) = (hand_over.clone(), shipper.sink().to_string());
+                    waits.spawn(async move { hand_over.settle(&sink, left).await.is_ok() });
+                }
+                let shipper = shipper.clone();
+                waits.spawn(async move { shipper.ship_through(durable, left).await.is_ok() });
             }
-        };
-        let ids = match subjects
-            .find_instances(&deployment, &subject_name, &blind)
-            .await
-        {
-            Ok(ids) => ids,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("disclosure query failed: {e}") })),
-                )
+            let mut all = true;
+            while let Some(reached) = waits.join_next().await {
+                all &= reached.unwrap_or(false);
             }
-        };
-        all_ids.extend(ids.iter().map(Uuid::to_string));
-        if dry_run || ids.is_empty() {
-            continue;
+            Some(all)
         }
-        // Recorded media first: every object a media audit event of these instances references
-        // is deleted, and the event amended to say so. A reference that cannot be deleted fails
-        // the erasure before anything else is touched, so a re-run (once the store is declared
-        // or reachable) finishes it — the media is never left dangling behind an erased subject.
-        let mut media_amendments: std::collections::HashMap<Uuid, Vec<(i64, String)>> =
-            std::collections::HashMap::new();
-        for id in &ids {
-            let Some(audit) = &audit else {
-                break;
-            };
-            let rows = match audit.list_media_for_instance(&deployment, *id).await {
-                Ok(rows) => rows,
+    };
+    // Read after the wait, so that it names the last record the wait covered or a later one.
+    let handed = match &state.hand_over {
+        None => None,
+        Some(hand_over) => {
+            match hand_over_position(hand_over, &state.clear_records.shippers).await {
+                Ok(handed) => handed,
                 Err(e) => {
                     return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
+                        StatusCode::SERVICE_UNAVAILABLE,
                         Json(serde_json::json!({
-                            "error": format!("media lookup failed on instance {id}: {e}")
+                            "error": format!("the rows handed over could not be read: {e}"),
                         })),
                     )
                 }
-            };
-            for (row_id, payload) in rows {
-                match crate::media::erase_media(&payload, crate::media::ERASED_FOR_SUBJECT).await {
-                    Ok(amended) => media_amendments
-                        .entry(*id)
-                        .or_default()
-                        .push((row_id, amended)),
-                    Err(failures) => {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({
-                                "error": format!(
-                                    "erasure stopped on instance {id}: recorded media could not \
-                                     be deleted (nothing of this instance was erased; re-run once \
-                                     resolved)"
-                                ),
-                                "media": failures,
-                                "erasedCount": erased_total,
-                            })),
-                        )
-                    }
-                }
             }
         }
-        // Cascade — idempotent per instance; subject rows LAST so a crash before that leaves the
-        // instance still discoverable (a re-run finds + finishes it).
-        for id in &ids {
-            let cascade = async {
-                // `delete` is unconditional on `terminal_at`, which is what makes erasure reach the
-                // instances terminal retention now keeps. This matters more than it reads: since
-                // P1-2 a finished instance's variables survive in `instance_state` for the whole
-                // retention window, so erasure that only reached LIVE rows would leave a subject's
-                // data sitting in the recovery table for days after their process completed —
-                // precisely the population an erasure request is most likely to name. Retention
-                // shortens nothing and hides nothing from this path: the same
-                // `(deployment_id, instance_id)` key, the same delete.
-                instances.delete(&deployment, *id).await?;
-                aliases.delete(&deployment, *id).await?;
-                let amended = media_amendments.get(id).map(Vec::as_slice).unwrap_or(&[]);
-                if let Some(audit) = &audit {
-                    audit
-                        .redact_instance_payloads_amending(&deployment, *id, amended)
-                        .await?;
-                }
-                subjects.delete(&deployment, *id).await?;
-                Ok::<(), sutra_persistence::PersistenceError>(())
-            };
-            if let Err(e) = cascade.await {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(
-                        serde_json::json!({ "error": format!("erasure failed on instance {id}: {e}") }),
-                    ),
-                );
-            }
+    };
+    let spool_id = spool.spool_id();
+    let stores: Vec<serde_json::Value> = state
+        .clear_records
+        .shippers
+        .iter()
+        .enumerate()
+        .map(|(index, shipper)| {
+            let last = shipper.last_sent();
+            // `handed` has one entry for each store, in the same order.
+            let handed_last = handed
+                .as_ref()
+                .and_then(|entries| entries[index]["last"].as_str())
+                .map(str::to_owned);
+            let last_refs: Vec<String> = last
+                .map(|n| format!("{spool_id}:{n}"))
+                .into_iter()
+                .chain(handed_last)
+                .collect();
+            serde_json::json!({
+                "store": shipper.sink(),
+                "shipped": shipper.reached_through(),
+                "last": last,
+                "lastRefs": last_refs,
+            })
+        })
+        .collect();
+    let mut body = serde_json::json!({
+        "spoolId": spool_id,
+        "durable": durable,
+        "stores": stores,
+    });
+    if let Some(settled) = settled {
+        body["settled"] = serde_json::Value::Bool(settled);
+    }
+    if let Some(handed) = handed {
+        body["handOver"] = serde_json::Value::Array(handed);
+    }
+    (StatusCode::OK, Json(body))
+}
+
+/// The member `handOver` of the audit position: for each store, in the order of `stores`, what
+/// waits in the engine database. `None` where no row can be there; an error where rows may be
+/// there that this role cannot see.
+async fn hand_over_position(
+    hand_over: &crate::audit_hand_over::HandOverLink,
+    shippers: &[sutra_channels::ShipperProgress],
+) -> Result<Option<Vec<serde_json::Value>>, String> {
+    use sutra_persistence::stores::HandOverSight;
+    match hand_over.store.sight().await.map_err(|e| e.to_string())? {
+        HandOverSight::Empty => return Ok(None),
+        HandOverSight::Hidden => return Err(crate::audit_hand_over::HIDDEN_ROWS.to_string()),
+        HandOverSight::Seen => {}
+    }
+    let (states, backlog) = tokio::try_join!(hand_over.store.state(), hand_over.store.backlog())
+        .map_err(|e| e.to_string())?;
+    let stores = shippers.iter().map(|shipper| {
+        let sink = shipper.sink();
+        let state = states.iter().find(|state| state.sink == sink);
+        serde_json::json!({
+            "store": sink,
+            "source": state.map(|state| state.source.to_string()),
+            "waiting": backlog.get(sink).map_or(0, |waiting| waiting.rows),
+            "last": state.and_then(|state| state.last_reference.as_deref()),
+        })
+    });
+    Ok(Some(stores.collect()))
+}
+
+/// `POST /admin/audit/clear-records/erase` ([`crate::audit_clear::erase`]).
+pub(crate) async fn clear_records_erase_response(
+    state: &AppState,
+    body: serde_json::Value,
+    by: &AdminActor,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let live: Vec<String> = state
+        .deployments
+        .snapshot()
+        .iter()
+        .map(|d| d.value().to_string())
+        .collect();
+    let audit = match own_audit(state).await {
+        Ok(audit) => audit,
+        Err(d) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": format!("nothing was erased: {}", d.message),
+                })),
+            )
         }
-        erased_total += ids.len();
-        // Metadata-only SUTRA.SUBJECT_ERASED audit event — NO cleartext PII (the blind is an HMAC).
+    };
+    crate::audit_clear::erase(
+        &state.clear_records,
+        state.audit_spool.as_ref(),
+        audit.as_ref(),
+        &live,
+        &by.0,
+        &body,
+    )
+    .await
+}
+
+/// The audit store as an engine route uses it, or the answer that refuses the call.
+async fn audit_of_engines(
+    state: &AppState,
+) -> Result<OwnAudit, (StatusCode, Json<serde_json::Value>)> {
+    let refused = |status, error: String| (status, Json(serde_json::json!({ "error": error })));
+    match own_audit(state).await {
+        Ok(Some(audit)) => Ok(audit),
+        Ok(None) => Err(refused(
+            StatusCode::CONFLICT,
+            "this engine has no SQL audit store (sutra.audit.sql.url)".to_string(),
+        )),
+        Err(d) => Err(refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("nothing was changed: {}", d.message),
+        )),
+    }
+}
+
+/// Where the events of an act on an engine's rows go.
+fn audit_row_events(state: &AppState) -> Option<crate::audit_engines::AuditRowEvents> {
+    state
+        .audit_spool
+        .clone()
+        .map(|spool| crate::audit_engines::AuditRowEvents {
+            spool,
+            sinks: state
+                .clear_records
+                .shippers
+                .iter()
+                .map(|shipper| shipper.sink().to_string())
+                .collect(),
+        })
+}
+
+/// `GET /admin/audit/engines` ([`crate::audit_engines::list`]).
+pub(crate) async fn audit_engines_response(
+    state: &AppState,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match audit_of_engines(state).await {
+        Ok(audit) => {
+            crate::audit_engines::list(&audit.across, audit.owner, &audit.former, state.audit_rows)
+                .await
+        }
+        Err(answer) => answer,
+    }
+}
+
+/// `POST /admin/audit/engines/adopt` ([`crate::audit_engines::adopt_former`]).
+pub(crate) async fn audit_engines_adopt_response(
+    state: &AppState,
+    body: serde_json::Value,
+    by: &AdminActor,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match audit_of_engines(state).await {
+        Ok(audit) => {
+            crate::audit_engines::adopt_former(
+                &audit.across,
+                &audit.former,
+                state.audit_rows,
+                audit_row_events(state).as_ref(),
+                &by.0,
+                &body,
+            )
+            .await
+        }
+        Err(answer) => answer,
+    }
+}
+
+/// `POST /admin/audit/engines/remove` ([`crate::audit_engines::remove`]).
+pub(crate) async fn audit_engines_remove_response(
+    state: &AppState,
+    body: serde_json::Value,
+    by: &AdminActor,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match audit_of_engines(state).await {
+        Ok(audit) => {
+            crate::audit_engines::remove(
+                &audit.across,
+                audit.owner,
+                audit_row_events(state).as_ref(),
+                &by.0,
+                &body,
+            )
+            .await
+        }
+        Err(answer) => answer,
+    }
+}
+
+/// The metadata-only `SUTRA.SUBJECT_ERASED` events, one for each deployment with erased instances
+/// — NO cleartext PII (the blind is an HMAC). Every event is tried; the first failure is returned.
+async fn record_subject_erasure(
+    state: &AppState,
+    audit: Option<&OwnAudit>,
+    by: &AdminActor,
+    subject_name: &str,
+    blind: &str,
+    tally: &ErasureTally,
+) -> Result<(), String> {
+    use sutra_persistence::stores::AuditEventRow;
+
+    let mut outcome = Ok(());
+    // An instance erased under two deployments is counted in the first one's event only.
+    let mut counted = std::collections::BTreeSet::new();
+    for erased in tally.erased.values() {
+        let mut detail = serde_json::json!({
+            "subjectName": subject_name,
+            "blind": blind,
+            "erasedCount": erased.len(),
+            "by": by.0,
+        });
+        let first: std::collections::BTreeSet<Uuid> = erased
+            .iter()
+            .map(|(_, id)| *id)
+            .filter(|id| counted.insert(*id))
+            .collect();
+        tally.report(&first).write(&mut detail);
         // instance_id = None (a deployment-level event); NULLs are distinct in the (deployment,
         // instance, seq) unique index, so seq 0 never collides across erasures.
         let event = AuditEventRow {
-            deployment: deployment.clone(),
+            deployment: erased[0].0.clone(),
             instance_id: None,
             seq: 0,
             at: time::OffsetDateTime::now_utc(),
             event_type: "SUTRA.SUBJECT_ERASED".to_string(),
             node_id: None,
             diagnostic_code: None,
-            diagnostic_json: Some(
-                serde_json::json!({
-                    "subjectName": subject_name,
-                    "blind": blind,
-                    "erasedCount": ids.len(),
-                })
-                .to_string(),
-            ),
+            diagnostic_json: Some(detail.to_string()),
             payload_json: "{}".to_string(),
             spool_ref: None,
             attempt: None,
+            undecided: None,
+            masked_json: None,
+            redaction_off: false,
+            point: None,
+            point_key: None,
+            fields_json: None,
+            correlation_json: None,
+            trace_id: None,
         };
-        let Some(audit) = &audit else {
-            continue;
-        };
-        // Through the spool, like every audit event; directly only in a test wiring with a SQL
-        // pool and no spool.
-        let recorded = match &state.audit_spool {
-            Some(spool) => spool_engine_audit_event(spool, "sql", &event).await,
-            None => audit
-                .insert(&event)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
-        };
-        if let Err(e) = recorded {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": format!("erasure completed but the SUBJECT_ERASED audit event failed: {e}"),
-                    "erasedCount": erased_total,
-                })),
-            );
-        }
+        let store = state.audit_routes.for_admin(erased[0].0.as_str(), None);
+        let recorded = record_admin_event(
+            state.audit_spool.as_ref(),
+            audit.map(|a| &a.store),
+            store.as_deref(),
+            &event,
+        )
+        .await;
+        outcome = outcome.and(recorded.map(|_| ()));
     }
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "subjectName": subject_name,
-            "tenantWide": scoped_deployment.is_none(),
-            "deploymentsScanned": deployment_ids.len(),
-            "erased": !dry_run,
-            "matched": all_ids.len(),
-            "erasedCount": if dry_run { 0 } else { erased_total },
-            "instanceIds": all_ids,
-            "auditRedacted": audit.is_some() && !dry_run,
-            "reason": if audit.is_none() { Some("no SQL audit store") } else { None },
-        })),
-    )
+    outcome
 }
 
 /// A minimal, persistence-less [`AppState`] for in-crate tests (the admin-gate tests build
@@ -4182,8 +5659,16 @@ pub(crate) fn app_state_for_test() -> AppState {
         engine: None,
         instance_retention: crate::bridge::DEFAULT_INSTANCE_RETENTION,
         audit_pool: None,
+        audit_identity: None,
+        object_stores: Default::default(),
         audit_spool: None,
         audit_sql_shipped: None,
+        audit_resolver: None,
+        hand_over: None,
+        step_database: None,
+        audit_routes: Default::default(),
+        clear_records: Default::default(),
+        audit_rows: Default::default(),
     }
 }
 
@@ -4193,9 +5678,424 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_boot_settings_win_over_the_environment() {
+        let mut config = EngineConfig::default();
+        for var in ["SUTRA_DB_MIGRATIONS", "SUTRA_AUDIT_DB_MIGRATIONS"] {
+            assert_eq!(migration_roots(&config, var), migration_roots_from_env(var));
+        }
+
+        let tick = std::time::Duration::from_millis(7);
+        config.boot = crate::config::BootSettings {
+            migration_roots: Some(vec![PathBuf::from("given")]),
+            timer_tick: Some(tick),
+        };
+
+        for var in ["SUTRA_DB_MIGRATIONS", "SUTRA_AUDIT_DB_MIGRATIONS"] {
+            assert_eq!(migration_roots(&config, var), [PathBuf::from("given")]);
+        }
+        assert_eq!(timer_tick(&config), tick);
+    }
+
+    /// The answer of `GET /admin/audit/position` of an engine with no audit store, with and
+    /// without the admin key.
+    async fn position_of_no_store(
+        key: Option<&str>,
+        query: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+
+        let gate = crate::admin::AdminGate::from_config(&crate::config::AdminAuthConfig {
+            auth_scheme: Some("apikey".to_string()),
+            auth_key_ref: Some("position-key".to_string()),
+            ..Default::default()
+        })
+        .expect("gate");
+        let mut request = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/admin/audit/position{query}"));
+        if let Some(key) = key {
+            request = request.header("X-API-Key", key);
+        }
+        let response = crate::admin::admin_router(app_state_for_test(), gate)
+            .oneshot(request.body(axum::body::Body::empty()).expect("request"))
+            .await
+            .expect("answer");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn position_needs_admin() {
+        assert!(PLATFORM_ROUTES.contains(&("GET", "/admin/audit/position")));
+        let (status, _) = position_of_no_store(None, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = position_of_no_store(Some("wrong"), "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn position_without_a_store_is_refused() {
+        for query in ["", "?settle=PT1S"] {
+            let (status, body) = position_of_no_store(Some("position-key"), query).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "SUTRA.ADMIN.AUDIT.NO_STORE", "{body}");
+        }
+        for query in ["?settle=1", "?settle=PT31S", "?settle=soon"] {
+            let (status, body) = position_of_no_store(Some("position-key"), query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+    }
+
+    /// A test store of the audit position: keeps the numbers it accepts, refuses while told to.
+    struct PositionStore {
+        name: &'static str,
+        accepted: std::sync::Mutex<Vec<u64>>,
+        refuses: AtomicBool,
+    }
+
+    impl PositionStore {
+        fn named(name: &'static str, refuses: bool) -> Arc<PositionStore> {
+            Arc::new(PositionStore {
+                name,
+                accepted: Default::default(),
+                refuses: AtomicBool::new(refuses),
+            })
+        }
+
+        fn accepted(&self) -> Vec<u64> {
+            self.accepted.lock().expect("accepted").clone()
+        }
+    }
+
+    impl sutra_channels::AuditSink for PositionStore {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn ship<'a>(
+            &'a self,
+            _spool_id: &'a str,
+            records: &'a [sutra_channels::SpoolRecord],
+        ) -> sutra_channels::BoxFuture<'a, Result<(), sutra_channels::Diagnostic>> {
+            let result = if self.refuses.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(sutra_channels::Diagnostic::error(
+                    sutra_channels::AUDIT_SINK_WRITE_FAILED,
+                    "refused",
+                ))
+            } else {
+                let mut accepted = self.accepted.lock().expect("accepted");
+                accepted.extend(records.iter().map(|r| r.n));
+                Ok(())
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    /// A spool that syncs only when asked to, its shippers, and the state that answers for them.
+    struct Positioned {
+        dir: std::path::PathBuf,
+        spool: sutra_channels::AuditSpool,
+        shippers: Vec<sutra_channels::ShipperHandle>,
+        state: AppState,
+    }
+
+    impl Positioned {
+        fn open(
+            stores: &[Arc<PositionStore>],
+            faults: Option<Arc<sutra_channels::audit_spool::SpoolFaultInjector>>,
+        ) -> Positioned {
+            let dir = std::env::temp_dir().join(format!("sutra-position-{}", uuid::Uuid::new_v4()));
+            let spool = sutra_channels::AuditSpool::open_with_faults(
+                sutra_channels::AuditSpoolConfig {
+                    dir: dir.clone(),
+                    sync_linger: std::time::Duration::from_secs(10),
+                    sinks: stores.iter().map(|s| s.name.to_string()).collect(),
+                    ..Default::default()
+                },
+                faults,
+            )
+            .expect("spool opens");
+            let shippers: Vec<_> = stores
+                .iter()
+                .map(|store| {
+                    sutra_channels::spawn_audit_shipper(
+                        &tokio::runtime::Handle::current(),
+                        &spool,
+                        Arc::clone(store) as Arc<dyn sutra_channels::AuditSink>,
+                        sutra_channels::ShipperConfig {
+                            batch_linger: std::time::Duration::ZERO,
+                            backoff_max: std::time::Duration::from_millis(200),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            let mut state = app_state_for_test();
+            state.audit_spool = Some(spool.sender());
+            state.clear_records.shippers = shippers.iter().map(|s| s.progress()).collect();
+            Positioned {
+                dir,
+                spool,
+                shippers,
+                state,
+            }
+        }
+
+        fn append(
+            &self,
+            sink: &str,
+            event_type: &str,
+            attempt: Option<&sutra_channels::AuditAttempt>,
+        ) {
+            self.spool.sender().append(sutra_channels::AuditEvent {
+                sink: sink.to_string(),
+                deployment_id: "deployment".to_string(),
+                instance_id: "instance".to_string(),
+                event_type: event_type.to_string(),
+                payload_json: "{}".to_string(),
+                attempt: attempt.cloned(),
+                ..Default::default()
+            });
+        }
+
+        async fn position(&self, settle: &str) -> serde_json::Value {
+            let params = HashMap::from([("settle".to_string(), settle.to_string())]);
+            let (status, Json(body)) = audit_position_response(&self.state, &params).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+
+        async fn close(self) {
+            for shipper in self.shippers {
+                shipper.shutdown(std::time::Duration::from_secs(1)).await;
+            }
+            self.spool.shutdown().expect("spool closes");
+            let _ = std::fs::remove_dir_all(self.dir);
+        }
+    }
+
+    /// `lastRefs` of one store: the reference of record `n` of the answer's spool.
+    fn assert_last_ref(body: &serde_json::Value, store: usize, n: u64) {
+        let spool_id = body["spoolId"].as_str().expect("the spool id");
+        assert_eq!(
+            body["stores"][store]["lastRefs"],
+            serde_json::json!([format!("{spool_id}:{n}")]),
+            "{body}"
+        );
+    }
+
+    fn assert_no_last_ref(body: &serde_json::Value, store: usize) {
+        assert_eq!(
+            body["stores"][store]["lastRefs"],
+            serde_json::json!([]),
+            "{body}"
+        );
+    }
+
+    fn position_attempt(base: u32) -> sutra_channels::AuditAttempt {
+        sutra_channels::AuditAttempt {
+            id: uuid::Uuid::new_v4().to_string(),
+            base,
+            at: "2027-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settled_position_covers_what_was_not_synced() {
+        let store = PositionStore::named("jsonl", false);
+        let positioned = Positioned::open(&[Arc::clone(&store)], None);
+        let attempt = position_attempt(0);
+        let tracker = sutra_channels::AuditAttemptTracker::new();
+        tracker.register("deployment", "instance", &attempt);
+        positioned.append("jsonl", "NODE_LEFT", None);
+        positioned.append("jsonl", "NODE_LEFT", Some(&attempt));
+        tracker.settle(&positioned.spool.sender(), true);
+
+        let body = positioned.position("PT5S").await;
+        assert_eq!(body["settled"], true, "{body}");
+        assert_eq!(body["durable"], 3, "{body}");
+        assert_eq!(body["stores"][0]["shipped"], 3, "{body}");
+        assert_eq!(body["stores"][0]["last"], 2, "{body}");
+        assert_last_ref(&body, 0, 2);
+        assert_eq!(store.accepted(), vec![1, 2]);
+        positioned.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settled_position_does_not_wait_for_a_chain_in_flight() {
+        let store = PositionStore::named("jsonl", false);
+        let positioned = Positioned::open(&[Arc::clone(&store)], None);
+        let interruption = position_attempt(sutra_channels::audit_attempts::INTERRUPTION_BASE);
+        positioned.append("jsonl", "SUTRA.INSTANCE_INTERRUPTED", Some(&interruption));
+        positioned.append("jsonl", "NODE_LEFT", None);
+
+        let body = positioned.position("PT5S").await;
+        assert_eq!(body["settled"], true, "{body}");
+        assert_eq!(body["stores"][0]["shipped"], 2, "{body}");
+        assert_eq!(body["durable"], 2, "{body}");
+        assert_eq!(store.accepted(), vec![2]);
+        assert_last_ref(&body, 0, 2);
+        assert_eq!(positioned.shippers[0].shipped_through(), 0);
+        positioned.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_position_whose_spool_cannot_sync_is_not_settled() {
+        let faults = Arc::new(sutra_channels::audit_spool::SpoolFaultInjector::default());
+        let store = PositionStore::named("jsonl", false);
+        let positioned = Positioned::open(&[store], Some(Arc::clone(&faults)));
+        faults.fail_next_syncs(u64::MAX);
+        positioned.append("jsonl", "NODE_LEFT", None);
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            positioned.position("PT1S"),
+        )
+        .await
+        .expect("an answer within 3 s");
+        assert_eq!(body["settled"], false, "{body}");
+        assert_no_last_ref(&body, 0);
+        faults.fail_next_syncs(0);
+        positioned.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_position_waits_for_a_running_step() {
+        let store = PositionStore::named("jsonl", false);
+        let positioned = Positioned::open(&[Arc::clone(&store)], None);
+        let attempt = position_attempt(0);
+        let tracker = sutra_channels::AuditAttemptTracker::new();
+        tracker.register("deployment", "instance", &attempt);
+        positioned.append("jsonl", "NODE_LEFT", Some(&attempt));
+
+        let body = positioned.position("PT1S").await;
+        assert_eq!(body["settled"], false, "{body}");
+        assert_no_last_ref(&body, 0);
+
+        tracker.settle(&positioned.spool.sender(), true);
+        let body = positioned.position("PT5S").await;
+        assert_eq!(body["settled"], true, "{body}");
+        assert_last_ref(&body, 0, 1);
+        assert_eq!(store.accepted(), vec![1]);
+        positioned.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settled_position_covers_every_store() {
+        let sql = PositionStore::named("sql", false);
+        let files = PositionStore::named("jsonl", true);
+        let positioned = Positioned::open(&[Arc::clone(&sql), Arc::clone(&files)], None);
+        positioned.append("sql", "NODE_LEFT", None);
+        positioned.append("jsonl", "NODE_LEFT", None);
+
+        let body = positioned.position("PT1S").await;
+        assert_eq!(body["settled"], false, "{body}");
+        let durable = body["durable"].as_u64().expect("durable");
+        assert_eq!(body["stores"][0]["shipped"], durable, "{body}");
+        assert!(
+            body["stores"][1]["shipped"].as_u64().expect("shipped") < durable,
+            "{body}"
+        );
+        assert_last_ref(&body, 0, 1);
+        assert_no_last_ref(&body, 1);
+
+        files
+            .refuses
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let body = positioned.position("PT30S").await;
+        assert_eq!(body["settled"], true, "{body}");
+        assert_eq!(body["stores"][0]["last"], 1, "{body}");
+        assert_eq!(body["stores"][1]["last"], 2, "{body}");
+        assert_last_ref(&body, 0, 1);
+        assert_last_ref(&body, 1, 2);
+        positioned.close().await;
+    }
+
+    #[test]
+    fn history_shows_the_point_members() {
+        let mut record = AuditEventRecord {
+            id: 1,
+            seq: 14,
+            ordinal: Some(3),
+            at: time::OffsetDateTime::UNIX_EPOCH,
+            event_type: "POINT".into(),
+            node_id: Some("LogReply".into()),
+            diagnostic_code: None,
+            diagnostic_json: None,
+            payload_json: "{}".into(),
+            attempt: None,
+            undecided: None,
+            masked_json: None,
+            redaction_off: false,
+            clear_erased_at: None,
+            point: Some("in.partner.reply".into()),
+            point_key: Some("A-17".into()),
+            fields_json: Some(r#"{"orderRef":"A-17"}"#.into()),
+            correlation_json: Some(r#"{"OrderRef":"A-17"}"#.into()),
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+        };
+        let event = audit_event_json(&record);
+        assert_eq!(event["point"], "in.partner.reply");
+        assert_eq!(event["key"], "A-17");
+        assert_eq!(event["fields"], serde_json::json!({ "orderRef": "A-17" }));
+        assert_eq!(
+            event["correlation"],
+            serde_json::json!({ "OrderRef": "A-17" })
+        );
+        assert_eq!(event["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+
+        record.point = None;
+        record.event_type = "NODE_LEFT".into();
+        let event = audit_event_json(&record);
+        for member in ["point", "key", "fields", "correlation", "traceId"] {
+            assert!(event.get(member).is_none(), "{member}: {event}");
+        }
+    }
+
     /// Drift gate: the committed `openapi/platform.yaml` path set must EXACTLY match
     /// the canonical [`PLATFORM_ROUTES`] table — no missing, no extra. Adding a platform route
     /// without documenting it (or vice-versa) fails here.
+    #[tokio::test]
+    async fn the_engine_routes_have_the_admin_gate() {
+        use tower::ServiceExt;
+
+        let gate = crate::admin::AdminGate::from_config(&crate::config::AdminAuthConfig {
+            auth_scheme: Some("apikey".to_string()),
+            auth_key_ref: Some("engine-routes-key".to_string()),
+            ..Default::default()
+        })
+        .expect("gate");
+        for (method, path) in [
+            ("GET", "/admin/audit/engines"),
+            ("POST", "/admin/audit/engines/adopt"),
+            ("POST", "/admin/audit/engines/remove"),
+        ] {
+            assert!(PLATFORM_ROUTES.contains(&(method, path)), "{path}");
+            // With the key the handler answers: this engine has no SQL audit store.
+            for (key, expected) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some("engine-routes-key"), StatusCode::CONFLICT),
+            ] {
+                let mut request = axum::http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("Content-Type", "application/json");
+                if let Some(key) = key {
+                    request = request.header("X-API-Key", key);
+                }
+                let request = request.body(axum::body::Body::from("{}")).expect("request");
+                let response = crate::admin::admin_router(app_state_for_test(), gate.clone())
+                    .oneshot(request)
+                    .await
+                    .expect("answer");
+                assert_eq!(response.status(), expected, "{method} {path}");
+            }
+        }
+    }
+
     #[test]
     fn openapi_platform_spec_matches_the_route_table() {
         let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4373,6 +6273,27 @@ mod tests {
     }
 
     #[test]
+    fn inspect_projection_lists_a_completed_node_once() {
+        // A process with a compensation boundary stores an entry for each repeated completion.
+        let snapshot = InstanceSnapshot::of_suspended(
+            "pay",
+            "dep-0123456789abcdef01234567",
+            names(&["S", "book", "S", "undoBook", "book"]),
+            BTreeMap::new(),
+            names(&["W"]),
+            "",
+            0,
+        );
+
+        let body = inspect_projection(Uuid::nil(), &snapshot);
+
+        assert_eq!(
+            body["completedNodes"],
+            serde_json::json!(["S", "book", "undoBook"])
+        );
+    }
+
+    #[test]
     fn inspect_projection_shows_all_when_nothing_is_sensitive() {
         let snapshot = InstanceSnapshot::of_suspended(
             "pay",
@@ -4479,8 +6400,40 @@ mod tests {
             diagnostic_code: Some("SUTRA.RUNTIME.TASK.UNCAUGHT".to_owned()),
             diagnostic_json: Some("{\"message\":\"boom\"}".to_owned()),
             payload_json: "{\"amount\":42}".to_owned(),
+            attempt: None,
+            undecided: None,
+            masked_json: None,
+            redaction_off: false,
+            clear_erased_at: None,
+            point: None,
+            point_key: None,
+            fields_json: None,
+            correlation_json: None,
+            trace_id: None,
         };
         let body = audit_event_json(&record);
+        assert!(body.get("attempt").is_none() && body.get("undecided").is_none());
+        assert!(body.get("masked").is_none() && body.get("redactionOff").is_none());
+        let mut passed = record.clone();
+        passed.redaction_off = true;
+        passed.attempt = Some(sutra_persistence::stores::AuditRowAttempt {
+            id: "a-1".to_owned(),
+            base: 2,
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        });
+        passed.undecided = Some("behind".to_owned());
+        passed.masked_json = Some(r#"[{"in":"payload","code":"C"}]"#.to_owned());
+        let marked = audit_event_json(&passed);
+        assert_eq!(
+            marked["masked"],
+            serde_json::json!([{"in": "payload", "code": "C"}])
+        );
+        assert_eq!(
+            marked["attempt"],
+            serde_json::json!({"id": "a-1", "base": 2, "at": "1970-01-01T00:00:00Z"})
+        );
+        assert_eq!(marked["undecided"], "behind");
+        assert_eq!(marked["redactionOff"], true);
         assert_eq!(body["seq"], serde_json::json!(3));
         assert_eq!(body["eventType"], serde_json::json!("NODE_LEFT"));
         assert_eq!(body["nodeId"], serde_json::json!("Approve"));
@@ -4511,6 +6464,16 @@ mod tests {
             diagnostic_code: None,
             diagnostic_json: None,
             payload_json: "{}".to_owned(),
+            attempt: None,
+            undecided: None,
+            masked_json: None,
+            redaction_off: false,
+            clear_erased_at: None,
+            point: None,
+            point_key: None,
+            fields_json: None,
+            correlation_json: None,
+            trace_id: None,
         };
         let body = audit_event_json(&record);
         assert_eq!(body["payload"], serde_json::json!({}));
@@ -4623,6 +6586,7 @@ mod tests {
             // The journal tests that predate the separate audit database keep both on one
             // database; the audit-database tests below give it a database of its own.
             let audit_pool = audit_sql.then(|| pool.clone());
+            let pool_of_engine = pool.clone();
             AppState {
                 ready: Arc::new(AtomicBool::new(true)),
                 deployments: LiveDeploymentSet::new(vec![
@@ -4636,9 +6600,19 @@ mod tests {
                 key_provider: None,
                 engine: None,
                 instance_retention: retention,
+                audit_identity: audit_pool.clone().map(|audit| {
+                    crate::audit_owner::AuditIdentity::new(pool_of_engine.clone(), audit)
+                }),
                 audit_pool,
+                object_stores: Default::default(),
                 audit_spool: None,
                 audit_sql_shipped: None,
+                audit_resolver: None,
+                hand_over: None,
+                step_database: None,
+                audit_routes: Default::default(),
+                clear_records: Default::default(),
+                audit_rows: Default::default(),
             }
         }
 
@@ -4711,6 +6685,25 @@ mod tests {
                 == 1
         }
 
+        /// The owner of the engine whose engine database is `engine`.
+        async fn owner_in(engine: &PgPool, audit: &PgPool) -> AuditOwner {
+            AuditIdentity::new(engine.clone(), audit.clone())
+                .owner()
+                .await
+                .expect("owner")
+        }
+
+        /// The audit store of the engine that a state made by [`set_audit`] stands for.
+        async fn own_store(audit: &PgPool) -> PgAuditEventStore {
+            PgAuditEventStore::new(audit.clone(), owner_in(audit, audit).await)
+        }
+
+        /// Give `state` the audit database `audit`, which also names its engine.
+        fn set_audit(state: &mut AppState, audit: &PgPool) {
+            state.audit_identity = Some(AuditIdentity::new(audit.clone(), audit.clone()));
+            state.audit_pool = Some(audit.clone());
+        }
+
         /// The engine database gets every family but audit.
         #[ignore = "docker"]
         #[tokio::test]
@@ -4772,7 +6765,7 @@ mod tests {
             let id = park(&pool).await;
             audit_event(&audit, id, 1, "INSTANCE_STARTED", "{}".to_owned()).await;
             let mut state = state_with(pool, std::time::Duration::from_secs(3600), false);
-            state.audit_pool = Some(audit);
+            set_audit(&mut state, &audit);
             let body =
                 body_of(instance_history_response(&state, &id.to_string(), &HashMap::new()).await)
                     .await;
@@ -4817,13 +6810,34 @@ mod tests {
                 payload_json: "{}".to_owned(),
                 spool_ref: None,
                 attempt: None,
+                undecided: None,
+                masked_json: None,
+                redaction_off: false,
+                point: None,
+                point_key: None,
+                fields_json: None,
+                correlation_json: None,
+                trace_id: None,
             };
-            let carried =
-                carry_migrated_journal(Some(&audit), None, None, &dep(), &target, id, &event)
-                    .await
-                    .expect("carry");
+            let carried = carry_migrated_journal(
+                Some((&audit, owner_in(&audit, &audit).await)),
+                None,
+                None,
+                None,
+                &dep(),
+                &target,
+                id,
+            )
+            .await
+            .expect("carry");
             assert_eq!(carried, 2);
-            let moved = PgAuditEventStore::new(audit.clone())
+            let store = own_store(&audit).await;
+            assert_eq!(
+                record_admin_event(None, Some(&store), None, &event).await,
+                Ok(true)
+            );
+            let moved = own_store(&audit)
+                .await
                 .list_for_instance(&target, id, 0, 100)
                 .await
                 .unwrap();
@@ -4839,16 +6853,22 @@ mod tests {
                 "nothing left under the source"
             );
             assert_eq!(
-                carry_migrated_journal(None, None, None, &dep(), &target, id, &event)
+                carry_migrated_journal(None, None, None, None, &dep(), &target, id)
                     .await
                     .unwrap(),
                 0,
                 "no SQL audit store, no journal to carry"
             );
+            assert_eq!(
+                record_admin_event(None, None, None, &event).await,
+                Ok(false),
+                "no audit store, nothing to record in"
+            );
         }
 
         async fn aged_audit_event(pool: &PgPool, id: Uuid, seq: i32, payload: String, age_s: i64) {
-            PgAuditEventStore::new(pool.clone())
+            own_store(pool)
+                .await
                 .insert(&AuditEventRow {
                     deployment: dep(),
                     instance_id: Some(id),
@@ -4861,6 +6881,14 @@ mod tests {
                     payload_json: payload,
                     spool_ref: None,
                     attempt: None,
+                    undecided: None,
+                    masked_json: None,
+                    redaction_off: false,
+                    point: None,
+                    point_key: None,
+                    fields_json: None,
+                    correlation_json: None,
+                    trace_id: None,
                 })
                 .await
                 .expect("audit insert");
@@ -4871,7 +6899,7 @@ mod tests {
             retention: Option<std::time::Duration>,
         ) -> Option<crate::sweeper::AuditRetentionSweeper> {
             crate::sweeper::AuditRetentionSweeper::new(
-                audit.clone(),
+                crate::audit_owner::AuditIdentity::new(audit.clone(), audit.clone()),
                 LiveDeploymentSet::new(vec![
                     sutra_executor::DeploymentId::of(DEP).expect("deployment id")
                 ]),
@@ -4946,7 +6974,7 @@ mod tests {
             let provider = Arc::new(sutra_crypto::HkdfKeyProvider::new(b"erasure-audit-db"));
             let mut state = state_with(pool.clone(), std::time::Duration::from_secs(3600), false);
             state.key_provider = Some(provider.clone() as Arc<dyn KeyProvider + Send + Sync>);
-            state.audit_pool = Some(audit.clone());
+            set_audit(&mut state, &audit);
             let id = park(&pool).await;
             let blind = provider.blind_index_key("acme").unwrap().blind("caller-9");
             PgSubjectIndexStore::new(pool.clone())
@@ -4963,7 +6991,8 @@ mod tests {
             .await;
             let body = serde_json::json!({"keyId": "acme", "subjectName": "caller",
                 "value": "caller-9", "deploymentId": DEP});
-            let (status, Json(answer)) = subject_erase_response(&state, body).await;
+            let (status, Json(answer)) =
+                subject_erase_response(&state, body, &AdminActor::anonymous()).await;
             assert_eq!(status, StatusCode::OK, "{answer}");
             assert_eq!(answer["auditRedacted"], true);
             assert_eq!(payloads(&audit, id).await, vec![serde_json::json!({})]);
@@ -4978,7 +7007,8 @@ mod tests {
             state.audit_pool = None;
             let body = serde_json::json!({"keyId": "acme", "subjectName": "caller",
                 "value": "caller-10", "deploymentId": DEP});
-            let (status, Json(answer)) = subject_erase_response(&state, body).await;
+            let (status, Json(answer)) =
+                subject_erase_response(&state, body, &AdminActor::anonymous()).await;
             assert_eq!(status, StatusCode::OK, "{answer}");
             assert_eq!(answer["erasedCount"], 1);
             assert_eq!(answer["auditRedacted"], false);
@@ -4991,9 +7021,13 @@ mod tests {
 
         /// Persist a parked instance carrying one `@sensitive` variable, and return its id.
         async fn park(pool: &PgPool) -> Uuid {
+            park_as(pool, "pay").await
+        }
+
+        async fn park_as(pool: &PgPool, process: &str) -> Uuid {
             let id = Uuid::new_v4();
             let snapshot = InstanceSnapshot::of_suspended(
-                "pay",
+                process,
                 DEP,
                 vec!["S".to_owned()],
                 [
@@ -5018,6 +7052,139 @@ mod tests {
                 .await
                 .expect("persist");
             id
+        }
+
+        /// The routes of a deployment with an audited process `pay` and a process `quiet`
+        /// that is not.
+        fn audited_routes() -> crate::admin_audit::AuditRoutes {
+            let bpmn = |id: &str, extension: &str| {
+                format!(
+                    r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0">
+  <bpmn:process id="{id}">
+    <bpmn:extensionElements>{extension}</bpmn:extensionElements>
+    <bpmn:startEvent id="S"/>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f" sourceRef="S" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#
+                )
+            };
+            let modules: Vec<_> = [bpmn("pay", "<q:audit/>"), bpmn("quiet", "")]
+                .iter()
+                .map(|text| {
+                    Arc::new(
+                        sutra_bpmn::BpmnModelLoader::new()
+                            .load(text.as_bytes())
+                            .expect("BPMN loads"),
+                    )
+                })
+                .collect();
+            let index: crate::migrate::SharedNodeIndex = Default::default();
+            index.write().expect("index lock").insert(
+                DEP.to_owned(),
+                Arc::new(crate::migrate::DeploymentNodeIndex::of_modules(&modules)),
+            );
+            crate::admin_audit::AuditRoutes::new(index, None)
+        }
+
+        /// While the spool cannot take its event, an audited instance is not cancelled; one
+        /// whose process is not audited is.
+        #[ignore = "docker"]
+        #[tokio::test]
+        async fn a_cancel_is_refused_while_the_spool_is_down() {
+            use sutra_channels::audit_spool::{AuditSpool, AuditSpoolConfig, SpoolFaultInjector};
+
+            let pool = fresh_pool().await;
+            let instances = PgInstanceStore::new(pool.clone());
+            for how in ["failing", "full", "stopped"] {
+                let dir =
+                    std::env::temp_dir().join(format!("sutra-cancel-{how}-{}", Uuid::new_v4()));
+                let faults = Arc::new(SpoolFaultInjector::default());
+                let mut config = AuditSpoolConfig {
+                    dir: dir.clone(),
+                    sync_linger: std::time::Duration::ZERO,
+                    sinks: ["jsonl".to_string()].into_iter().collect(),
+                    ..AuditSpoolConfig::default()
+                };
+                if how == "full" {
+                    config.max_bytes = 1;
+                }
+                let spool = AuditSpool::open_with_faults(config, Some(Arc::clone(&faults)))
+                    .expect("spool opens");
+                let sender = spool.sender();
+                let mut spool = Some(spool);
+                match how {
+                    "failing" => faults.fail_next_syncs(u64::MAX),
+                    // The first batch puts the spool over its limit: later ones are refused.
+                    "full" => {
+                        sender.append(sutra_channels::AuditEvent {
+                            sink: "jsonl".to_owned(),
+                            event_type: "NODE_LEFT".to_owned(),
+                            payload_json: "{}".to_owned(),
+                            ..Default::default()
+                        });
+                        let _ = sender.barrier_once(std::time::Duration::from_secs(5)).await;
+                    }
+                    _ => spool.take().expect("open").shutdown().expect("shutdown"),
+                }
+                let mut state =
+                    state_with(pool.clone(), std::time::Duration::from_secs(3600), false);
+                state.audit_spool = Some(sender);
+                state.audit_routes = audited_routes();
+
+                let id = park(&pool).await;
+                let before = instances
+                    .load(&dep(), id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .serialised;
+                let started = std::time::Instant::now();
+                let response = instance_cancel_response(
+                    &state,
+                    &id.to_string(),
+                    &AdminActor::anonymous(),
+                    "admin",
+                )
+                .await;
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(1),
+                    "{how}: {:?}",
+                    started.elapsed()
+                );
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{how}");
+                let body = body_of(response).await;
+                assert_eq!(
+                    body["code"],
+                    sutra_channels::audit_spool::AUDIT_SPOOL_SYNC_FAILED,
+                    "{how}: {body}"
+                );
+                assert_eq!(
+                    instances
+                        .load(&dep(), id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .serialised,
+                    before,
+                    "{how}: the instance is unchanged"
+                );
+
+                let quiet = park_as(&pool, "quiet").await;
+                let response = instance_cancel_response(
+                    &state,
+                    &quiet.to_string(),
+                    &AdminActor::anonymous(),
+                    "admin",
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK, "{how}");
+                faults.fail_next_syncs(0);
+                drop(spool);
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
 
         async fn body_of(response: axum::response::Response) -> serde_json::Value {
@@ -5184,7 +7351,13 @@ mod tests {
             let state = state_with(pool.clone(), std::time::Duration::from_secs(3600), false);
             let id = park(&pool).await;
 
-            let response = instance_cancel_response(&state, &id.to_string()).await;
+            let response = instance_cancel_response(
+                &state,
+                &id.to_string(),
+                &AdminActor::anonymous(),
+                "admin",
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::OK);
             let body = body_of(response).await;
             assert_eq!(body["status"], serde_json::json!("CANCELLED"));
@@ -5199,7 +7372,13 @@ mod tests {
             assert_eq!(body["status"], serde_json::json!(STATUS_TERMINATED));
 
             // A repeat cancel must NOT re-stamp it.
-            let response = instance_cancel_response(&state, &id.to_string()).await;
+            let response = instance_cancel_response(
+                &state,
+                &id.to_string(),
+                &AdminActor::anonymous(),
+                "admin",
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let body = body_of(response).await;
             assert_eq!(body["status"], serde_json::json!(STATUS_TERMINATED));
@@ -5213,7 +7392,16 @@ mod tests {
             let state = state_with(pool.clone(), std::time::Duration::ZERO, false);
             let id = park(&pool).await;
 
-            let body = body_of(instance_cancel_response(&state, &id.to_string()).await).await;
+            let body = body_of(
+                instance_cancel_response(
+                    &state,
+                    &id.to_string(),
+                    &AdminActor::anonymous(),
+                    "admin",
+                )
+                .await,
+            )
+            .await;
             assert_eq!(body["retained"], serde_json::json!(false));
             assert_eq!(body["persistedStatus"], serde_json::Value::Null);
 
@@ -5260,7 +7448,13 @@ mod tests {
                     .expect("trigger");
             }
 
-            let response = instance_cancel_response(&state, &id.to_string()).await;
+            let response = instance_cancel_response(
+                &state,
+                &id.to_string(),
+                &AdminActor::anonymous(),
+                "admin",
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
             let waiting = waits
@@ -5285,7 +7479,7 @@ mod tests {
             let pool = fresh_pool().await;
             let state = state_with(pool.clone(), std::time::Duration::from_secs(3600), true);
             let id = park(&pool).await;
-            let audit = PgAuditEventStore::new(pool.clone());
+            let audit = own_store(&pool).await;
             for seq in 1..=5 {
                 audit
                     .insert(&AuditEventRow {
@@ -5300,6 +7494,14 @@ mod tests {
                         payload_json: format!("{{\"step\":{seq}}}"),
                         spool_ref: None,
                         attempt: None,
+                        undecided: None,
+                        masked_json: None,
+                        redaction_off: false,
+                        point: None,
+                        point_key: None,
+                        fields_json: None,
+                        correlation_json: None,
+                        trace_id: None,
                     })
                     .await
                     .expect("audit insert");
@@ -5395,7 +7597,8 @@ mod tests {
             let pool = fresh_pool().await;
             let state = state_with(pool.clone(), std::time::Duration::from_secs(3600), true);
             let id = park(&pool).await;
-            PgAuditEventStore::new(pool.clone())
+            own_store(&pool)
+                .await
                 .insert(&AuditEventRow {
                     deployment: dep(),
                     instance_id: Some(id),
@@ -5408,6 +7611,14 @@ mod tests {
                     payload_json: "{}".to_owned(),
                     spool_ref: None,
                     attempt: None,
+                    undecided: None,
+                    masked_json: None,
+                    redaction_off: false,
+                    point: None,
+                    point_key: None,
+                    fields_json: None,
+                    correlation_json: None,
+                    trace_id: None,
                 })
                 .await
                 .expect("audit insert");
@@ -5445,9 +7656,10 @@ mod tests {
 
         // ---- recorded media: erasure and retention delete it -----------------------------
 
-        /// Register an in-memory store over `bucket` (unique per test: the registry is
-        /// process-wide) holding one recording, and return the store with its reference.
+        /// Register in `stores` an in-memory store over `bucket` holding one recording, and
+        /// return the store with its reference.
         async fn recording(
+            stores: &sutra_objectstore::ObjectStores,
             bucket: &str,
         ) -> (sutra_objectstore::MemoryObjectStore, serde_json::Value) {
             use sutra_objectstore::ObjectStore;
@@ -5455,7 +7667,7 @@ mod tests {
                 sutra_objectstore::StoreLocation::parse(&format!("memory://{bucket}/calls"))
                     .unwrap();
             let raw = sutra_objectstore::MemoryObjectStore::new(location.clone());
-            sutra_objectstore::registry::register(sutra_objectstore::NamedStore::new(
+            stores.register(sutra_objectstore::NamedStore::new(
                 bucket,
                 Arc::new(raw.clone()),
                 location,
@@ -5491,9 +7703,10 @@ mod tests {
         }
 
         /// Store one recording in `bucket` on a real S3-compatible store and register that
-        /// bucket in the process-wide registry signing with `registered_secret` (a wrong secret
+        /// bucket in `stores` signing with `registered_secret` (a wrong secret
         /// makes the store refuse the delete). Returns the uploading store and the reference.
         async fn s3_recording(
+            stores: &sutra_objectstore::ObjectStores,
             minio: &sutra_testkit::minio::MinioContainer,
             bucket: &str,
             registered_secret: &str,
@@ -5510,7 +7723,7 @@ mod tests {
                 .put("c1.wav", b"RIFF-recording".to_vec(), "audio/wav")
                 .await
                 .unwrap();
-            sutra_objectstore::registry::register(
+            stores.register(
                 sutra_objectstore::NamedStore::open(&s3_settings(minio, bucket, registered_secret))
                     .unwrap(),
             );
@@ -5520,7 +7733,8 @@ mod tests {
         }
 
         async fn audit_event(pool: &PgPool, id: Uuid, seq: i32, event_type: &str, payload: String) {
-            PgAuditEventStore::new(pool.clone())
+            own_store(pool)
+                .await
                 .insert(&AuditEventRow {
                     deployment: dep(),
                     instance_id: Some(id),
@@ -5533,13 +7747,22 @@ mod tests {
                     payload_json: payload,
                     spool_ref: None,
                     attempt: None,
+                    undecided: None,
+                    masked_json: None,
+                    redaction_off: false,
+                    point: None,
+                    point_key: None,
+                    fields_json: None,
+                    correlation_json: None,
+                    trace_id: None,
                 })
                 .await
                 .expect("audit insert");
         }
 
         async fn payloads(pool: &PgPool, id: Uuid) -> Vec<serde_json::Value> {
-            PgAuditEventStore::new(pool.clone())
+            own_store(pool)
+                .await
                 .list_for_instance(&dep(), id, 0, 100)
                 .await
                 .unwrap()
@@ -5565,7 +7788,7 @@ mod tests {
                 .record(&dep(), id, "caller", &blind)
                 .await
                 .unwrap();
-            let (raw, reference) = recording("erasure-media-it").await;
+            let (raw, reference) = recording(&state.object_stores, "erasure-media-it").await;
             audit_event(
                 &pool,
                 id,
@@ -5585,7 +7808,8 @@ mod tests {
 
             let body = serde_json::json!({"keyId": "acme", "subjectName": "caller",
                 "value": "caller-7", "deploymentId": DEP});
-            let (status, Json(answer)) = subject_erase_response(&state, body).await;
+            let (status, Json(answer)) =
+                subject_erase_response(&state, body, &AdminActor::anonymous()).await;
             assert_eq!(status, StatusCode::OK, "{answer}");
             assert_eq!(answer["erasedCount"], 1);
             assert!(raw.keys().is_empty(), "the recording is deleted");
@@ -5631,7 +7855,8 @@ mod tests {
             .await;
             let body = serde_json::json!({"keyId": "acme", "subjectName": "caller",
                 "value": "caller-8", "deploymentId": DEP});
-            let (status, Json(answer)) = subject_erase_response(&state, body).await;
+            let (status, Json(answer)) =
+                subject_erase_response(&state, body, &AdminActor::anonymous()).await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             assert!(answer["media"][0]
                 .as_str()
@@ -5663,7 +7888,8 @@ mod tests {
                     store.mark_terminal(&dep(), id, &terminal).await.unwrap();
                 }
             };
-            let (raw, reference) = recording("retention-media-it").await;
+            let stores = sutra_objectstore::ObjectStores::default();
+            let (raw, reference) = recording(&stores, "retention-media-it").await;
             let media = serde_json::json!({"media": [reference.clone()]}).to_string();
             // A retained terminal instance with a recording.
             let retained = park(&pool).await;
@@ -5671,7 +7897,7 @@ mod tests {
             finish(retained).await;
             // An instance deleted at terminal (`retention: PT0S`): no row, a completion event.
             let deleted = Uuid::new_v4();
-            let (raw_b, reference_b) = recording("retention-media-it-b").await;
+            let (raw_b, reference_b) = recording(&stores, "retention-media-it-b").await;
             audit_event(
                 &pool,
                 deleted,
@@ -5700,7 +7926,10 @@ mod tests {
 
             let sweeper = crate::sweeper::TerminalRetentionSweeper::new(
                 pool.clone(),
-                Some(pool.clone()),
+                Some(crate::audit_owner::AuditIdentity::new(
+                    pool.clone(),
+                    pool.clone(),
+                )),
                 LiveDeploymentSet::new(vec![
                     sutra_executor::DeploymentId::of(DEP).expect("deployment id")
                 ]),
@@ -5709,7 +7938,8 @@ mod tests {
                     retention: std::time::Duration::ZERO,
                     interval: std::time::Duration::from_secs(3600),
                 },
-            );
+            )
+            .with_object_stores(stores);
             assert_eq!(sweeper.purge_once().await, 1, "only the retained instance");
             assert!(raw.keys().is_empty() && raw_b.keys().is_empty());
             for id in [retained, deleted] {
@@ -5762,6 +7992,7 @@ mod tests {
 
             // Deleted from the store, and the event says so.
             let (uploader, reference) = s3_recording(
+                &state.object_stores,
                 &minio,
                 "erasure-s3-ok",
                 sutra_testkit::minio::MINIO_SECRET_KEY,
@@ -5779,7 +8010,8 @@ mod tests {
             .await;
             let body = serde_json::json!({"keyId": "acme", "subjectName": "caller",
                 "value": "caller-s3-1", "deploymentId": DEP});
-            let (status, Json(answer)) = subject_erase_response(&state, body).await;
+            let (status, Json(answer)) =
+                subject_erase_response(&state, body, &AdminActor::anonymous()).await;
             assert_eq!(status, StatusCode::OK, "{answer}");
             assert_eq!(uploader.store().get("c1.wav").await.unwrap(), None);
             let events = payloads(&pool, id).await;
@@ -5791,8 +8023,13 @@ mod tests {
 
             // The store refuses the delete (the engine signs with the wrong secret): 500, the
             // recording is still there, and the instance and its journal are intact.
-            let (uploader, reference) =
-                s3_recording(&minio, "erasure-s3-refused", "not-the-secret").await;
+            let (uploader, reference) = s3_recording(
+                &state.object_stores,
+                &minio,
+                "erasure-s3-refused",
+                "not-the-secret",
+            )
+            .await;
             let id = park(&pool).await;
             subject(id, "caller-s3-2").await;
             audit_event(
@@ -5805,7 +8042,8 @@ mod tests {
             .await;
             let body = serde_json::json!({"keyId": "acme", "subjectName": "caller",
                 "value": "caller-s3-2", "deploymentId": DEP});
-            let (status, Json(answer)) = subject_erase_response(&state, body).await;
+            let (status, Json(answer)) =
+                subject_erase_response(&state, body, &AdminActor::anonymous()).await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
             assert!(answer["media"][0]
                 .as_str()
@@ -5838,7 +8076,9 @@ mod tests {
                     store.mark_terminal(&dep(), id, &terminal).await.unwrap();
                 }
             };
+            let stores = sutra_objectstore::ObjectStores::default();
             let (uploader, reference) = s3_recording(
+                &stores,
                 &minio,
                 "retention-s3-ok",
                 sutra_testkit::minio::MINIO_SECRET_KEY,
@@ -5855,7 +8095,7 @@ mod tests {
             .await;
             finish(purged).await;
             let (refusing, refused_reference) =
-                s3_recording(&minio, "retention-s3-refused", "not-the-secret").await;
+                s3_recording(&stores, &minio, "retention-s3-refused", "not-the-secret").await;
             let kept = park(&pool).await;
             audit_event(
                 &pool,
@@ -5869,7 +8109,10 @@ mod tests {
 
             let sweeper = crate::sweeper::TerminalRetentionSweeper::new(
                 pool.clone(),
-                Some(pool.clone()),
+                Some(crate::audit_owner::AuditIdentity::new(
+                    pool.clone(),
+                    pool.clone(),
+                )),
                 LiveDeploymentSet::new(vec![
                     sutra_executor::DeploymentId::of(DEP).expect("deployment id")
                 ]),
@@ -5878,7 +8121,8 @@ mod tests {
                     retention: std::time::Duration::ZERO,
                     interval: std::time::Duration::from_secs(3600),
                 },
-            );
+            )
+            .with_object_stores(stores);
             assert_eq!(sweeper.purge_once().await, 1, "only the deletable one");
             assert_eq!(uploader.store().get("c1.wav").await.unwrap(), None);
             assert_eq!(payloads(&pool, purged).await[0]["media"][0]["erased"], true);
@@ -6054,6 +8298,1527 @@ mod tests {
                 draining,
                 "a terminal external task is retained history, not pending work"
             );
+        }
+
+        /// A search for an instance while the instance moves between deployments. The move is held
+        /// open between its two deployments' writes by a trigger that makes the delete of the
+        /// instance row sleep; the search starts while it sleeps.
+        mod moving_instance {
+            use std::time::Duration;
+
+            use sutra_crypto::KeyProvider;
+            use sutra_persistence::step::{commit_instance_migration, InstanceMigration};
+            use sutra_persistence::stores::{
+                AliasStore, PgAliasStore, PgSubjectIndexStore, SubjectIndexStore,
+            };
+
+            use super::*;
+
+            const DEP_A: &str = DEP;
+            const DEP_B: &str = "dep-000000000000000000000043";
+            const DEP_C: &str = "dep-000000000000000000000044";
+            const MOVER: &str = "test::migrate";
+
+            /// A database with every engine family, the deployment archive included, and its URL.
+            async fn engine_database() -> (PgPool, String) {
+                let port = container_port();
+                let admin = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&format!(
+                        "postgres://postgres:postgres@127.0.0.1:{port}/postgres"
+                    ))
+                    .await
+                    .expect("admin pool");
+                let db = format!(
+                    "moving_it_{}",
+                    DB_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                );
+                sqlx::query(&format!("CREATE DATABASE {db}"))
+                    .execute(&admin)
+                    .await
+                    .expect("create database");
+                drop(admin);
+                // The shipped families and the Rust-only addendum that marks timer waits, which a
+                // migration reads.
+                let mut roots = shipped_roots();
+                roots.push(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../sutra-persistence/migrations/native"),
+                );
+                let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
+                let scripts =
+                    sutra_persistence::migrate::collect_migrations(&root_refs).expect("collect");
+                let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/{db}");
+                let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&url)
+                    .await
+                    .expect("migration connection");
+                sutra_persistence::migrate::apply_migrations(&mut conn, &scripts)
+                    .await
+                    .expect("apply migrations");
+                drop(conn);
+                let pool = PgPoolOptions::new()
+                    .max_connections(8)
+                    .connect(&url)
+                    .await
+                    .expect("pool");
+                (pool, url)
+            }
+
+            fn pin(dep: &str) -> PersistDeploymentId {
+                PersistDeploymentId::new(dep).expect("persistence deployment id")
+            }
+
+            fn live(deps: &[&str]) -> Vec<sutra_executor::DeploymentId> {
+                deps.iter()
+                    .map(|d| sutra_executor::DeploymentId::of(d).expect("deployment id"))
+                    .collect()
+            }
+
+            /// An engine state serving `deps`, in this order.
+            fn serving(pool: &PgPool, deps: &[&str]) -> AppState {
+                let state = state_with(pool.clone(), Duration::from_secs(3600), false);
+                state.deployments.replace(live(deps));
+                state
+            }
+
+            /// Park an instance under `dep`, with a live alias `orderId` = its own id and a subject
+            /// row for `blind`.
+            async fn park_in(pool: &PgPool, dep: &str, blind: &str) -> Uuid {
+                let id = Uuid::new_v4();
+                let snapshot = InstanceSnapshot::of_suspended(
+                    "pay",
+                    dep,
+                    vec!["S".to_owned()],
+                    [("amount".to_owned(), "42".to_owned())]
+                        .into_iter()
+                        .collect(),
+                    vec!["W".to_owned()],
+                    "S",
+                    0,
+                );
+                PgInstanceStore::new(pool.clone())
+                    .persist(
+                        &pin(dep),
+                        &InstanceState {
+                            instance_id: id,
+                            serialised: snapshot.write(),
+                        },
+                    )
+                    .await
+                    .expect("persist");
+                PgAliasStore::new(pool.clone())
+                    .record(&pin(dep), id, "orderId", &id.to_string(), true)
+                    .await
+                    .expect("alias row");
+                PgSubjectIndexStore::new(pool.clone())
+                    .record(&pin(dep), id, "caller", blind)
+                    .await
+                    .expect("subject row");
+                id
+            }
+
+            async fn move_instance(pool: PgPool, id: Uuid, from: &'static str, to: &'static str) {
+                let store = PgInstanceStore::new(pool.clone());
+                assert!(store.claim(&pin(from), id, MOVER).await.expect("claim"));
+                let row = store
+                    .load(&pin(from), id)
+                    .await
+                    .expect("load")
+                    .expect("the instance to move");
+                let snapshot = InstanceSnapshot::migrate_pinned(
+                    &row.serialised,
+                    to,
+                    None,
+                    &Default::default(),
+                    Some(1),
+                )
+                .expect("re-pin");
+                commit_instance_migration(
+                    &pool,
+                    &InstanceMigration {
+                        from: pin(from),
+                        to: pin(to),
+                        instance_id: id,
+                        snapshot,
+                        node_mapping: Default::default(),
+                        process_id: None,
+                        rearm_parks: None,
+                        claim_owner: MOVER.to_owned(),
+                    },
+                )
+                .await
+                .expect("the move commits");
+            }
+
+            async fn slow_deletes(pool: &PgPool) {
+                for statement in [
+                    "CREATE FUNCTION slow_instance_delete() RETURNS trigger LANGUAGE plpgsql \
+                     AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN OLD; END $$",
+                    "CREATE TRIGGER slow_instance_delete BEFORE DELETE ON instance_state \
+                     FOR EACH ROW EXECUTE FUNCTION slow_instance_delete()",
+                ] {
+                    sqlx::query(statement).execute(pool).await.expect("trigger");
+                }
+            }
+
+            /// Returns once a session of this database is in the given wait.
+            async fn wait_for(pool: &PgPool, column: &str, value: &str) {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND {column} = '{value}'"
+                );
+                for _ in 0..1000 {
+                    let waiting: i64 = sqlx::query_scalar(&sql)
+                        .fetch_one(pool)
+                        .await
+                        .expect("activity");
+                    if waiting > 0 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("no session reached {column} = {value}");
+            }
+
+            /// Starts a move and returns once it is held open.
+            async fn start_move(
+                pool: &PgPool,
+                id: Uuid,
+                from: &'static str,
+                to: &'static str,
+            ) -> tokio::task::JoinHandle<()> {
+                let moving = tokio::spawn(move_instance(pool.clone(), id, from, to));
+                wait_for(pool, "wait_event", "PgSleep").await;
+                moving
+            }
+
+            /// Instance, alias and subject rows of an instance, under any deployment.
+            async fn rows_left(pool: &PgPool, id: Uuid) -> i64 {
+                sqlx::query_scalar(
+                    "SELECT (SELECT COUNT(*) FROM instance_state WHERE instance_id = $1) \
+                          + (SELECT COUNT(*) FROM alias_index WHERE instance_id = $1) \
+                          + (SELECT COUNT(*) FROM subject_index WHERE instance_id = $1)",
+                )
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("row count")
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn a_cancel_that_meets_a_migration_finds_the_instance() {
+                let (pool, _) = engine_database().await;
+                let id = park_in(&pool, DEP_A, "b").await;
+                slow_deletes(&pool).await;
+                let state = serving(&pool, &[DEP_B, DEP_A]);
+
+                let moving = start_move(&pool, id, DEP_A, DEP_B).await;
+                let response = instance_cancel_response(
+                    &state,
+                    &id.to_string(),
+                    &AdminActor::anonymous(),
+                    "admin",
+                )
+                .await;
+                moving.await.expect("move task");
+
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(body_of(response).await["deploymentId"], DEP_B);
+                let row = PgInstanceStore::new(pool.clone())
+                    .load(&pin(DEP_B), id)
+                    .await
+                    .expect("load")
+                    .expect("the row under the target");
+                assert_eq!(
+                    InstanceSnapshot::read(&row.serialised).unwrap().status(),
+                    STATUS_TERMINATED
+                );
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn a_cancel_finds_an_instance_moved_to_a_new_deployment() {
+                let (pool, _) = engine_database().await;
+                let id = park_in(&pool, DEP_A, "b").await;
+                slow_deletes(&pool).await;
+                let state = serving(&pool, &[DEP_A]);
+
+                let moving = start_move(&pool, id, DEP_A, DEP_B).await;
+                let searching = state.clone();
+                let cancel = tokio::spawn(async move {
+                    instance_cancel_response(
+                        &searching,
+                        &id.to_string(),
+                        &AdminActor::anonymous(),
+                        "admin",
+                    )
+                    .await
+                });
+                // The cancel has read the live set once it waits on the move.
+                wait_for(&pool, "wait_event_type", "Lock").await;
+                state.deployments.replace(live(&[DEP_A, DEP_B]));
+                moving.await.expect("move task");
+                let response = cancel.await.expect("cancel task");
+
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(body_of(response).await["deploymentId"], DEP_B);
+            }
+
+            /// The state's pool has one connection. A second user of it, queued behind the
+            /// request's first query, holds it from that query until the move has committed, so a
+            /// request that asks one deployment per transaction asks the source after the commit.
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_inspect_that_meets_a_migration_finds_the_instance() {
+                let (pool, url) = engine_database().await;
+                let single = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&url)
+                    .await
+                    .expect("single-connection pool");
+                slow_deletes(&pool).await;
+                let state = serving(&single, &[DEP_B, DEP_A]);
+
+                let mut answers = Vec::new();
+                for by_alias in [false, true] {
+                    let id = park_in(&pool, DEP_A, "b").await;
+                    let held = single.acquire().await.expect("connection");
+                    let searching = state.clone();
+                    let request = tokio::spawn(async move {
+                        let key = id.to_string();
+                        if by_alias {
+                            instance_by_alias_response(&searching, "orderId", &key).await
+                        } else {
+                            instance_inspect_response(&searching, &key).await
+                        }
+                    });
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let (release, released) = tokio::sync::oneshot::channel::<()>();
+                    let queued = single.clone();
+                    let holder = tokio::spawn(async move {
+                        let connection = queued.acquire().await.expect("connection");
+                        released.await.expect("release");
+                        drop(connection);
+                    });
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let moving = start_move(&pool, id, DEP_A, DEP_B).await;
+                    drop(held);
+                    moving.await.expect("move task");
+                    release.send(()).expect("holder waits");
+                    holder.await.expect("holder task");
+                    let response = request.await.expect("request task");
+                    let status = response.status();
+                    let body = body_of(response).await;
+                    answers.push((by_alias, status, body["deploymentId"].clone()));
+                }
+
+                assert_eq!(
+                    answers,
+                    vec![
+                        (false, StatusCode::OK, serde_json::json!(DEP_B)),
+                        (true, StatusCode::OK, serde_json::json!(DEP_B)),
+                    ],
+                    "(by alias, status, deployment)"
+                );
+            }
+
+            fn erasing(pool: &PgPool, indexed: &[&str]) -> (AppState, String) {
+                let provider = Arc::new(sutra_crypto::HkdfKeyProvider::new(b"erasure-move-test"));
+                let blind = provider.blind_index_key("acme").unwrap().blind("caller-1");
+                let mut state = serving(pool, indexed);
+                state.key_provider = Some(provider as Arc<dyn KeyProvider + Send + Sync>);
+                for dep in indexed {
+                    index(&state, dep);
+                }
+                (state, blind)
+            }
+
+            /// Publish `dep` in the live index as a deployment of the tenant.
+            fn index(state: &AppState, dep: &str) {
+                state.node_indexes.write().expect("index lock").insert(
+                    dep.to_owned(),
+                    Arc::new(crate::migrate::DeploymentNodeIndex::default().with_tenant("acme")),
+                );
+            }
+
+            fn erasure_body() -> serde_json::Value {
+                serde_json::json!({"keyId": "acme", "subjectName": "caller", "value": "caller-1"})
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_that_meets_a_migration_misses_nothing() {
+                let mut missed = Vec::new();
+                for (name, from, to, indexed, joins) in [
+                    ("A to B", DEP_A, DEP_B, &[DEP_A, DEP_B][..], None),
+                    ("B to A", DEP_B, DEP_A, &[DEP_A, DEP_B][..], None),
+                    ("into a new one", DEP_A, DEP_C, &[DEP_A][..], Some(DEP_C)),
+                ] {
+                    let (pool, _) = engine_database().await;
+                    let (state, blind) = erasing(&pool, indexed);
+                    let id = park_in(&pool, from, &blind).await;
+                    slow_deletes(&pool).await;
+
+                    let moving = start_move(&pool, id, from, to).await;
+                    let erasing = state.clone();
+                    let erasure = tokio::spawn(async move {
+                        subject_erase_response(&erasing, erasure_body(), &AdminActor::anonymous())
+                            .await
+                    });
+                    // The erasure has read its deployment set once it waits on the move.
+                    wait_for(&pool, "wait_event_type", "Lock").await;
+                    if let Some(dep) = joins {
+                        index(&state, dep);
+                    }
+                    moving.await.expect("move task");
+                    let (status, Json(answer)) = erasure.await.expect("erasure task");
+
+                    let left = rows_left(&pool, id).await;
+                    if status != StatusCode::OK || left != 0 {
+                        missed.push(format!("{name}: {status}, {left} rows left, {answer}"));
+                    }
+                }
+                assert!(missed.is_empty(), "{missed:#?}");
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_that_cannot_finish_says_so() {
+                let (pool, _) = engine_database().await;
+                let (state, blind) = erasing(&pool, &[DEP_A, DEP_B]);
+                let id = park_in(&pool, DEP_A, &blind).await;
+                // Every round finds the instance, and it has moved on before it is erased.
+                let moves = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                let (moved, mover) = (moves.clone(), pool.clone());
+                let move_again =
+                    move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+                        let round = moved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let (from, to) = if round % 2 == 0 {
+                            (DEP_A, DEP_B)
+                        } else {
+                            (DEP_B, DEP_A)
+                        };
+                        Box::pin(move_instance(mover.clone(), id, from, to))
+                    };
+
+                let (status, Json(answer)) = subject_erase_in_rounds(
+                    &state,
+                    erasure_body(),
+                    &AdminActor::anonymous(),
+                    AUDIT_CARRY_SHIP_TIMEOUT,
+                    &move_again,
+                )
+                .await;
+
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+                assert_eq!(moves.load(std::sync::atomic::Ordering::SeqCst), 5);
+                assert!(
+                    rows_left(&pool, id).await > 0,
+                    "the instance has moved away"
+                );
+
+                let (status, Json(answer)) =
+                    subject_erase_response(&state, erasure_body(), &AdminActor::anonymous()).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["erasedCount"], 1);
+                assert_eq!(rows_left(&pool, id).await, 0);
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_of_one_deployment_stays_there() {
+                let (pool, _) = engine_database().await;
+                let (state, blind) = erasing(&pool, &[DEP_A, DEP_B]);
+                let id = park_in(&pool, DEP_A, &blind).await;
+                move_instance(pool.clone(), id, DEP_A, DEP_B).await;
+                let mut body = erasure_body();
+                body["deploymentId"] = serde_json::json!(DEP_A);
+
+                let (status, Json(answer)) =
+                    subject_erase_response(&state, body, &AdminActor::anonymous()).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["matched"], 0);
+                assert_eq!(answer["erasedCount"], 0);
+                assert_eq!(rows_left(&pool, id).await, 3, "the instance stands");
+            }
+
+            /// An audit database of its own, the spool and the SQL store's shipper, wired into
+            /// `state` as the engine wires them.
+            struct Audited {
+                audit: PgPool,
+                spool: sutra_channels::AuditSpool,
+                shipper: sutra_channels::ShipperHandle,
+                dir: PathBuf,
+            }
+
+            impl Audited {
+                async fn wire(state: &mut AppState) -> Audited {
+                    let audit = fresh_audit_pool().await;
+                    let dir =
+                        std::env::temp_dir().join(format!("sutra-erasure-{}", Uuid::new_v4()));
+                    let spool =
+                        sutra_channels::AuditSpool::open(sutra_channels::AuditSpoolConfig {
+                            dir: dir.clone(),
+                            sync_linger: Duration::from_millis(2),
+                            sinks: ["sql".to_string()].into_iter().collect(),
+                            ..Default::default()
+                        })
+                        .expect("spool opens");
+                    let shipper = sutra_channels::spawn_audit_shipper(
+                        &tokio::runtime::Handle::current(),
+                        &spool,
+                        Arc::new(crate::audit_sinks::SqlAuditStore::new(
+                            crate::audit_owner::AuditIdentity::new(audit.clone(), audit.clone()),
+                        )),
+                        Default::default(),
+                    );
+                    set_audit(state, &audit);
+                    state.audit_spool = Some(spool.sender());
+                    state.audit_sql_shipped = Some(shipper.progress());
+                    Audited {
+                        audit,
+                        spool,
+                        shipper,
+                        dir,
+                    }
+                }
+
+                async fn append(&self, events: Vec<sutra_channels::AuditEvent>) {
+                    let sender = self.spool.sender();
+                    for event in events {
+                        sender.append(event);
+                    }
+                    sender.barrier().await.expect("spool syncs");
+                }
+
+                async fn close(self) {
+                    self.shipper.shutdown(Duration::from_millis(200)).await;
+                    self.spool.shutdown().expect("spool closes");
+                    let _ = std::fs::remove_dir_all(self.dir);
+                }
+            }
+
+            const PASS_AT: &str = "2026-11-24T10:00:00Z";
+
+            fn pass(id: &str) -> sutra_channels::AuditAttempt {
+                sutra_channels::AuditAttempt {
+                    id: id.to_owned(),
+                    base: 0,
+                    at: PASS_AT.to_owned(),
+                }
+            }
+
+            /// A record of a step that is still running until its marker follows.
+            fn step_record(instance: Uuid, attempt: &str) -> sutra_channels::AuditEvent {
+                sutra_channels::AuditEvent {
+                    sink: "sql".to_owned(),
+                    deployment_id: DEP_A.to_owned(),
+                    instance_id: instance.to_string(),
+                    seq: 1,
+                    at: PASS_AT.to_owned(),
+                    event_type: "NODE_ENTERED".to_owned(),
+                    payload_json: serde_json::json!({"ssn": "000-00-0000"}).to_string(),
+                    attempt: Some(pass(attempt)),
+                    ..Default::default()
+                }
+            }
+
+            fn committed(instance: Uuid, attempt: &str) -> sutra_channels::AuditEvent {
+                sutra_channels::OpenAttempt {
+                    attempt: pass(attempt),
+                    deployment_id: DEP_A.to_owned(),
+                    instance_id: instance.to_string(),
+                    last_seq: 1,
+                    terminal: false,
+                    prepared: Vec::new(),
+                    interruption: false,
+                    records: sutra_channels::AttemptRecords::Spooled,
+                }
+                .marker(true)
+            }
+
+            /// Retain an instance as finished, as its last step does.
+            async fn finish(pool: &PgPool, dep: &str, id: Uuid) {
+                let store = PgInstanceStore::new(pool.clone());
+                let row = store
+                    .load(&pin(dep), id)
+                    .await
+                    .expect("load")
+                    .expect("the instance to finish");
+                let marked = store
+                    .mark_terminal(&pin(dep), id, &row.serialised)
+                    .await
+                    .expect("mark terminal");
+                assert_eq!(marked, 1);
+            }
+
+            async fn erase(state: &AppState) -> (StatusCode, serde_json::Value) {
+                let (status, Json(answer)) =
+                    subject_erase_response(state, erasure_body(), &AdminActor::anonymous()).await;
+                (status, answer)
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_erasure_does_not_wait_for_another_instances_step() {
+                let (pool, _) = engine_database().await;
+                let (mut state, blind) = erasing(&pool, &[DEP_A]);
+                let audited = Audited::wire(&mut state).await;
+                let id = park_in(&pool, DEP_A, &blind).await;
+                let other = park_in(&pool, DEP_A, "other").await;
+                audited
+                    .append(vec![
+                        step_record(other, "running"),
+                        step_record(id, "done"),
+                        committed(id, "done"),
+                    ])
+                    .await;
+
+                let (status, answer) = tokio::time::timeout(Duration::from_secs(5), erase(&state))
+                    .await
+                    .expect("the erasure answers while the other step runs");
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["erasedCount"], 1);
+                assert_eq!(
+                    payloads(&audited.audit, id).await,
+                    vec![serde_json::json!({})]
+                );
+                audited.close().await;
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn a_migration_does_not_wait_for_another_instances_step() {
+                let (pool, _) = engine_database().await;
+                let mut state = serving(&pool, &[DEP_A, DEP_B]);
+                let audited = Audited::wire(&mut state).await;
+                let model = br#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0">
+  <bpmn:process id="pay">
+    <bpmn:startEvent id="S"/>
+    <bpmn:receiveTask id="W">
+      <bpmn:extensionElements><q:source channel="answers"/></bpmn:extensionElements>
+    </bpmn:receiveTask>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="W"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="W" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+                let modules = [Arc::new(
+                    sutra_bpmn::BpmnModelLoader::new()
+                        .load(model)
+                        .expect("BPMN loads"),
+                )];
+                for dep in [DEP_A, DEP_B] {
+                    state.node_indexes.write().expect("index lock").insert(
+                        dep.to_owned(),
+                        Arc::new(crate::migrate::DeploymentNodeIndex::of_modules(&modules)),
+                    );
+                }
+                state.deploy_status.write().expect("status lock").active =
+                    vec![(DEP_B.to_owned(), "pay".to_owned())];
+                let id = park_in(&pool, DEP_A, "b").await;
+                let other = park_in(&pool, DEP_A, "b").await;
+                audited
+                    .append(vec![
+                        step_record(other, "running"),
+                        step_record(id, "done"),
+                        committed(id, "done"),
+                    ])
+                    .await;
+
+                let key = id.to_string();
+                let response = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    instance_migrate_response(
+                        &state,
+                        &key,
+                        serde_json::json!({"targetDeploymentId": DEP_B}),
+                        &AdminActor::anonymous(),
+                    ),
+                )
+                .await
+                .expect("the migration answers while the other step runs");
+
+                let status = response.status();
+                let body = body_of(response).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(body.get("auditCarryError").is_none(), "{body}");
+                let moved = own_store(&audited.audit)
+                    .await
+                    .list_for_instance(&pin(DEP_B), id, 0, 100)
+                    .await
+                    .expect("journal");
+                assert!(
+                    moved.iter().any(|r| r.event_type == "NODE_ENTERED"),
+                    "the journal moved with the instance"
+                );
+                audited.close().await;
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_erasure_waits_for_the_instances_own_records() {
+                let (pool, _) = engine_database().await;
+                let (mut state, blind) = erasing(&pool, &[DEP_A]);
+                let audited = Audited::wire(&mut state).await;
+                let id = park_in(&pool, DEP_A, &blind).await;
+                audited.append(vec![step_record(id, "late")]).await;
+                let sender = audited.spool.sender();
+                let marker = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    sender.append(committed(id, "late"));
+                });
+
+                let (status, answer) = erase(&state).await;
+
+                marker.await.expect("marker task");
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(
+                    payloads(&audited.audit, id).await,
+                    vec![serde_json::json!({})],
+                    "the late record is stored and emptied"
+                );
+                audited.close().await;
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_reaches_a_finished_instance_of_a_retired_deployment() {
+                let (pool, _) = engine_database().await;
+                let (state, blind) = erasing(&pool, &[DEP_A]);
+                let id = park_in(&pool, DEP_C, &blind).await;
+                finish(&pool, DEP_C, id).await;
+
+                let (status, answer) = erase(&state).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["matched"], 1);
+                assert_eq!(answer["erasedCount"], 1);
+                assert_eq!(rows_left(&pool, id).await, 0);
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn a_finished_instance_of_a_retired_deployment_can_be_read() {
+                let (pool, _) = engine_database().await;
+                let mut state = serving(&pool, &[DEP_A]);
+                set_audit(&mut state, &fresh_audit_pool().await);
+                let id = park_in(&pool, DEP_C, "b").await;
+                finish(&pool, DEP_C, id).await;
+
+                let inspect = instance_inspect_response(&state, &id.to_string()).await;
+                assert_eq!(inspect.status(), StatusCode::OK);
+                assert_eq!(body_of(inspect).await["deploymentId"], DEP_C);
+
+                let history =
+                    instance_history_response(&state, &id.to_string(), &HashMap::new()).await;
+                assert_eq!(history.status(), StatusCode::OK);
+                assert_eq!(body_of(history).await["deploymentId"], DEP_C);
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_searches_more_finished_deployments_than_one_group() {
+                let (pool, _) = engine_database().await;
+                let (state, blind) = erasing(&pool, &[DEP_A]);
+                let mut wanted = None;
+                for n in 0..=FINISHED_SEARCH_GROUP {
+                    let dep = format!("dep-{:024}", 100 + n);
+                    let last = n == FINISHED_SEARCH_GROUP;
+                    let id = park_in(&pool, &dep, if last { &blind } else { "other" }).await;
+                    finish(&pool, &dep, id).await;
+                    if last {
+                        wanted = Some(id);
+                    }
+                }
+
+                let (status, answer) = erase(&state).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["erasedCount"], 1);
+                assert_eq!(answer["deploymentsScanned"], 2);
+                assert_eq!(rows_left(&pool, wanted.expect("the last one")).await, 0);
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_does_not_count_a_foreign_deployment() {
+                let (pool, _) = engine_database().await;
+                let (state, _) = erasing(&pool, &[DEP_A]);
+                let id = park_in(&pool, DEP_C, "another-tenants-value").await;
+                finish(&pool, DEP_C, id).await;
+                let before = rows_left(&pool, id).await;
+
+                let (status, answer) = erase(&state).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["matched"], 0);
+                assert_eq!(answer["deploymentsScanned"], 1);
+                assert_eq!(rows_left(&pool, id).await, before);
+            }
+
+            /// The engine's key, as `state` finds it.
+            async fn owner_of(state: &AppState) -> AuditOwner {
+                let identity = state.audit_identity.as_ref().expect("identity");
+                identity.owner().await.expect("owner")
+            }
+
+            /// A state whose engine database is `pool` and whose audit database is `audit`.
+            async fn sharing(
+                pool: &PgPool,
+                audit: &PgPool,
+                indexed: &[&str],
+            ) -> (AppState, String, AuditOwner) {
+                let (mut state, blind) = erasing(pool, indexed);
+                state.audit_identity = Some(AuditIdentity::new(pool.clone(), audit.clone()));
+                state.audit_pool = Some(audit.clone());
+                let owner = owner_of(&state).await;
+                (state, blind, owner)
+            }
+
+            /// A row written straight into the audit table, under `engine` (0: none).
+            async fn row_of(
+                audit: &PgPool,
+                dep: &str,
+                id: Uuid,
+                engine: i64,
+                seq: i32,
+                value: &str,
+            ) {
+                sqlx::query(
+                    "INSERT INTO audit_event \
+                       (deployment_id, instance_id, seq, at, event_type, payload_json, engine) \
+                     VALUES ($1, $2, $3, now(), 'NODE_ENTERED', $4, $5)",
+                )
+                .bind(dep)
+                .bind(id)
+                .bind(seq)
+                .bind(value)
+                .bind(engine)
+                .execute(audit)
+                .await
+                .expect("audit row");
+            }
+
+            fn ssn(value: &str) -> String {
+                serde_json::json!({ "ssn": value }).to_string()
+            }
+
+            /// `(seq, payload)` of an instance's rows, over all engines and deployments.
+            async fn stored(audit: &PgPool, id: Uuid) -> Vec<(i32, serde_json::Value)> {
+                let rows: Vec<(i32, String)> = sqlx::query_as(
+                    "SELECT seq, payload_json FROM audit_event WHERE instance_id = $1 ORDER BY seq",
+                )
+                .bind(id)
+                .fetch_all(audit)
+                .await
+                .expect("rows");
+                rows.into_iter()
+                    .map(|(seq, payload)| (seq, serde_json::from_str(&payload).expect("JSON")))
+                    .collect()
+            }
+
+            async fn history(state: &AppState, id: Uuid) -> (StatusCode, serde_json::Value) {
+                let response =
+                    instance_history_response(state, &id.to_string(), &HashMap::new()).await;
+                (response.status(), body_of(response).await)
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_reaches_records_written_under_a_former_engine_database() {
+                let (pool, _) = engine_database().await;
+                sqlx::query(
+                    "INSERT INTO engine_identity (engine_database, left_at) \
+                     VALUES ('db-former', now())",
+                )
+                .execute(&pool)
+                .await
+                .expect("former name");
+                let audit = fresh_audit_pool().await;
+                let (state, blind, _) = sharing(&pool, &audit, &[DEP_A]).await;
+                let former = AuditOwner::of("db-former").key();
+                let id = park_in(&pool, DEP_A, &blind).await;
+                let (raw, reference) = recording(&state.object_stores, "erasure-former-it").await;
+                let media = serde_json::json!({"media": [reference]}).to_string();
+                row_of(&audit, DEP_A, id, former, 1, &media).await;
+                row_of(&audit, DEP_C, id, former, 2, &ssn("000-00-0000")).await;
+
+                let (status, answer) = erase(&state).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["formerNameRecords"], 2, "{answer}");
+                assert!(raw.keys().is_empty(), "the recording is deleted");
+                let rows = stored(&audit, id).await;
+                assert_eq!(rows[0].1["media"][0]["erased"], true);
+                assert_eq!(rows[1].1, serde_json::json!({}));
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_reaches_the_records_of_a_purged_instance_of_a_retired_deployment() {
+                let (pool, _) = engine_database().await;
+                let audit = fresh_audit_pool().await;
+                let (state, blind, _) = sharing(&pool, &audit, &[DEP_A]).await;
+                let id = park_in(&pool, DEP_C, &blind).await;
+                for table in ["instance_state", "alias_index"] {
+                    sqlx::query(&format!("DELETE FROM {table} WHERE instance_id = $1"))
+                        .bind(id)
+                        .execute(&pool)
+                        .await
+                        .expect("purge");
+                }
+                row_of(&audit, DEP_C, id, 0, 1, &ssn("000-00-0000")).await;
+
+                let rename = |from: &'static str, to: &'static str| {
+                    let audit = audit.clone();
+                    async move {
+                        sqlx::query(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                            .execute(&audit)
+                            .await
+                            .expect("rename");
+                    }
+                };
+                rename("audit_deployment", "audit_deployment_away").await;
+                let (status, answer) = erase(&state).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+                assert_eq!(rows_left(&pool, id).await, 1, "the subject row stands");
+                assert_eq!(stored(&audit, id).await[0].1["ssn"], "000-00-0000");
+                rename("audit_deployment_away", "audit_deployment").await;
+
+                let (status, answer) = erase(&state).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["erasedCount"], 1);
+                assert_eq!(answer["recordsWithoutEngine"], 1);
+                assert_eq!(rows_left(&pool, id).await, 0);
+                assert_eq!(stored(&audit, id).await[0].1, serde_json::json!({}));
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_reports_the_records_of_another_engine_and_leaves_them() {
+                let (pool, _) = engine_database().await;
+                let (other_pool, _) = engine_database().await;
+                let audit = fresh_audit_pool().await;
+                let (state, blind, mine) = sharing(&pool, &audit, &[DEP_A]).await;
+                let (mut other, _, theirs) = sharing(&other_pool, &audit, &[DEP_A]).await;
+                let id = park_in(&pool, DEP_A, &blind).await;
+                PgSubjectIndexStore::new(other_pool.clone())
+                    .record(&pin(DEP_A), id, "caller", &blind)
+                    .await
+                    .expect("subject row");
+                // Both engines declare both stores: their recording must stay because it is not
+                // this engine's, not because this engine has no store for it.
+                other.object_stores = state.object_stores.clone();
+                let (raw, reference) = recording(&state.object_stores, "engines-mine-it").await;
+                let (their_raw, their_reference) =
+                    recording(&state.object_stores, "engines-theirs-it").await;
+                let media = |r: serde_json::Value| serde_json::json!({ "media": [r] }).to_string();
+                row_of(&audit, DEP_A, id, mine.key(), 1, &media(reference)).await;
+                row_of(&audit, DEP_A, id, theirs.key(), 2, &media(their_reference)).await;
+                row_of(&audit, DEP_A, id, theirs.key(), 3, &ssn("000-00-0000")).await;
+                let their_name: String = sqlx::query_scalar(
+                    "SELECT engine_database::text FROM audit_engine WHERE engine = $1",
+                )
+                .bind(theirs.key())
+                .fetch_one(&audit)
+                .await
+                .expect("the other engine's name");
+                let before = stored(&audit, id).await;
+
+                let (status, answer) = erase(&state).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["ownRecords"], 1);
+                let listed = &answer["otherEngineRecords"];
+                assert_eq!(listed[0]["engine"], their_name.as_str(), "{answer}");
+                assert!(listed[0]["lastSeenAt"].is_string(), "{answer}");
+                assert_eq!(listed[0]["instances"], 1);
+                assert_eq!(listed[0]["records"], 2);
+                assert!(raw.keys().is_empty());
+                assert!(!their_raw.keys().is_empty(), "their recording stays");
+                assert_eq!(stored(&audit, id).await[1..], before[1..]);
+                let event: String = sqlx::query_scalar(
+                    "SELECT diagnostic_json FROM audit_event \
+                     WHERE event_type = 'SUTRA.SUBJECT_ERASED'",
+                )
+                .fetch_one(&audit)
+                .await
+                .expect("the event");
+                let event: serde_json::Value = serde_json::from_str(&event).expect("JSON");
+                assert_eq!(&event["otherEngineRecords"], listed);
+                assert_eq!(event["ownRecords"], 1);
+
+                let (status, answer) = erase(&other).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["ownRecords"], 2);
+                assert!(their_raw.keys().is_empty());
+                assert_eq!(stored(&audit, id).await[2].1, serde_json::json!({}));
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_stops_at_a_recording_it_cannot_delete() {
+                use sutra_objectstore::ObjectStore;
+                let (pool, _) = engine_database().await;
+                sqlx::query(
+                    "INSERT INTO engine_identity (engine_database, left_at) \
+                     VALUES ('db-former', now())",
+                )
+                .execute(&pool)
+                .await
+                .expect("former name");
+                let audit = fresh_audit_pool().await;
+                let (state, blind, _) = sharing(&pool, &audit, &[DEP_A]).await;
+                let id = park_in(&pool, DEP_A, &blind).await;
+                let location =
+                    sutra_objectstore::StoreLocation::parse("memory://erasure-late-it/calls")
+                        .expect("location");
+                let raw = sutra_objectstore::MemoryObjectStore::new(location.clone());
+                let put = raw
+                    .put("c1.wav", b"RIFF-recording".to_vec(), "audio/wav")
+                    .await
+                    .expect("put");
+                let media = serde_json::json!({"media": [{"kind": "media", "uri": put.uri,
+                    "sha256": put.sha256, "bytes": put.bytes, "callId": "c1"}]});
+                let former = AuditOwner::of("db-former").key();
+                row_of(&audit, DEP_A, id, former, 1, &media.to_string()).await;
+
+                let (status, answer) = erase(&state).await;
+
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+                assert_eq!(rows_left(&pool, id).await, 3, "nothing was erased");
+                assert_eq!(stored(&audit, id).await[0].1, media);
+
+                state
+                    .object_stores
+                    .register(sutra_objectstore::NamedStore::new(
+                        "erasure-late-it",
+                        Arc::new(raw.clone()),
+                        location,
+                        None,
+                        "recordings",
+                    ));
+                let (status, answer) = erase(&state).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert!(raw.keys().is_empty());
+                assert_eq!(rows_left(&pool, id).await, 0);
+                assert_eq!(stored(&audit, id).await[0].1["media"][0]["erased"], true);
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn the_history_shows_the_engines_own_records_only() {
+                let (pool, _) = engine_database().await;
+                let audit = fresh_audit_pool().await;
+                let (state, _, mine) = sharing(&pool, &audit, &[DEP_A]).await;
+                let theirs = AuditOwner::of("db-other").key();
+                let id = Uuid::new_v4();
+                row_of(&audit, DEP_A, id, mine.key(), 1, "{}").await;
+                row_of(&audit, DEP_A, id, 0, 2, "{}").await;
+                row_of(&audit, DEP_A, id, theirs, 3, "{}").await;
+                let counts = serde_json::json!({"withoutEngine": 1, "otherEngines": 1});
+
+                let (status, body) = history(&state, id).await;
+
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["events"].as_array().expect("events").len(), 1);
+                assert_eq!(body["events"][0]["seq"], 1);
+                assert_eq!(body["recordsElsewhere"], counts);
+
+                let unseen = Uuid::new_v4();
+                row_of(&audit, DEP_A, unseen, 0, 1, "{}").await;
+                row_of(&audit, DEP_A, unseen, theirs, 2, "{}").await;
+                let (status, body) = history(&state, unseen).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+                assert_eq!(body["recordsElsewhere"], counts);
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn the_history_of_a_stored_instance_shows_its_old_records_at_once() {
+                let (pool, _) = engine_database().await;
+                let audit = fresh_audit_pool().await;
+                let (state, _, _) = sharing(&pool, &audit, &[DEP_A]).await;
+                let id = park_in(&pool, DEP_A, "b").await;
+                row_of(&audit, DEP_A, id, 0, 1, "{}").await;
+                row_of(&audit, DEP_A, id, 0, 2, "{}").await;
+
+                let (status, body) = history(&state, id).await;
+
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["events"].as_array().expect("events").len(), 2);
+                assert!(body.get("recordsElsewhere").is_none(), "{body}");
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn clear_records_of_another_engine_stay() {
+                let (pool, _) = engine_database().await;
+                let audit = fresh_audit_pool().await;
+                let (state, _, mine) = sharing(&pool, &audit, &[DEP_A]).await;
+                let theirs = AuditOwner::of("db-other").key();
+                let id = Uuid::new_v4();
+                row_of(&audit, DEP_A, id, mine.key(), 1, &ssn("111-11-1111")).await;
+                row_of(&audit, DEP_A, id, theirs, 2, &ssn("222-22-2222")).await;
+                sqlx::query("UPDATE audit_event SET redaction_off = true")
+                    .execute(&audit)
+                    .await
+                    .expect("clear records");
+                let elsewhere = serde_json::json!({"withoutEngine": 0, "otherEngines": 1});
+
+                for dry_run in [true, false] {
+                    let (status, Json(answer)) = clear_records_erase_response(
+                        &state,
+                        serde_json::json!({ "dryRun": dry_run }),
+                        &AdminActor::anonymous(),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK, "{answer}");
+                    assert_eq!(answer["sql"]["records"], 1, "{answer}");
+                    assert_eq!(answer["recordsElsewhere"], elsewhere, "{answer}");
+                }
+                let rows = stored(&audit, id).await;
+                assert_eq!(rows[0].1, serde_json::json!({}));
+                assert_eq!(rows[1].1["ssn"], "222-22-2222");
+            }
+
+            // ---- an erasure with audit files and a spool -------------------------------------
+
+            const ERASED: &str = "111-11-1111";
+            const KEPT: &str = "222-22-2222";
+
+            /// A store that takes nothing.
+            struct Down;
+
+            impl sutra_channels::AuditSink for Down {
+                fn name(&self) -> &str {
+                    "otel"
+                }
+                fn ship<'a>(
+                    &'a self,
+                    _spool_id: &'a str,
+                    _records: &'a [sutra_channels::SpoolRecord],
+                ) -> sutra_channels::BoxFuture<'a, Result<(), sutra_channels::Diagnostic>>
+                {
+                    Box::pin(async {
+                        Err(sutra_channels::Diagnostic::error(
+                            sutra_channels::AUDIT_SINK_WRITE_FAILED,
+                            "down",
+                        ))
+                    })
+                }
+            }
+
+            /// An audit database, a spool, the SQL and file shippers and, when asked, a telemetry
+            /// store that is down, wired into `state` as the engine wires them.
+            struct Filed {
+                audit: PgPool,
+                dir: PathBuf,
+                spool: sutra_channels::AuditSpool,
+                shippers: Vec<sutra_channels::ShipperHandle>,
+            }
+
+            impl Filed {
+                async fn wire(state: &mut AppState, telemetry: bool) -> Filed {
+                    let audit = fresh_audit_pool().await;
+                    let dir = std::env::temp_dir().join(format!("sutra-filed-{}", Uuid::new_v4()));
+                    Filed::open(state, audit, dir, Duration::from_secs(900), telemetry)
+                }
+
+                fn open(
+                    state: &mut AppState,
+                    audit: PgPool,
+                    dir: PathBuf,
+                    dedup_window: Duration,
+                    telemetry: bool,
+                ) -> Filed {
+                    let spool =
+                        sutra_channels::AuditSpool::open(sutra_channels::AuditSpoolConfig {
+                            dir: dir.join("spool"),
+                            sync_linger: Duration::from_millis(2),
+                            sinks: ["sql", "jsonl", "otel"].map(String::from).into(),
+                            ..Default::default()
+                        })
+                        .expect("spool opens");
+                    let mut config = sutra_channels::AuditFilesConfig::new(dir.join("files"));
+                    config.dedup_window = dedup_window;
+                    let files = Arc::new(
+                        sutra_channels::JsonlFileStore::open(config, spool.sender().spool_id())
+                            .expect("file store opens"),
+                    );
+                    let mut sinks: Vec<Arc<dyn sutra_channels::AuditSink>> = vec![
+                        Arc::new(crate::audit_sinks::SqlAuditStore::new(AuditIdentity::new(
+                            audit.clone(),
+                            audit.clone(),
+                        ))),
+                        files.clone(),
+                    ];
+                    if telemetry {
+                        sinks.push(Arc::new(Down));
+                    }
+                    let shippers: Vec<_> = sinks
+                        .into_iter()
+                        .map(|sink| {
+                            sutra_channels::spawn_audit_shipper(
+                                &tokio::runtime::Handle::current(),
+                                &spool,
+                                sink,
+                                Default::default(),
+                            )
+                        })
+                        .collect();
+                    set_audit(state, &audit);
+                    state.audit_spool = Some(spool.sender());
+                    state.audit_sql_shipped = Some(shippers[0].progress());
+                    state.clear_records = crate::audit_clear::ClearRecords {
+                        shippers: shippers.iter().map(|s| s.progress()).collect(),
+                        files: Some(files),
+                        ..Default::default()
+                    };
+                    Filed {
+                        audit,
+                        dir,
+                        spool,
+                        shippers,
+                    }
+                }
+
+                async fn append(&self, events: Vec<sutra_channels::AuditEvent>) {
+                    let sender = self.spool.sender();
+                    for event in events {
+                        sender.append(event);
+                    }
+                    sender.barrier().await.expect("spool syncs");
+                }
+
+                /// Waits until the SQL and file stores hold all the spool has.
+                async fn shipped(&self) {
+                    let sender = self.spool.sender();
+                    sender.barrier().await.expect("spool syncs");
+                    for shipper in &self.shippers[..2] {
+                        shipper
+                            .ship_through(sender.durable_through(), Duration::from_secs(20))
+                            .await
+                            .expect("shipped");
+                    }
+                }
+
+                async fn in_rows(&self, value: &str) -> bool {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM audit_event \
+                           WHERE strpos(payload_json, $1) > 0)",
+                    )
+                    .bind(value)
+                    .fetch_one(&self.audit)
+                    .await
+                    .expect("rows")
+                }
+
+                fn in_files(&self, value: &str) -> bool {
+                    holds(&self.dir.join("files"), value)
+                }
+
+                fn in_spool(&self, value: &str) -> bool {
+                    holds(&self.dir.join("spool"), value)
+                }
+
+                async fn stop(self) -> (PgPool, PathBuf) {
+                    for shipper in self.shippers {
+                        shipper.shutdown(Duration::from_millis(200)).await;
+                    }
+                    self.spool.shutdown().expect("spool closes");
+                    (self.audit, self.dir)
+                }
+
+                async fn close(self) {
+                    let (_, dir) = self.stop().await;
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+
+            /// Whether a file under `dir` holds `value`.
+            fn holds(dir: &std::path::Path, value: &str) -> bool {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return false;
+                };
+                entries.flatten().any(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        holds(&path, value)
+                    } else {
+                        std::fs::read(&path).is_ok_and(|bytes| {
+                            bytes.windows(value.len()).any(|w| w == value.as_bytes())
+                        })
+                    }
+                })
+            }
+
+            /// A clear record of `instance` for `sink`, of a step that runs until its marker.
+            fn clear(
+                sink: &str,
+                instance: Uuid,
+                attempt: &str,
+                value: &str,
+            ) -> sutra_channels::AuditEvent {
+                sutra_channels::AuditEvent {
+                    sink: sink.to_owned(),
+                    payload_json: ssn(value),
+                    redaction_off: true,
+                    ..step_record(instance, attempt)
+                }
+            }
+
+            fn in_both(
+                instance: Uuid,
+                attempt: &str,
+                value: &str,
+            ) -> Vec<sutra_channels::AuditEvent> {
+                ["sql", "jsonl"]
+                    .map(|sink| clear(sink, instance, attempt, value))
+                    .into()
+            }
+
+            /// The instance to erase with its step done, and another one whose step stays open.
+            async fn two_instances(pool: &PgPool, blind: &str, filed: &Filed) -> (Uuid, Uuid) {
+                let id = park_in(pool, DEP_A, blind).await;
+                let other = park_in(pool, DEP_A, "other").await;
+                let mut events = in_both(other, "running", KEPT);
+                events.extend(in_both(id, "done", ERASED));
+                events.push(committed(id, "done"));
+                filed.append(events).await;
+                (id, other)
+            }
+
+            async fn erase_at_once(state: &AppState) -> (StatusCode, serde_json::Value) {
+                tokio::time::timeout(Duration::from_secs(5), erase(state))
+                    .await
+                    .expect("the erasure answers")
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_erasure_with_audit_files_does_not_wait_for_another_instances_step() {
+                let (pool, _) = engine_database().await;
+                let (mut state, blind) = erasing(&pool, &[DEP_A]);
+                let filed = Filed::wire(&mut state, false).await;
+                let (_, other) = two_instances(&pool, &blind, &filed).await;
+
+                let (status, answer) = erase_at_once(&state).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["erasedCount"], 1);
+                assert!(!filed.in_rows(ERASED).await);
+                assert!(!filed.in_files(ERASED));
+                assert!(!filed.in_spool(ERASED));
+
+                filed.append(vec![committed(other, "running")]).await;
+                filed.shipped().await;
+                assert!(filed.in_rows(KEPT).await);
+                assert!(filed.in_files(KEPT));
+                filed.close().await;
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn a_restart_after_an_erasure_brings_no_value_back() {
+                let (pool, _) = engine_database().await;
+                let (mut state, blind) = erasing(&pool, &[DEP_A]);
+                let audit = fresh_audit_pool().await;
+                let dir = std::env::temp_dir().join(format!("sutra-filed-{}", Uuid::new_v4()));
+                let filed = Filed::open(&mut state, audit, dir, Duration::ZERO, false);
+                let (_, other) = two_instances(&pool, &blind, &filed).await;
+                let (status, answer) = erase_at_once(&state).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+
+                let (audit, dir) = filed.stop().await;
+                let filed = Filed::open(&mut state, audit, dir, Duration::ZERO, false);
+                filed.append(vec![committed(other, "running")]).await;
+                filed.shipped().await;
+
+                assert!(filed.in_files(KEPT));
+                assert!(!filed.in_files(ERASED));
+                assert!(!filed.in_rows(ERASED).await);
+                filed.close().await;
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_erasure_waits_for_its_own_records_in_the_files() {
+                let (pool, _) = engine_database().await;
+                let (mut state, blind) = erasing(&pool, &[DEP_A]);
+                let filed = Filed::wire(&mut state, false).await;
+                let id = park_in(&pool, DEP_A, &blind).await;
+                filed.append(in_both(id, "late", ERASED)).await;
+                let sender = filed.spool.sender();
+                let marker = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    sender.append(committed(id, "late"));
+                });
+
+                let (status, answer) = erase(&state).await;
+
+                marker.await.expect("marker task");
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                filed.shipped().await;
+                assert!(!filed.in_files(ERASED));
+                assert!(!filed.in_spool(ERASED));
+                filed.close().await;
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_erasure_names_the_instance_it_waited_for() {
+                let (pool, _) = engine_database().await;
+                let (mut state, blind) = erasing(&pool, &[DEP_A]);
+                let filed = Filed::wire(&mut state, false).await;
+                let id = park_in(&pool, DEP_A, &blind).await;
+                filed.append(in_both(id, "open", ERASED)).await;
+
+                let (status, Json(answer)) = subject_erase_in_rounds(
+                    &state,
+                    erasure_body(),
+                    &AdminActor::anonymous(),
+                    Duration::from_secs(1),
+                    &|| Box::pin(async {}),
+                )
+                .await;
+
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+                let error = answer["error"].as_str().expect("error");
+                assert!(error.contains(&id.to_string()), "{answer}");
+                assert_eq!(rows_left(&pool, id).await, 3, "nothing erased");
+                assert!(filed.in_spool(ERASED));
+
+                filed.append(vec![committed(id, "open")]).await;
+                let (status, answer) = erase(&state).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(rows_left(&pool, id).await, 0);
+                assert!(!filed.in_files(ERASED));
+                filed.close().await;
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn a_telemetry_store_that_is_down_does_not_hold_an_erasure() {
+                let (pool, _) = engine_database().await;
+                let (mut state, blind) = erasing(&pool, &[DEP_A]);
+                let filed = Filed::wire(&mut state, true).await;
+                let id = park_in(&pool, DEP_A, &blind).await;
+                let mut events = in_both(id, "done", ERASED);
+                events.push(clear("otel", id, "done", ERASED));
+                events.push(committed(id, "done"));
+                filed.append(events).await;
+
+                let (status, answer) = erase_at_once(&state).await;
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert!(!filed.in_spool(ERASED), "its record has no value");
+                assert!(!filed.in_files(ERASED));
+                filed.close().await;
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_erasure_stopped_at_the_files_is_finished_by_the_next_call() {
+                let (pool, _) = engine_database().await;
+                let (mut state, blind) = erasing(&pool, &[DEP_A]);
+                let filed = Filed::wire(&mut state, false).await;
+                let id = park_in(&pool, DEP_A, &blind).await;
+                let mut events = in_both(id, "done", ERASED);
+                events.push(committed(id, "done"));
+                filed.append(events).await;
+                filed.shipped().await;
+                let (files, away) = (filed.dir.join("files"), filed.dir.join("away"));
+                std::fs::rename(&files, &away).expect("move away");
+
+                let (status, answer) = erase(&state).await;
+
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+                assert_eq!(rows_left(&pool, id).await, 1, "the subject row stands");
+                std::fs::rename(&away, &files).expect("move back");
+                let (status, answer) = erase(&state).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(rows_left(&pool, id).await, 0);
+                assert!(!filed.in_files(ERASED));
+                assert!(!filed.in_spool(ERASED));
+                filed.close().await;
+            }
+
+            #[ignore = "docker"]
+            #[tokio::test]
+            async fn an_erasure_during_a_migrations_journal_carry_leaves_nothing_in_clear() {
+                let (pool, _) = engine_database().await;
+                let (mut state, blind) = erasing(&pool, &[DEP_A, DEP_B]);
+                let audit = fresh_audit_pool().await;
+                set_audit(&mut state, &audit);
+                let id = park_in(&pool, DEP_A, &blind).await;
+                audit_event(
+                    &audit,
+                    id,
+                    1,
+                    "NODE_ENTERED",
+                    serde_json::json!({"ssn": "000-00-0000"}).to_string(),
+                )
+                .await;
+                let moved = Arc::new(AtomicBool::new(false));
+                let (once, mover) = (moved.clone(), pool.clone());
+                let move_once =
+                    move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+                        let first = !once.swap(true, std::sync::atomic::Ordering::SeqCst);
+                        let mover = mover.clone();
+                        Box::pin(async move {
+                            if first {
+                                move_instance(mover, id, DEP_A, DEP_B).await;
+                            }
+                        })
+                    };
+
+                let (status, Json(answer)) = subject_erase_in_rounds(
+                    &state,
+                    erasure_body(),
+                    &AdminActor::anonymous(),
+                    AUDIT_CARRY_SHIP_TIMEOUT,
+                    &move_once,
+                )
+                .await;
+                carry_migrated_journal(
+                    Some((&audit, owner_in(&audit, &audit).await)),
+                    None,
+                    None,
+                    None,
+                    &pin(DEP_A),
+                    &pin(DEP_B),
+                    id,
+                )
+                .await
+                .expect("carry");
+
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(rows_left(&pool, id).await, 0);
+                let left = payloads(&audit, id).await;
+                assert!(left.iter().all(|p| *p == serde_json::json!({})), "{left:?}");
+                let journal = own_store(&audit)
+                    .await
+                    .list_for_instance(&pin(DEP_B), id, 0, 100)
+                    .await
+                    .expect("journal");
+                assert!(!journal.is_empty(), "the journal was carried");
+                assert!(
+                    journal
+                        .iter()
+                        .all(|r| !r.payload_json.contains("000-00-0000")),
+                    "nothing in clear under the target"
+                );
+            }
         }
     }
 }

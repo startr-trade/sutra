@@ -416,7 +416,7 @@ pub(crate) fn spawn_kafka_channels_with_intake(
         Some(pool) if inbound.iter().any(|d| d.singleton()) => {
             Some(Arc::new(DbLeaderElection::with_defaults(
                 Arc::new(PgLeaseHandle(PgLeaseStore::new(pool.clone()))),
-                None,
+                intake.lease_identity(),
                 handle.clone(),
             )))
         }

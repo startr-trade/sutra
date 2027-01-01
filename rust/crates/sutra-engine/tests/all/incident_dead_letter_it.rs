@@ -261,6 +261,12 @@ fn commit_failed_marks_the_instance_and_resolves_its_waits_in_one_step() {
         &[],
     ))
     .expect("park commits");
+    rt.block_on(sutra_channels::bridge::InstanceBridge::claim_instance(
+        &bridge,
+        &exec_dep,
+        instance_id,
+    ))
+    .expect("claim");
 
     rt.block_on(sutra_channels::bridge::InstanceBridge::commit_failed(
         &bridge,

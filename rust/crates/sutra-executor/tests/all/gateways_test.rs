@@ -11,8 +11,8 @@ use crate::common::*;
 use sutra_bpmn::Node;
 use sutra_executor::executor::feel_condition_evaluator;
 use sutra_executor::{
-    CollectingSink, DecisionEngine, DecisionEngineRegistry, DecisionRegistry, EmissionSink,
-    TaskRegistry, TokenExecutor, Variables,
+    CollectingSink, DecisionEngine, DecisionEngineRegistry, DecisionRegistry, DeploymentId,
+    EmissionSink, StatefulExecResult, TaskRegistry, TokenExecutor, Variables,
 };
 use sutra_feel::FeelValue;
 
@@ -913,4 +913,252 @@ async fn the_item_and_loop_counter_stay_after_the_loop() {
     let (_, result) = entries_seen(vec![string("alpha"), string("gamma")], &[]).await;
     assert_eq!(result.output("entry"), Some(&string("gamma")));
     assert_eq!(result.output("loopCounter"), Some(&num(1)));
+}
+
+// ---- a looped activity emits once per iteration ----------------------------------------------
+
+const MULTI_INSTANCE_OVER_ITEMS: &str = r#"<bpmn:multiInstanceLoopCharacteristics>
+  <bpmn:loopDataInputRef>items</bpmn:loopDataInputRef><bpmn:inputDataItem name="item"/>
+</bpmn:multiInstanceLoopCharacteristics>"#;
+
+const THREE_LAPS: &str = r#"<bpmn:standardLoopCharacteristics loopMaximum="3">
+  <bpmn:loopCondition>true</bpmn:loopCondition>
+</bpmn:standardLoopCharacteristics>"#;
+
+/// `S -> L -> E`, where `L` is a looped service task with `extension`.
+fn looped_emitter(extension: &str, marker: &str) -> String {
+    definitions(&process_xml(
+        "p1",
+        &format!(
+            r#"{}<bpmn:serviceTask id="L" implementation="${{emit}}">
+                 <bpmn:extensionElements>{extension}</bpmn:extensionElements>{marker}
+               </bpmn:serviceTask>{}{}"#,
+            start("S"),
+            end("E"),
+            seq(&["S", "L", "E"])
+        ),
+    ))
+}
+
+#[tokio::test]
+async fn a_looped_service_task_sends_and_replies_each_iteration() {
+    for (binding, kind) in [
+        (r#"<q:send destination="https://example.com/s"/>"#, "Send"),
+        (r#"<q:reply destination="https://example.com/r"/>"#, "Reply"),
+    ] {
+        for (marker, bodies) in [
+            (MULTI_INSTANCE_OVER_ITEMS, ["a", "b", "c"]),
+            (THREE_LAPS, ["0", "1", "2"]),
+        ] {
+            let harness = harness(&looped_emitter(binding, marker));
+            harness
+                .run_with(vars(&[(
+                    "items",
+                    sutra_feel::FeelValue::List(vec![string("a"), string("b"), string("c")]),
+                )]))
+                .await
+                .unwrap();
+            let emissions = harness.sink.emissions();
+            let sent: Vec<(String, String)> = emissions
+                .iter()
+                .map(|e| (format!("{:?}", e.kind), e.body_utf8()))
+                .collect();
+            let expected: Vec<(String, String)> = bodies
+                .iter()
+                .map(|b| (kind.to_string(), b.to_string()))
+                .collect();
+            assert_eq!(sent, expected, "{binding} {marker}");
+            let keys: std::collections::HashSet<&str> =
+                emissions.iter().map(|e| e.outbox_key.as_str()).collect();
+            assert_eq!(keys.len(), 3, "one key per emission");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_looped_service_task_with_an_unsendable_reply_fails() {
+    let harness = harness(&looped_emitter(r#"<q:reply required="true"/>"#, THREE_LAPS));
+    harness
+        .fails_with("SUTRA.OUTBOUND.REPLY_DEST_REQUIRED_NOT_SET")
+        .await;
+}
+
+#[tokio::test]
+async fn a_looped_reply_without_a_destination_emits_nothing() {
+    let harness = harness(&looped_emitter("<q:reply/>", THREE_LAPS));
+    let (outputs, _) = harness.complete().await;
+    assert!(harness.sink.emissions().is_empty());
+    assert_eq!(outputs.get("responseBody"), Some(&string("2")));
+}
+
+// ---- when an inclusive join opens ---------------------------------------------------------
+
+/// A process `p1` of `body`.
+fn p1(body: &[String]) -> String {
+    definitions(&process_xml("p1", &body.concat()))
+}
+
+fn gateway(tag: &str, id: &str) -> String {
+    format!(r#"<bpmn:{tag} id="{id}"/>"#)
+}
+
+/// Runs `bpmn` to its end and returns the tasks that ran.
+async fn ran(bpmn: &str) -> Vec<String> {
+    let harness = harness(bpmn);
+    harness.complete().await;
+    harness.ran()
+}
+
+#[tokio::test]
+async fn a_parallel_fork_opens_an_inclusive_join_once() {
+    let bpmn = p1(&[
+        start("S"),
+        gateway("parallelGateway", "F"),
+        task("a"),
+        task("b"),
+        gateway("inclusiveGateway", "J"),
+        task("c"),
+        end("E"),
+        seq(&["S", "F", "a", "J", "c", "E"]),
+        seq(&["F", "b", "J"]),
+    ]);
+    assert_eq!(ran(&bpmn).await, ["a", "b", "c"]);
+}
+
+#[tokio::test]
+async fn an_inclusive_join_opens_when_a_branch_turns_away() {
+    let turning = |before: String, id: &str| {
+        p1(&[
+            start("S"),
+            gateway("inclusiveGateway", "F"),
+            task("a"),
+            before,
+            r#"<bpmn:exclusiveGateway id="X" default="f_X_Away"/>"#.to_string(),
+            gateway("inclusiveGateway", "J"),
+            task("c"),
+            end("E"),
+            end("Away"),
+            seq(&["S", "F", "a", "J", "c", "E"]),
+            seq(&["F", id, "X", "Away"]),
+            never_flow("X", "J"),
+        ])
+    };
+    assert_eq!(ran(&turning(task("b"), "b")).await, ["a", "b", "c"]);
+
+    let bpmn = turning(r#"<bpmn:userTask id="W"/>"#.to_string(), "W");
+    let harness = harness(&bpmn);
+    let Ok(StatefulExecResult::Suspended {
+        completed_nodes,
+        waiting_nodes,
+        variables,
+        ..
+    }) = harness.run().await
+    else {
+        panic!("expected a park");
+    };
+    assert_eq!(harness.ran(), ["a"]);
+    let done = harness
+        .executor
+        .resume(
+            &harness.process,
+            "11111111-2222-4333-8444-555555555555",
+            &completed_nodes,
+            variables,
+            "W",
+            &Variables::new(),
+            DeploymentId::unresolved(),
+            Default::default(),
+            None,
+            &waiting_nodes,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .expect("resume runs");
+    assert!(done.is_completed(), "{done:?}");
+    assert_eq!(harness.ran(), ["a", "c"]);
+}
+
+#[tokio::test]
+async fn two_inclusive_joins_open_in_their_order() {
+    // One behind the other.
+    let bpmn = p1(&[
+        start("S"),
+        gateway("parallelGateway", "F"),
+        task("a"),
+        task("b"),
+        task("d"),
+        gateway("inclusiveGateway", "J2"),
+        gateway("inclusiveGateway", "J1"),
+        task("c"),
+        task("e"),
+        end("E"),
+        seq(&["S", "F", "a", "J1", "c", "J2", "e", "E"]),
+        seq(&["F", "b", "J1"]),
+        seq(&["F", "d", "J2"]),
+    ]);
+    assert_eq!(ran(&bpmn).await, ["a", "b", "d", "c", "e"]);
+
+    // Each reachable from the other: the first in the document opens first.
+    let bpmn = p1(&[
+        start("S"),
+        gateway("parallelGateway", "F"),
+        task("a"),
+        task("b"),
+        gateway("inclusiveGateway", "J1"),
+        gateway("inclusiveGateway", "J2"),
+        task("p"),
+        task("q"),
+        r#"<bpmn:exclusiveGateway id="X1" default="f_X1_E1"/>"#.to_string(),
+        r#"<bpmn:exclusiveGateway id="X2" default="f_X2_E2"/>"#.to_string(),
+        end("E1"),
+        end("E2"),
+        seq(&["S", "F", "a", "J1", "p", "X1", "E1"]),
+        seq(&["F", "b", "J2", "q", "X2", "E2"]),
+        never_flow("X1", "J2"),
+        never_flow("X2", "J1"),
+    ]);
+    assert_eq!(ran(&bpmn).await, ["a", "b", "p", "q"]);
+}
+
+#[tokio::test]
+async fn a_terminate_end_event_drops_what_a_join_holds() {
+    let bpmn = p1(&[
+        start("S"),
+        gateway("parallelGateway", "F"),
+        task("a"),
+        task("d"),
+        task("b"),
+        gateway("inclusiveGateway", "J"),
+        task("c"),
+        end("E"),
+        element("endEvent", "Stop", "<bpmn:terminateEventDefinition/>"),
+        seq(&["S", "F", "a", "J", "c", "E"]),
+        seq(&["F", "d", "J"]),
+        seq(&["F", "b", "Stop"]),
+    ]);
+    assert_eq!(ran(&bpmn).await, ["a", "d", "b"]);
+}
+
+#[tokio::test]
+async fn two_tokens_over_one_flow_do_not_open_a_parallel_join() {
+    let bpmn = p1(&[
+        start("S"),
+        gateway("parallelGateway", "F"),
+        task("a"),
+        task("b"),
+        task("d"),
+        gateway("exclusiveGateway", "M"),
+        r#"<bpmn:exclusiveGateway id="X" default="f_X_Away"/>"#.to_string(),
+        gateway("parallelGateway", "J"),
+        task("c"),
+        end("E"),
+        end("Away"),
+        seq(&["S", "F", "a", "M", "J", "c", "E"]),
+        seq(&["F", "b", "M"]),
+        seq(&["F", "d", "X", "Away"]),
+        never_flow("X", "J"),
+    ]);
+    assert_eq!(ran(&bpmn).await, ["a", "b", "d"]);
 }

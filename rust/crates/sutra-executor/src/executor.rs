@@ -22,21 +22,29 @@ use std::time::Instant;
 use async_recursion::async_recursion;
 
 use sutra_bpmn::model::{
-    BoundaryKind, DataMapping, Node, ParamBinding, ProcessDefinition, SequenceFlow, StoreWrite,
-    ThrowKind,
+    BoundaryKind, DataMapping, EndThrow, Node, ParamBinding, ProcessDefinition, SequenceFlow,
+    StoreWrite, ThrowKind,
 };
 use sutra_bpmn::qbindings::{NodeBindings, OnNoMatch, ReplyBinding, ReplyMode, SendBinding};
 use sutra_bpmn::SutraError;
 use sutra_feel::FeelValue;
 
+use crate::audit_point::{audit_point_record, AuditPointRecord, MessageTextPolicy};
 use crate::codes;
-use crate::coverage::{CoverageCorrelation, CoverageFragment, CoverageMetricStore};
+use crate::coverage::{
+    encode_coverage_cycle, CoverageCorrelation, CoverageCycle, CoverageFragment,
+    CoverageMetricStore, COVERAGE_CYCLE_HEADER,
+};
 use crate::datastore::{DataStore, DataStoreRegistry, DataStoreTx, StoreError};
 use crate::deployment::{ArtifactType, DeploymentId};
 use crate::emission::{CloudEventLite, Emission, EmissionKind, EmissionSink};
 use crate::error::ExecError;
+use crate::failure_text::{decode_reads_protected, mask_failure_text};
+use crate::gateway_state::{CarriedState, GatewayState};
 use crate::listener::{
-    DispatchEvent, ExecutionListener, InstanceEvent, ReplyEvent, TaskEvent, TimerEvent, TokenEvent,
+    bounded_masked_list, masked_items_of_list, named_item, redaction_list, ClearAudit,
+    DispatchEvent, ExecutionListener, InstanceEvent, MaskedItem, MaskedPart, MaskedSpan,
+    ReplyEvent, TaskEvent, TimerEvent, TokenEvent, REDACT_SENSITIVE_VARIABLE, REDACT_SENT_MESSAGE,
 };
 use crate::registry::{
     AuthRef, AuthRefResolverRegistry, DecisionEngineRegistry, DecisionRegistry, ScriptRegistry,
@@ -107,6 +115,9 @@ pub struct TimerWait {
 /// carries the end-event outputs exactly like [`ExecResult`]; `Suspended` carries the
 /// snapshot the persistence layer encodes so a later relay can resume.
 #[derive(Debug, Clone)]
+// One value for each pass, moved once to whoever commits it: the difference in size does not pay
+// for an indirection in the public shape.
+#[allow(clippy::large_enum_variant)]
 pub enum StatefulExecResult {
     Completed {
         instance_id: String,
@@ -167,6 +178,9 @@ pub enum StatefulExecResult {
         /// iteration of that wait, never a continuation of the old one. On a first pass every
         /// waiting node is fresh.
         fresh_waits: Vec<String>,
+        /// The tokens that wait at converging gateways, for the next pass. The park step
+        /// persists it and a later resume gives it back.
+        carried: CarriedState,
     },
 }
 
@@ -221,7 +235,15 @@ pub struct TokenExecutor {
     outbound_channels: Arc<crate::registry::OutboundChannelRegistry>,
     uuid_supplier: Box<dyn Fn() -> String>,
     now_supplier: Box<dyn Fn() -> String>,
+    /// The end of the redaction-off window for a deployment, while one is open for it.
+    redaction_window: Option<Rc<RedactionWindowSeam>>,
+    /// Whether a named audit point keeps message text, and how much of it.
+    message_text: MessageTextPolicy,
 }
+
+/// Whether redaction is off for a deployment (by its id and instance labels): the window's end
+/// when it is.
+pub type RedactionWindowSeam = dyn Fn(&DeploymentId, &BTreeMap<String, String>) -> Option<String>;
 
 /// `TokenExecutor` builder — the executor's wiring surface.
 pub struct Builder {
@@ -233,7 +255,14 @@ pub struct Builder {
 #[derive(Debug, Clone)]
 pub struct MessageDecodeOutcome {
     pub value: FeelValue,
-    pub masked: Option<FeelValue>,
+    pub masked: Option<MaskedProjection>,
+}
+
+/// A decoded value as every surface may show it, and the places it masks.
+#[derive(Debug, Clone)]
+pub struct MaskedProjection {
+    pub projection: FeelValue,
+    pub spans: Vec<MaskedSpan>,
 }
 
 /// Why a `<q:decode>` produced nothing.
@@ -253,6 +282,9 @@ pub enum MessageDecodeFailureKind {
 pub struct MessageDecodeFailure {
     pub kind: MessageDecodeFailureKind,
     pub detail: String,
+    /// The codes of what refused the text, without paths or messages: all that may be quoted when
+    /// the text is protected. Empty for a failure that does not come from the codec.
+    pub codes: String,
 }
 
 /// The codec side of `<q:decode>`. The executor has no codec dependency, so the channel layer
@@ -301,6 +333,9 @@ pub trait OutboundSealSeam {
     ) -> Result<Option<Vec<u8>>, String>;
 }
 
+/// The span attribute that names the end of a redaction-off window.
+const SPAN_REDACTION_OFF: &str = "sutra.redaction_off";
+
 /// The variable every outbound emission binds: a read-only view of what was sent.
 pub const SENT_VARIABLE: &str = "sent";
 
@@ -345,6 +380,8 @@ impl TokenExecutor {
                 message_decode_seam: None,
                 outbound_seal_seam: None,
                 uuid_supplier: Box::new(new_uuid),
+                redaction_window: None,
+                message_text: MessageTextPolicy::default(),
                 now_supplier: Box::new(now_utc),
             },
         }
@@ -434,8 +471,10 @@ impl TokenExecutor {
             deployment.id = %deployment.value(),
             process.id = %process.id,
             instance.id = %instance_id,
-        )
-        .entered();
+            sutra.redaction_off = tracing::field::Empty,
+        );
+        self.mark_span(&_span, &deployment, &labels);
+        let _span = _span.entered();
         let ctx = Rc::new(RefCell::new(InnerCtx {
             deployment: deployment.clone(),
             labels: labels.clone(),
@@ -444,11 +483,19 @@ impl TokenExecutor {
             module_version: String::new(),
             simulation: false,
             variables: initial_variables,
+            failure_masked: Vec::new(),
         }));
 
         let audit_sink = self.effective_audit_sink(process);
-        let audit_keys =
+        let (audit_keys, masked_keys) =
             self.audit_correlation_of(process, audit_sink.is_some(), &ctx.borrow().variables);
+        let clear = self.clear_audit(
+            process,
+            audit_sink.is_some(),
+            &ctx.borrow().variables,
+            &deployment,
+            &labels,
+        );
         let instance_event = InstanceEvent {
             deployment: deployment.clone(),
             labels: labels.clone(),
@@ -457,10 +504,15 @@ impl TokenExecutor {
             module_version: process.module_version.clone(),
             audit_sink,
             correlation: audit_keys,
+            masked: bounded_masked_list(masked_keys),
+            clear,
         };
         self.notify(|l| l.on_instance_started(&instance_event));
 
         let mut state = ExecutionState::new(process, deployment, labels, instance_id, ctx);
+        state.cycle = self
+            .cycle_at_start(&state.deployment, correlation.cycle.as_deref())
+            .await;
         state.correlation = correlation;
         let start = match start_node_id {
             Some(s) if !s.trim().is_empty() => s.to_string(),
@@ -479,9 +531,15 @@ impl TokenExecutor {
             }
         });
         if let Err(signal) = outcome {
-            let e = signal_to_error(signal, &state);
+            let window = self.clear_window(&state.deployment, &state.labels);
+            let (e, masked) = masked_error(
+                signal_to_error(signal, &state),
+                state.process,
+                &state.ctx.borrow().variables,
+                window.as_deref(),
+            );
             let d = e.to_diagnostic();
-            let failed = self.instance_event_now(&instance_event, &state);
+            let failed = self.failed_event(&instance_event, &state, masked, &d);
             self.notify(|l| l.on_instance_failed(&failed, &d));
             return Err(e);
         }
@@ -541,8 +599,10 @@ impl TokenExecutor {
             deployment.id = %deployment.value(),
             process.id = %process.id,
             instance.id = %instance_id,
-        )
-        .entered();
+            sutra.redaction_off = tracing::field::Empty,
+        );
+        self.mark_span(&_span, &deployment, &labels);
+        let _span = _span.entered();
         let ctx = Rc::new(RefCell::new(InnerCtx {
             deployment: deployment.clone(),
             labels: labels.clone(),
@@ -551,11 +611,19 @@ impl TokenExecutor {
             module_version: String::new(),
             simulation: false,
             variables: initial_variables,
+            failure_masked: Vec::new(),
         }));
 
         let audit_sink = self.effective_audit_sink(process);
-        let audit_keys =
+        let (audit_keys, masked_keys) =
             self.audit_correlation_of(process, audit_sink.is_some(), &ctx.borrow().variables);
+        let clear = self.clear_audit(
+            process,
+            audit_sink.is_some(),
+            &ctx.borrow().variables,
+            &deployment,
+            &labels,
+        );
         let instance_event = InstanceEvent {
             deployment: deployment.clone(),
             labels: labels.clone(),
@@ -564,10 +632,15 @@ impl TokenExecutor {
             module_version: process.module_version.clone(),
             audit_sink,
             correlation: audit_keys,
+            masked: bounded_masked_list(masked_keys),
+            clear,
         };
         self.notify(|l| l.on_instance_started(&instance_event));
 
         let mut state = ExecutionState::new(process, deployment, labels, instance_id, ctx);
+        state.cycle = self
+            .cycle_at_start(&state.deployment, correlation.cycle.as_deref())
+            .await;
         state.correlation = correlation;
         let start = match start_node_id {
             Some(s) if !s.trim().is_empty() => s.to_string(),
@@ -626,6 +699,7 @@ impl TokenExecutor {
             None,
             false,
             CoverageCorrelation::default(),
+            &CarriedState::default(),
         )
         .await
     }
@@ -657,6 +731,7 @@ impl TokenExecutor {
         prior_coverage: &BTreeMap<String, u64>,
         prior_retry_attempts: &BTreeMap<String, u32>,
         prior_retry_backoff: &BTreeMap<String, String>,
+        carried: &CarriedState,
     ) -> Result<StatefulExecResult, ExecError> {
         self.resume_inner(
             process,
@@ -676,6 +751,7 @@ impl TokenExecutor {
             None,
             true,
             CoverageCorrelation::default(),
+            carried,
         )
         .await
     }
@@ -697,17 +773,30 @@ impl TokenExecutor {
         code: &str,
         message: &str,
     ) {
+        // No pass state here, so a process that protects anything shows none of the text.
+        let window = self.clear_window(deployment, labels);
+        let failure = mask_failure_text(process, None, message, window.as_deref());
+        let audit_sink = self.effective_audit_sink(process);
+        let clear = (audit_sink.is_some() && window.is_some()).then(|| {
+            Box::new(ClearAudit {
+                failure: failure.clear.clone(),
+                ..Default::default()
+            })
+        });
         let instance_event = InstanceEvent {
             deployment: deployment.clone(),
             labels: labels.clone(),
             instance_id: instance_id.to_string(),
             process_id: process.id.clone(),
             module_version: process.module_version.clone(),
-            audit_sink: self.effective_audit_sink(process),
+            audit_sink,
             // The dispatcher holds no pass variables here; the event carries no keys.
             correlation: BTreeMap::new(),
+            masked: failure.masked,
+            clear,
         };
-        let d = ExecError::diag(code, message).to_diagnostic();
+        let mut d = ExecError::diag(code, failure.text).to_diagnostic();
+        d.clear = failure.clear.map(Box::new);
         self.notify(|l| l.on_instance_failed(&instance_event, &d));
     }
 
@@ -739,6 +828,7 @@ impl TokenExecutor {
         prior_coverage: &BTreeMap<String, u64>,
         prior_retry_attempts: &BTreeMap<String, u32>,
         prior_retry_backoff: &BTreeMap<String, String>,
+        carried: &CarriedState,
     ) -> Result<StatefulExecResult, ExecError> {
         self.resume_inner(
             process,
@@ -763,6 +853,7 @@ impl TokenExecutor {
             }),
             false,
             CoverageCorrelation::default(),
+            carried,
         )
         .await
     }
@@ -788,6 +879,7 @@ impl TokenExecutor {
         prior_retry_attempts: &BTreeMap<String, u32>,
         prior_retry_backoff: &BTreeMap<String, String>,
         correlation: CoverageCorrelation,
+        carried: &CarriedState,
     ) -> Result<StatefulExecResult, ExecError> {
         self.resume_inner(
             process,
@@ -807,6 +899,7 @@ impl TokenExecutor {
             None,
             false,
             correlation,
+            carried,
         )
         .await
     }
@@ -832,6 +925,7 @@ impl TokenExecutor {
         prior_coverage: &BTreeMap<String, u64>,
         prior_retry_attempts: &BTreeMap<String, u32>,
         prior_retry_backoff: &BTreeMap<String, String>,
+        carried: &CarriedState,
     ) -> Result<StatefulExecResult, ExecError> {
         let fired = match process.node(&fire.node_id) {
             Ok(Node::BoundaryEvent {
@@ -888,6 +982,7 @@ impl TokenExecutor {
             false,
             // A timer fire has no inbound message → no trace-id / correlation value.
             CoverageCorrelation::default(),
+            carried,
         )
         .await
     }
@@ -912,6 +1007,7 @@ impl TokenExecutor {
         channel_call_failure: Option<ChannelCallFailure>,
         explicit_redrive: bool,
         correlation: CoverageCorrelation,
+        carried: &CarriedState,
     ) -> Result<StatefulExecResult, ExecError> {
         if satisfied_wait_node.trim().is_empty() {
             return Err(ExecError::diag(
@@ -926,13 +1022,15 @@ impl TokenExecutor {
             process.id = %process.id,
             instance.id = %instance_id,
             node.id = %satisfied_wait_node,
-        )
-        .entered();
+            sutra.redaction_off = tracing::field::Empty,
+        );
+        self.mark_span(&_span, &deployment, &labels);
+        let _span = _span.entered();
 
         // Restored snapshot variables merged with the relay's (relay wins on key collision
-        // — it is the fresher decision/payload).
+        // — it is the fresher decision/payload). A replaced value takes its masked form with it.
         let mut merged = prior_variables;
-        merged.merge(relay_variables);
+        merged.merge_message(relay_variables);
 
         let ctx = Rc::new(RefCell::new(InnerCtx {
             deployment: deployment.clone(),
@@ -942,11 +1040,19 @@ impl TokenExecutor {
             module_version: String::new(),
             simulation: false,
             variables: merged,
+            failure_masked: Vec::new(),
         }));
 
         let audit_sink = self.effective_audit_sink(process);
-        let audit_keys =
+        let (audit_keys, masked_keys) =
             self.audit_correlation_of(process, audit_sink.is_some(), &ctx.borrow().variables);
+        let clear = self.clear_audit(
+            process,
+            audit_sink.is_some(),
+            &ctx.borrow().variables,
+            &deployment,
+            &labels,
+        );
         let instance_event = InstanceEvent {
             deployment: deployment.clone(),
             labels: labels.clone(),
@@ -955,6 +1061,8 @@ impl TokenExecutor {
             module_version: process.module_version.clone(),
             audit_sink,
             correlation: audit_keys,
+            masked: bounded_masked_list(masked_keys),
+            clear,
         };
         // No on_instance_started — this is a continuation of the original pass.
         self.notify(|l| l.on_instance_resumed(&instance_event));
@@ -962,6 +1070,7 @@ impl TokenExecutor {
         let mut state =
             ExecutionState::new(process, deployment, labels, instance_id.to_string(), ctx);
         state.correlation = correlation;
+        state.cycle = carried.cycle.clone();
         // Is the satisfied node a channel-call task? Its retry re-drive discrimination is
         // EXPLICIT (the caller's verdict, from the durable backoff marker) — the inference
         // below is unsound for it, because a relay CAN name a channel-call node mid-retry.
@@ -1004,8 +1113,10 @@ impl TokenExecutor {
         for node in completed_nodes {
             state.push_prior_completed(node);
         }
+        state.prior_history = completed_nodes.to_vec();
         if fired_timer.is_none() && !retry_redrive && !failure_delivery {
             state.push_prior_completed(satisfied_wait_node);
+            state.prior_history.push(satisfied_wait_node.to_string());
         }
         // Carry the durable attempt budget forward. Every resume seeds it, not just a retry
         // re-drive: a parallel branch's relay can re-park an instance whose OTHER branch sits on a
@@ -1084,21 +1195,27 @@ impl TokenExecutor {
             _ => process.start_event()?.id().to_string(),
         };
 
-        // Phase 1 — reconstruct the join arrivals of tokens that already moved on, by walking
-        // the completed part of the graph from the start event. Side-effect free by
+        // Phase 1 — the tokens that wait at converging gateways. A snapshot that stores them
+        // gives them back as they were. Without them, they are reconstructed by walking the
+        // completed part of the graph from the start event. The walk is side-effect free by
         // construction (see `ghost_step`); a ghost that cannot proceed is simply dropped.
-        state.ghost = true;
         state.resume_entry = Some(entry.node().to_string());
-        state.work.push_back(start);
-        while let Some(node_id) = state.work.pop_front() {
-            if self.run_node(&node_id, &mut state).await.is_err() {
-                // A ghost a gateway cannot route (its condition no longer evaluates, no flow
-                // matches) carries no live token — dropping it loses nothing that exists.
-                continue;
+        if let Some(gateways) = &carried.gateways {
+            state.restore_gateways(gateways);
+            state.visited.extend(completed_nodes.iter().cloned());
+        } else {
+            state.ghost = true;
+            state.work.push_back(start);
+            while let Some(node_id) = self.next_node(&mut state, &[]) {
+                if self.run_node(&node_id, &mut state).await.is_err() {
+                    // A ghost a gateway cannot route (its condition no longer evaluates, no
+                    // flow matches) carries no live token — dropping it loses nothing that
+                    // exists.
+                    continue;
+                }
             }
+            state.ghost = false;
         }
-        state.ghost = false;
-        state.work.clear();
 
         // Phase 2 — the live frontier. Every prior wait the entry does not consume stays
         // parked as it is (no re-send, no re-armed timer). The entry consumes its own wait
@@ -1117,6 +1234,18 @@ impl TokenExecutor {
                 // The satisfied wait is where the token leaves: report it (its park reported
                 // only the entry), so the journal records the wait the resume came through.
                 let audit_sink = self.resolve_token_audit(&node, &state).left;
+                let (correlation, masked) = self.audit_correlation_of(
+                    process,
+                    audit_sink.is_some(),
+                    &state.ctx.borrow().variables,
+                );
+                let clear = self.clear_audit(
+                    process,
+                    audit_sink.is_some(),
+                    &state.ctx.borrow().variables,
+                    &state.deployment,
+                    &state.labels,
+                );
                 let left = TokenEvent {
                     deployment: state.deployment.clone(),
                     labels: state.labels.clone(),
@@ -1126,15 +1255,15 @@ impl TokenExecutor {
                         .node(&node)
                         .map(|n| node_type(n).to_string())
                         .unwrap_or_default(),
-                    correlation: self.audit_correlation_of(
-                        process,
-                        audit_sink.is_some(),
-                        &state.ctx.borrow().variables,
-                    ),
+                    correlation,
+                    masked: bounded_masked_list(masked),
                     audit_sink,
                     payload_json: None,
+                    clear,
+                    point: None,
+                    trace_id: None,
                 };
-                self.notify(|l| l.on_token_left(&left));
+                self.notify_left(&left, &state);
                 state.visited.insert(node.clone());
                 self.enqueue_outgoing(&node, &mut state);
             }
@@ -1153,9 +1282,15 @@ impl TokenExecutor {
         start_node_id: Option<&str>,
     ) -> Result<StatefulExecResult, ExecError> {
         if let Err(signal) = self.run_to_quiescence(&mut state).await {
-            let e = signal_to_error(signal, &state);
+            let window = self.clear_window(&state.deployment, &state.labels);
+            let (e, masked) = masked_error(
+                signal_to_error(signal, &state),
+                state.process,
+                &state.ctx.borrow().variables,
+                window.as_deref(),
+            );
             let d = e.to_diagnostic();
-            let failed = self.instance_event_now(instance_event, &state);
+            let failed = self.failed_event(instance_event, &state, masked, &d);
             self.notify(|l| l.on_instance_failed(&failed, &d));
             return Err(e);
         }
@@ -1163,15 +1298,11 @@ impl TokenExecutor {
         if !state.waiting.is_empty() {
             let suspended = self.instance_event_now(instance_event, &state);
             self.notify(|l| l.on_instance_suspended(&suspended));
-            // Union of nodes done before this pass and during it — insertion-ordered,
-            // deduplicated (an insertion-ordered set).
-            let mut completed = state.prior_completed_ordered.clone();
-            let mut seen: HashSet<String> = completed.iter().cloned().collect();
-            for id in &state.completed_activities {
-                if seen.insert(id.clone()) {
-                    completed.push(id.clone());
-                }
-            }
+            let completed = merge_completed(
+                state.process,
+                &state.prior_history,
+                &state.completed_activities,
+            );
             return Ok(StatefulExecResult::Suspended {
                 instance_id: state.instance_id.clone(),
                 waiting_nodes: state.waiting.clone(),
@@ -1186,6 +1317,10 @@ impl TokenExecutor {
                 retry_attempts: state.retry_attempts.clone(),
                 retry_backoff: state.retry_backoff.clone(),
                 fresh_waits: state.fresh_waits.clone(),
+                carried: CarriedState {
+                    gateways: has_converging_join(state.process).then(|| state.gateway_state()),
+                    cycle: state.cycle.clone(),
+                },
             });
         }
         if !state.reached_end {
@@ -1216,16 +1351,198 @@ impl TokenExecutor {
 
     /// Drain the worklist, routing BPMN error signals to their boundary handlers.
     async fn run_to_quiescence(&self, state: &mut ExecutionState<'_>) -> Result<(), Signal> {
-        while let Some(node_id) = state.work.pop_front() {
-            match self.run_node(&node_id, state).await {
-                Ok(()) => {}
+        while let Some(node_id) = self.next_node(state, &[]) {
+            let stepped = match self.run_node(&node_id, state).await {
                 Err(Signal::BpmnError { source, code }) => {
-                    self.route_error(&source, &code, state).await?;
+                    self.route_error(&source, &code, state).await
                 }
-                Err(other) => return Err(other),
-            }
+                other => other,
+            };
+            self.catch_escalation(stepped, state)?;
         }
         Ok(())
+    }
+
+    /// The node that runs next. When the list is empty, opens one inclusive join that is free
+    /// ([`free_join`]) and goes on with what is behind it. `coming`: nodes this scope will still
+    /// put a token on by itself (the later start nodes of an ad-hoc sub-process).
+    fn next_node(&self, state: &mut ExecutionState<'_>, coming: &[String]) -> Option<String> {
+        loop {
+            if let Some(node) = state.work.pop_front() {
+                return Some(node);
+            }
+            let join = free_join(state, coming).or_else(|| {
+                // A join that something behind was reached from had opened in an earlier pass.
+                if !state.ghost {
+                    return None;
+                }
+                state
+                    .process
+                    .nodes()
+                    .iter()
+                    .map(Node::id)
+                    .find(|id| state.work.held.contains_key(*id) && went_on(state, id))
+                    .map(str::to_string)
+            })?;
+            // Each arrival was reported as entering and leaving, so opening reports no token.
+            state.work.escalated = state.work.held.remove(&join).unwrap_or(false);
+            self.enqueue_outgoing(&join, state);
+            state.visited.insert(join);
+        }
+    }
+
+    // ---- nested scopes --------------------------------------------------------
+
+    /// Run one node of a nested scope. An error is offered to the scope's own boundary events and
+    /// event sub-processes; one that leaves the scope is raised by `scope_id`.
+    #[async_recursion(?Send)]
+    async fn step_in_scope(
+        &self,
+        scope_id: &str,
+        node_id: &str,
+        state: &mut ExecutionState<'_>,
+    ) -> Result<(), Signal> {
+        let stepped = match self.run_node(node_id, state).await {
+            Err(Signal::BpmnError { source, code }) => {
+                let process = state.process;
+                if find_error_boundary(process, &source, &code).is_none()
+                    && find_error_event_sub_process(process, &code).is_none()
+                {
+                    Err(leaving(scope_id, source, code))
+                } else {
+                    match self.route_error(&source, &code, state).await {
+                        Err(Signal::BpmnError { source, code }) => {
+                            Err(leaving(scope_id, source, code))
+                        }
+                        other => other,
+                    }
+                }
+            }
+            other => other,
+        };
+        let stepped = self.catch_escalation(stepped, state);
+        // The scope is left: what was already told about it is finished first. A cancelled
+        // transaction is undone as a whole.
+        if matches!(
+            stepped,
+            Err(Signal::BpmnError { .. } | Signal::Escalation { .. })
+        ) {
+            self.finish_escalations(state).await?;
+        }
+        stepped
+    }
+
+    /// Before a scope ends early by an error: run the paths of the escalation boundaries that
+    /// did not interrupt, to their end or first wait, and nothing else of the scope. An error on
+    /// such a path goes to an error boundary in the scope, never to an event sub-process. What
+    /// nothing catches ends that token, because the scope is already ending by another error.
+    #[async_recursion(?Send)]
+    async fn finish_escalations(&self, state: &mut ExecutionState<'_>) -> Result<(), Signal> {
+        state.work.retain_escalated();
+        let outer = std::mem::replace(&mut state.finishing_escalations, true);
+        let mut result = Ok(());
+        while let Some(node_id) = self.next_node(state, &[]) {
+            let stepped = match self.run_node(&node_id, state).await {
+                Err(Signal::BpmnError { source, code }) => {
+                    match find_error_boundary(state.process, &source, &code) {
+                        Some(boundary_id) => {
+                            self.fire_error_boundary(boundary_id, state);
+                            Ok(())
+                        }
+                        None => Err(Signal::BpmnError { source, code }),
+                    }
+                }
+                other => other,
+            };
+            match self.catch_escalation(stepped, state) {
+                Ok(()) => {}
+                Err(Signal::Fatal(e)) => {
+                    result = Err(Signal::Fatal(e));
+                    break;
+                }
+                Err(Signal::BpmnError { source, code }) => tracing::warn!(
+                    node = %source,
+                    error = %code,
+                    "an error on an escalation path is not caught; its scope is already ending \
+                     by another error"
+                ),
+                Err(Signal::Escalation { boundary, .. }) => tracing::warn!(
+                    boundary = %boundary,
+                    "an escalation path escalates out of a scope that is already ending by an \
+                     error"
+                ),
+                Err(Signal::TxCancel) => tracing::warn!(
+                    node = %node_id,
+                    "an escalation path cancels in a scope that is already ending by an error"
+                ),
+            }
+        }
+        state.finishing_escalations = outer;
+        result
+    }
+
+    /// End every wait of this scope: the frontier, the fresh waits and the timers this pass
+    /// armed.
+    fn end_waits(&self, state: &mut ExecutionState<'_>) {
+        state.waiting.clear();
+        state.fresh_waits.clear();
+        for timer in std::mem::take(&mut state.timer_waits) {
+            let event = TimerEvent {
+                deployment: state.deployment.clone(),
+                labels: state.labels.clone(),
+                instance_id: state.instance_id.clone(),
+                node_id: timer.node_id,
+                due_at: timer.due_at,
+            };
+            self.notify(|l| l.on_timer_cancelled(&event));
+        }
+    }
+
+    /// An interrupting escalation on its way out: fire its boundary when it belongs to this
+    /// scope, else pass it one scope further.
+    fn catch_escalation(
+        &self,
+        stepped: Result<(), Signal>,
+        state: &mut ExecutionState<'_>,
+    ) -> Result<(), Signal> {
+        match stepped {
+            Err(Signal::Escalation { up: 0, boundary }) => {
+                self.fire_escalation_boundary(&boundary, state);
+                Ok(())
+            }
+            Err(Signal::Escalation { up, boundary }) => Err(Signal::Escalation {
+                up: up - 1,
+                boundary,
+            }),
+            other => other,
+        }
+    }
+
+    /// [`Self::step_in_scope`] until the scope has no token left.
+    #[async_recursion(?Send)]
+    async fn drain_scope(
+        &self,
+        scope_id: &str,
+        state: &mut ExecutionState<'_>,
+    ) -> Result<(), Signal> {
+        while let Some(node_id) = self.next_node(state, &[]) {
+            self.step_in_scope(scope_id, &node_id, state).await?;
+        }
+        Ok(())
+    }
+
+    /// Take back what [`ExecutionState::nested`] lent, on success and on error, and fire the
+    /// escalation boundaries of `parent` that caught something inside.
+    fn rejoin(&self, parent: &mut ExecutionState<'_>, nested: &mut ExecutionState<'_>) {
+        parent.store_tx = nested.store_tx.take();
+        parent.store_revs = std::mem::take(&mut nested.store_revs);
+        for (up, boundary) in std::mem::take(&mut nested.raised) {
+            if up == 0 {
+                self.fire_escalation_boundary(&boundary, parent);
+            } else {
+                parent.raised.push((up - 1, boundary));
+            }
+        }
     }
 
     // ---- node dispatch ---------------------------------------------------------
@@ -1247,19 +1564,39 @@ impl TokenExecutor {
         // of its leave event (each `None` when the plan records no such event) and the redacted
         // payload the entry carries when the process captures at payload level.
         let audit = self.resolve_token_audit(node_id, state);
+        let (correlation, masked_keys) = self.audit_correlation_of(
+            state.process,
+            audit.left.is_some(),
+            &state.ctx.borrow().variables,
+        );
+        let mut entered_masked = audit.payload_masked;
+        entered_masked.extend(masked_keys.iter().cloned());
+        // The unmasked values of the entry event, and then of the leave event.
+        let entered_audited = audit.entered.is_some();
+        let left_audited = audit.left.is_some();
+        let mut entered_clear = self.clear_audit(
+            state.process,
+            entered_audited || left_audited,
+            &state.ctx.borrow().variables,
+            &state.deployment,
+            &state.labels,
+        );
+        if let Some(clear) = &mut entered_clear {
+            clear.payload_json = audit.clear_payload;
+        }
         let mut token_event = TokenEvent {
             deployment: state.deployment.clone(),
             labels: state.labels.clone(),
             instance_id: state.instance_id.clone(),
             node_id: node_id.to_string(),
             node_type: node_type(node).to_string(),
-            correlation: self.audit_correlation_of(
-                state.process,
-                audit.left.is_some(),
-                &state.ctx.borrow().variables,
-            ),
+            correlation,
+            masked: bounded_masked_list(entered_masked),
             audit_sink: audit.entered,
             payload_json: audit.payload,
+            clear: entered_clear,
+            point: None,
+            trace_id: None,
         };
         // A reconstruction ghost reaches here only for a gateway, to rebuild its arrival counts.
         // It is not a token passing through, so it is not reported: the audit journal and every
@@ -1271,6 +1608,10 @@ impl TokenExecutor {
         // Every later use of the event is the node being left.
         token_event.audit_sink = audit.left;
         token_event.payload_json = None;
+        token_event.masked = bounded_masked_list(masked_keys);
+        if let Some(clear) = &mut token_event.clear {
+            clear.payload_json = None;
+        }
 
         let mut left_handled = false;
 
@@ -1339,36 +1680,19 @@ impl TokenExecutor {
                     self.enqueue_outgoing(node_id, state);
                 }
             }
-            Node::DataTask {
-                id, data_mapping, ..
-            } => {
-                self.run_data_task(id, data_mapping, state).await?;
-                state.completed_activities.push(id.clone());
-                self.emit_reply_if_bound(id, state)?;
-                self.enqueue_outgoing(node_id, state);
-            }
-            Node::ScriptTask {
-                id, script_file, ..
-            } => {
-                self.run_script_task(id, script_file, state)?;
-                state.completed_activities.push(id.clone());
-                self.enqueue_outgoing(node_id, state);
-            }
-            Node::BusinessRuleTask {
-                id, decision_file, ..
-            } => {
-                self.run_business_rule_task(id, decision_file, state)?;
-                state.completed_activities.push(id.clone());
-                self.enqueue_outgoing(node_id, state);
-            }
-            Node::ManualTask { id, .. } => {
-                // A manual task is work performed outside the engine: a no-op pass-through.
-                state.completed_activities.push(id.clone());
-                self.enqueue_outgoing(node_id, state);
-            }
-            Node::SendTask { id, .. } => {
-                state.completed_activities.push(id.clone());
-                self.emit_send_if_bound(id, state, true)?;
+            // Every other activity runs within the step, and then the token leaves it.
+            Node::DataTask { .. }
+            | Node::ScriptTask { .. }
+            | Node::BusinessRuleTask { .. }
+            | Node::ManualTask { .. }
+            | Node::SendTask { .. }
+            | Node::CallActivity { .. }
+            | Node::SubProcess { .. }
+            | Node::AdHocSubProcess { .. }
+            | Node::MultiInstance { .. }
+            | Node::StandardLoop { .. } => {
+                self.run_activity_inline(node, state).await?;
+                state.completed_activities.push(node_id.to_string());
                 self.enqueue_outgoing(node_id, state);
             }
             Node::UserTask { id, .. }
@@ -1457,84 +1781,19 @@ impl TokenExecutor {
                     left_handled = true;
                 }
             }
-            Node::CallActivity {
-                id, called_element, ..
-            } => {
-                self.run_call_activity(id, called_element, state).await?;
-                state.completed_activities.push(id.clone());
-                self.enqueue_outgoing(node_id, state);
-            }
-            Node::SubProcess { id, inner, .. } => {
-                self.run_embedded_sub_process(id, inner, state).await?;
-                state.completed_activities.push(id.clone());
-                self.enqueue_outgoing(node_id, state);
-            }
             Node::TransactionSubProcess { id, inner, .. } => {
-                let cancelled = self.run_transaction_sub_process(id, inner, state).await?;
-                state.completed_activities.push(id.clone());
-                if cancelled {
+                if self.run_transaction_sub_process(id, inner, state).await? {
+                    // A cancelled transaction has completed nothing: its boundary is recorded.
                     self.route_cancel_boundary(id, state)?;
                 } else {
+                    state.completed_activities.push(id.clone());
                     self.emit_reply_if_bound(id, state)?;
                     self.enqueue_outgoing(node_id, state);
                 }
             }
-            Node::AdHocSubProcess {
-                id,
-                inner,
-                completion_condition,
-                ..
-            } => {
-                self.run_ad_hoc_sub_process(inner, completion_condition.as_deref(), state)
-                    .await?;
-                state.completed_activities.push(id.clone());
-                self.enqueue_outgoing(node_id, state);
-            }
             Node::EventSubProcess { .. } => {
                 // Reached only via route_error; a token landing here directly is a no-op.
                 left_handled = true;
-            }
-            Node::MultiInstance {
-                id,
-                inner,
-                loop_cardinality,
-                loop_data_input_ref,
-                input_data_item,
-                completion_condition,
-                ..
-            } => {
-                self.run_multi_instance(
-                    id,
-                    inner,
-                    loop_cardinality.as_deref(),
-                    loop_data_input_ref.as_deref(),
-                    input_data_item.as_deref(),
-                    completion_condition.as_deref(),
-                    state,
-                )
-                .await?;
-                state.completed_activities.push(id.clone());
-                self.enqueue_outgoing(node_id, state);
-            }
-            Node::StandardLoop {
-                id,
-                inner,
-                loop_condition,
-                test_before,
-                loop_maximum,
-                ..
-            } => {
-                self.run_standard_loop(
-                    id,
-                    inner,
-                    loop_condition.as_deref(),
-                    *test_before,
-                    *loop_maximum,
-                    state,
-                )
-                .await?;
-                state.completed_activities.push(id.clone());
-                self.enqueue_outgoing(node_id, state);
             }
             Node::IntermediateThrowEvent {
                 id,
@@ -1543,27 +1802,27 @@ impl TokenExecutor {
                 reference,
                 ..
             } => match kind {
-                ThrowKind::Compensate => {
-                    self.fire_compensation(state, activity_ref.as_deref())
-                        .await?;
-                    self.enqueue_outgoing(node_id, state);
-                }
-                ThrowKind::Message => {
-                    self.emit_send_if_bound(id, state, true)?;
-                    self.enqueue_outgoing(node_id, state);
-                }
-                ThrowKind::Signal => {
-                    self.emit_send_if_bound(id, state, false)?;
-                    self.enqueue_outgoing(node_id, state);
-                }
-                ThrowKind::Escalation => {
-                    let interrupting_caught = self.route_escalation(reference.as_deref(), state);
-                    if !interrupting_caught {
-                        self.enqueue_outgoing(node_id, state);
-                    }
-                }
                 ThrowKind::Link => self.jump_to_link_catch(id, reference.as_deref(), state)?,
                 ThrowKind::None => self.enqueue_outgoing(node_id, state),
+                _ => {
+                    let throw = EndThrow {
+                        kind: *kind,
+                        activity_ref: activity_ref.clone(),
+                        reference: reference.clone(),
+                    };
+                    match self.run_throw(id, &throw, state, true).await {
+                        Ok(true) => {}
+                        Ok(false) => self.enqueue_outgoing(node_id, state),
+                        Err(signal) => {
+                            // An interrupting boundary further out: the throw ran all the same.
+                            if throw.kind == ThrowKind::Escalation {
+                                self.notify_left(&token_event, state);
+                                state.visited.insert(node_id.to_string());
+                            }
+                            return Err(signal);
+                        }
+                    }
+                }
             },
             // An event-based gateway parks its ARMS, not itself: each outgoing target becomes a
             // wait position and the gateway is done. One token entered; one token will leave,
@@ -1594,10 +1853,26 @@ impl TokenExecutor {
                 });
             }
             Node::BoundaryEvent { .. } => self.enqueue_outgoing(node_id, state),
-            Node::EndEvent { id, .. } => {
-                self.emit_reply_if_bound(id, state)?;
-                state.reached_end = true;
-                state.end_outputs = state.ctx.borrow().variables.clone();
+            Node::EndEvent { id, throws, .. } => {
+                let taken = match throws {
+                    None => false,
+                    Some(throw) => match self.run_throw(id, throw, state, false).await {
+                        Ok(taken) => taken,
+                        Err(signal) => {
+                            if throw.kind == ThrowKind::Escalation {
+                                self.notify_left(&token_event, state);
+                                state.visited.insert(node_id.to_string());
+                            }
+                            return Err(signal);
+                        }
+                    },
+                };
+                // A token an escalation boundary took never reaches the end.
+                if !taken {
+                    self.emit_reply_if_bound(id, state)?;
+                    state.reached_end = true;
+                    state.end_outputs = state.ctx.borrow().variables.clone();
+                }
             }
             Node::TerminateEndEvent { id, .. } => {
                 // A terminate end event ends the whole instance immediately: emit any bound
@@ -1605,16 +1880,20 @@ impl TokenExecutor {
                 // every other live token so no other branch advances.
                 self.emit_reply_if_bound(id, state)?;
                 state.work.clear();
-                state.reached_end = true;
-                state.end_outputs = state.ctx.borrow().variables.clone();
+                // On an escalation path that runs before an error ends the scope, it ends the
+                // rest of those paths and nothing else.
+                if !state.finishing_escalations {
+                    self.end_waits(state);
+                    state.scope_over = true;
+                    state.reached_end = true;
+                    state.end_outputs = state.ctx.borrow().variables.clone();
+                }
             }
             Node::CancelEndEvent { .. } => return Err(Signal::TxCancel),
         }
 
         if !left_handled {
-            if !quiet {
-                self.notify(|l| l.on_token_left(&token_event));
-            }
+            self.notify_left(&token_event, state);
             state.visited.insert(node_id.to_string());
         }
         Ok(())
@@ -1626,14 +1905,18 @@ impl TokenExecutor {
     /// token — the converging/diverging gateways, so their arrival counts are rebuilt exactly.
     ///
     /// The rules, in order:
-    /// - the resume entry and every node still on the prior frontier: dropped — the live
-    ///   pass re-enters the one and carries the others over as they are;
+    /// - the boundaries of the node that fired are followed; on the resume entry and on a node
+    ///   still on the prior frontier only those that do not interrupt;
+    /// - the resume entry and every node still on the prior frontier: its own exit is not
+    ///   followed — the live pass re-enters the one and carries the others over as they are;
     /// - a gateway: ordinary handling (its conditions read the restored variables; nothing it
     ///   does has a side-effect);
     /// - an event-based gateway whose race was decided in an earlier pass: the ghost follows
     ///   the arm(s) that completed;
     /// - a pass-through event (start, link catch/throw, plain throw, boundary): followed,
     ///   minus any emission or escalation a live token would have raised;
+    /// - an escalation throw: the matching boundaries beside it that fired are followed, and
+    ///   its own flow only when none of them interrupts;
     /// - a node completed in an earlier pass: followed;
     /// - anything else (an end event, a node that never completed): dropped — no live token
     ///   is behind it.
@@ -1643,7 +1926,32 @@ impl TokenExecutor {
         node: &Node,
         state: &mut ExecutionState<'_>,
     ) -> Result<bool, Signal> {
-        if state.resume_entry.as_deref() == Some(node_id) || state.prior_waiting.contains(node_id) {
+        let stops =
+            state.resume_entry.as_deref() == Some(node_id) || state.prior_waiting.contains(node_id);
+        // The boundaries that fired. On a host that waits, one that interrupts fired in an
+        // earlier lap, and its token is the one that came back to the host.
+        let fired: Vec<String> = state
+            .process
+            .nodes()
+            .iter()
+            .filter(|n| {
+                matches!(n, Node::BoundaryEvent {
+                    kind: BoundaryKind::Error
+                        | BoundaryKind::Escalation
+                        | BoundaryKind::Timer
+                        | BoundaryKind::Cancel,
+                    attached_to_ref,
+                    interrupting,
+                    ..
+                } if attached_to_ref == node_id && !(stops && *interrupting))
+                    && state.prior_completed.contains(n.id())
+            })
+            .map(|n| n.id().to_string())
+            .collect();
+        for boundary in &fired {
+            self.enqueue_outgoing(boundary, state);
+        }
+        if stops {
             return Ok(true);
         }
         match node {
@@ -1668,36 +1976,46 @@ impl TokenExecutor {
                 reference,
                 ..
             } => self.jump_to_link_catch(id, reference.as_deref(), state)?,
+            Node::IntermediateThrowEvent {
+                kind: ThrowKind::Escalation,
+                reference,
+                ..
+            } => {
+                let caught = fired_beside(state, reference.as_deref());
+                for catch in &caught {
+                    self.enqueue_outgoing(&catch.boundary, state);
+                }
+                // An interrupting boundary took the throwing token.
+                if !caught.iter().any(|c| c.interrupting) {
+                    self.enqueue_outgoing(node_id, state);
+                }
+            }
+            // The boundaries beside it that fired; the event itself has no flow to follow.
+            Node::EndEvent {
+                throws:
+                    Some(EndThrow {
+                        kind: ThrowKind::Escalation,
+                        reference,
+                        ..
+                    }),
+                ..
+            } => {
+                for catch in fired_beside(state, reference.as_deref()) {
+                    self.enqueue_outgoing(&catch.boundary, state);
+                }
+                return Ok(true);
+            }
             Node::StartEvent { .. }
             | Node::LinkCatchEvent { .. }
             | Node::BoundaryEvent { .. }
             | Node::IntermediateThrowEvent { .. } => self.enqueue_outgoing(node_id, state),
             _ => {
-                // A token left this node normally, through a boundary that caught its error, or
-                // both (a loop). A token that did neither is still out, or never came.
-                let caught: Vec<String> = state
-                    .process
-                    .nodes()
-                    .iter()
-                    .filter(|n| {
-                        matches!(n, Node::BoundaryEvent {
-                            kind: BoundaryKind::Error,
-                            attached_to_ref,
-                            ..
-                        } if attached_to_ref == node_id)
-                            && state.prior_completed.contains(n.id())
-                    })
-                    .map(|n| n.id().to_string())
-                    .collect();
-                let left = state.prior_completed.contains(node_id);
-                if !left && caught.is_empty() {
-                    return Ok(true);
-                }
-                if left {
+                // A token left this node normally, through a boundary, or both (a loop). A token
+                // that did neither is still out, or never came.
+                if state.prior_completed.contains(node_id) {
                     self.enqueue_outgoing(node_id, state);
-                }
-                for boundary in &caught {
-                    self.enqueue_outgoing(boundary, state);
+                } else if fired.is_empty() {
+                    return Ok(true);
                 }
             }
         }
@@ -1713,8 +2031,8 @@ impl TokenExecutor {
     /// completion bookkeeping exactly as it does for a channel-call park.
     ///
     /// `parkable` is the caller's assertion that THIS state owns a wait frontier the dispatcher
-    /// will persist. Only the top-level stateful walk passes `true`; the inline runners
-    /// (multi-instance, ad-hoc, compensation) pass `false` and a retry there fails closed with
+    /// will persist. Only a token of the top-level stateful walk passes `true`; a nested scope,
+    /// a loop iteration and a compensation handler pass `false`, and a retry there fails closed with
     /// [`codes::DISPATCH_RETRY_UNSUPPORTED_CONTEXT`].
     async fn run_service_task(
         &self,
@@ -1747,7 +2065,6 @@ impl TokenExecutor {
             self.run_coverage_op(id, implementation, state)
                 .await
                 .map_err(Signal::Fatal)?;
-            state.completed_activities.push(id.to_string());
             let done = task_event(0);
             self.notify(|l| l.on_task_completed(&done));
             return Ok(false);
@@ -2213,7 +2530,8 @@ impl TokenExecutor {
             outbox_key: new_uuid(),
             sealed: false,
         };
-        let emission = self.seal_and_record(emission, None, "", id, "call", state);
+        let mut emission = self.seal_and_record(emission, None, "", id, "call", state);
+        stamp_coverage_cycle(&mut emission, &state.cycle);
         if let Some(sink) = self.emissions.as_ref() {
             sink.emit(emission);
         }
@@ -2393,6 +2711,9 @@ impl TokenExecutor {
         for flow in outgoing {
             state.fire(flow);
         }
+        // Durable: the host never completed, and a later pass's reconstruction walk reaches the
+        // boundary's route only through this record.
+        state.completed_activities.push(boundary_id.to_string());
         state.visited.insert(boundary_id.to_string());
         Ok(())
     }
@@ -2411,6 +2732,8 @@ impl TokenExecutor {
         for flow in state.process.outgoing(boundary_id) {
             state.fire(flow);
         }
+        // Durable, for a later pass's reconstruction walk.
+        state.completed_activities.push(boundary_id.to_string());
         // NOT marked visited: a recurring boundary is not done, it may fire again.
         // `rearm_fired_boundary` decides whether another occurrence follows.
     }
@@ -2424,6 +2747,18 @@ impl TokenExecutor {
             return;
         }
         let audit_sink = self.resolve_token_audit(boundary_id, state).left;
+        let (correlation, masked) = self.audit_correlation_of(
+            state.process,
+            audit_sink.is_some(),
+            &state.ctx.borrow().variables,
+        );
+        let clear = self.clear_audit(
+            state.process,
+            audit_sink.is_some(),
+            &state.ctx.borrow().variables,
+            &state.deployment,
+            &state.labels,
+        );
         let event = TokenEvent {
             deployment: state.deployment.clone(),
             labels: state.labels.clone(),
@@ -2434,15 +2769,15 @@ impl TokenExecutor {
                 .node(boundary_id)
                 .map(|n| node_type(n).to_string())
                 .unwrap_or_default(),
-            correlation: self.audit_correlation_of(
-                state.process,
-                audit_sink.is_some(),
-                &state.ctx.borrow().variables,
-            ),
+            correlation,
+            masked: bounded_masked_list(masked),
             audit_sink,
             payload_json: None,
+            clear,
+            point: None,
+            trace_id: None,
         };
-        self.notify(|l| l.on_token_left(&event));
+        self.notify_left(&event, state);
     }
 
     /// Re-arm a fired non-interrupting boundary for its next occurrence, when it recurs.
@@ -3009,6 +3344,7 @@ impl TokenExecutor {
         dm: &DataMapping,
         state: &mut ExecutionState<'_>,
     ) -> Result<(), Signal> {
+        let masking = state.masking(self.clear_window(&state.deployment, &state.labels));
         // Every expression below evaluates against the live variables under a short borrow that
         // ends before the next await, so each operation sees what the previous one bound.
         for read in &dm.store_reads {
@@ -3036,18 +3372,18 @@ impl TokenExecutor {
                 } else {
                     tx.get(&key).await
                 }
-                .map_err(|e| store_op_failed(&read.store, &key, id, "read", &e))?;
+                .map_err(|e| store_op_failed(&masking, &read.store, &key, id, "read", &e))?;
                 let rev = tx
                     .revision(&key)
                     .await
-                    .map_err(|e| store_op_failed(&read.store, &key, id, "read", &e))?;
+                    .map_err(|e| store_op_failed(&masking, &read.store, &key, id, "read", &e))?;
                 (value, rev)
             } else {
                 let store = self.resolve_store(&read.store, id, state)?;
                 store
                     .get_with_revision(&key)
                     .await
-                    .map_err(|e| store_op_failed(&read.store, &key, id, "read", &e))?
+                    .map_err(|e| store_op_failed(&masking, &read.store, &key, id, "read", &e))?
             };
             state
                 .store_revs
@@ -3095,29 +3431,30 @@ impl TokenExecutor {
                 let current = tx
                     .get(&key)
                     .await
-                    .map_err(|e| store_op_failed(&write.store, &key, id, "write", &e))?;
+                    .map_err(|e| store_op_failed(&masking, &write.store, &key, id, "write", &e))?;
                 let to_store = merge_field(write, value, current);
                 if write.expect_unchanged || write.expect_absent {
                     let expected = expected_revision(write, &key, state);
-                    let applied = tx
-                        .put_if_revision(&key, to_store, expected)
-                        .await
-                        .map_err(|e| store_op_failed(&write.store, &key, id, "write", &e))?;
+                    let applied =
+                        tx.put_if_revision(&key, to_store, expected)
+                            .await
+                            .map_err(|e| {
+                                store_op_failed(&masking, &write.store, &key, id, "write", &e)
+                            })?;
                     if !applied {
                         return Err(store_conflict(write, &key, expected, id, state.process));
                     }
                 } else {
-                    tx.put(&key, to_store)
-                        .await
-                        .map_err(|e| store_op_failed(&write.store, &key, id, "write", &e))?;
+                    tx.put(&key, to_store).await.map_err(|e| {
+                        store_op_failed(&masking, &write.store, &key, id, "write", &e)
+                    })?;
                 }
             } else {
                 let store = self.resolve_store(&write.store, id, state)?;
                 let current = if write.field.is_some() {
-                    store
-                        .get(&key)
-                        .await
-                        .map_err(|e| store_op_failed(&write.store, &key, id, "write", &e))?
+                    store.get(&key).await.map_err(|e| {
+                        store_op_failed(&masking, &write.store, &key, id, "write", &e)
+                    })?
                 } else {
                     None
                 };
@@ -3127,15 +3464,16 @@ impl TokenExecutor {
                     let applied = store
                         .put_if_revision(&key, to_store, expected)
                         .await
-                        .map_err(|e| store_op_failed(&write.store, &key, id, "write", &e))?;
+                        .map_err(|e| {
+                            store_op_failed(&masking, &write.store, &key, id, "write", &e)
+                        })?;
                     if !applied {
                         return Err(store_conflict(write, &key, expected, id, state.process));
                     }
                 } else {
-                    store
-                        .put(&key, to_store)
-                        .await
-                        .map_err(|e| store_op_failed(&write.store, &key, id, "write", &e))?;
+                    store.put(&key, to_store).await.map_err(|e| {
+                        store_op_failed(&masking, &write.store, &key, id, "write", &e)
+                    })?;
                 }
             }
         }
@@ -3155,7 +3493,8 @@ impl TokenExecutor {
         key: &str,
         state: &mut ExecutionState<'_>,
     ) -> Result<(), Signal> {
-        let failed = |e: &StoreError| store_op_failed(&write.store, key, id, "delete", e);
+        let masking = state.masking(self.clear_window(&state.deployment, &state.labels));
+        let failed = |e: &StoreError| store_op_failed(&masking, &write.store, key, id, "delete", e);
         let applied = if state.store_tx.is_some() {
             let tx = self.tx_for(&write.store, id, state).await?;
             if write.expect_unchanged {
@@ -3240,16 +3579,32 @@ impl TokenExecutor {
                         codes::RUNTIME_DECODE_FAILED
                     }
                 };
-                decode_failure(code, id, decode, &failure.detail, state.process)
+                let detail = match failure.kind {
+                    MessageDecodeFailureKind::Fatal
+                        if decode_reads_protected(state.process, decode, &vars) =>
+                    {
+                        format!(
+                            "codec '{}' refused the text: {}",
+                            decode.codec, failure.codes
+                        )
+                    }
+                    _ => failure.detail,
+                };
+                decode_failure(code, id, decode, &detail, state.process)
             })?;
         let mut ctx = state.ctx.borrow_mut();
+        ctx.variables
+            .replace_from_message(&decode.name, outcome.value);
         if let Some(masked) = outcome.masked {
             ctx.variables.insert(
                 format!("{}{}", decode.name, sutra_bpmn::REDACTION_COMPANION_SUFFIX),
-                masked,
+                masked.projection,
+            );
+            ctx.variables.insert(
+                format!("{}{}", decode.name, sutra_bpmn::REDACTION_LIST_SUFFIX),
+                redaction_list(&masked.spans),
             );
         }
-        ctx.variables.insert(decode.name.clone(), outcome.value);
         Ok(())
     }
 
@@ -3264,6 +3619,7 @@ impl TokenExecutor {
         query: &sutra_bpmn::StoreQuery,
         state: &ExecutionState<'_>,
     ) -> Result<FeelValue, Signal> {
+        let masking = state.masking(self.clear_window(&state.deployment, &state.labels));
         // The bounds evaluate against the live variables. The borrow lives only in this block,
         // so it ends before the query awaits.
         let (lower, upper, after) = {
@@ -3338,10 +3694,9 @@ impl TokenExecutor {
                 .collect(),
         };
         let store = self.resolve_store(&read.store, id, state)?;
-        let result = store
-            .query(&spec)
-            .await
-            .map_err(|e| store_op_failed(&read.store, &spec.lower, id, "key query", &e))?;
+        let result = store.query(&spec).await.map_err(|e| {
+            store_op_failed(&masking, &read.store, &spec.lower, id, "key query", &e)
+        })?;
         for (agg, value) in query.aggregates.iter().zip(&result.aggregates) {
             let bad: i64 = match value {
                 crate::datastore::StoreAggregateValue::Total(cell) => cell.non_numeric,
@@ -3392,44 +3747,64 @@ impl TokenExecutor {
         })
     }
 
-    /// The open transaction for `store_name` in the active scope, opened lazily on first use.
+    /// The open transaction for `store_name` in the active scope, opened lazily on first use,
+    /// with a savepoint for each transaction the scope is nested in beyond the outermost.
     async fn tx_for(
         &self,
         store_name: &str,
         node_id: &str,
         state: &mut ExecutionState<'_>,
     ) -> Result<Rc<dyn DataStoreTx>, Signal> {
-        if let Some(tx) = state
+        let masking = state.masking(self.clear_window(&state.deployment, &state.labels));
+        // A store is looked up by deployment and name, and so is its transaction.
+        let key = (state.deployment.clone(), store_name.to_string());
+        let open = state
             .store_tx
             .as_ref()
-            .and_then(|m| m.get(store_name))
-            .cloned()
-        {
-            return Ok(tx);
+            .is_some_and(|scope| scope.open.contains_key(&key));
+        if !open {
+            let store = self.resolve_store(store_name, node_id, state)?;
+            let tx = store
+                .begin()
+                .await
+                .map_err(|e| store_op_failed(&masking, store_name, "", node_id, "begin", &e))?
+                .ok_or_else(|| {
+                    fatal_diag(
+                        codes::RUNTIME_UNEXPECTED,
+                        format!(
+                            "Data store '{store_name}' does not support transactions (data task \
+                             '{node_id}' runs inside a <bpmn:transaction> scope)."
+                        ),
+                    )
+                })?;
+            state
+                .store_tx
+                .as_mut()
+                .expect("caller checked store_tx presence")
+                .open
+                .insert(key.clone(), OpenStoreTx { tx, savepoints: 0 });
         }
-        let store = self.resolve_store(store_name, node_id, state)?;
-        let tx = store
-            .begin()
-            .await
-            .map_err(|e| store_op_failed(store_name, "", node_id, "begin", &e))?
-            .ok_or_else(|| {
-                fatal_diag(
-                    codes::RUNTIME_UNEXPECTED,
-                    format!(
-                        "Data store '{store_name}' does not support transactions (data task \
-                         '{node_id}' runs inside a <bpmn:transaction> scope)."
-                    ),
-                )
-            })?;
-        state
+        let scope = state
             .store_tx
             .as_mut()
-            .expect("caller checked store_tx presence")
-            .insert(store_name.to_string(), Rc::clone(&tx));
-        Ok(tx)
+            .expect("caller checked store_tx presence");
+        let depth = scope.depth;
+        let open = scope
+            .open
+            .get_mut(&key)
+            .expect("the transaction was just found or opened");
+        // Nothing has been done to the store since the levels it is missing began, so each
+        // savepoint stands where it should.
+        while open.savepoints + 1 < depth {
+            let level = open.savepoints + 1;
+            open.tx
+                .savepoint(level)
+                .await
+                .map_err(|e| store_op_failed(&masking, store_name, "", node_id, "savepoint", &e))?;
+            open.savepoints = level;
+        }
+        Ok(Rc::clone(&open.tx))
     }
-
-    // ---- gateways -------------------------------------------------------------------
 
     fn handle_exclusive(
         &self,
@@ -3484,25 +3859,11 @@ impl TokenExecutor {
         let process = state.process;
         let incoming = process.incoming(id);
         if incoming.len() > 1 {
-            // Joining side: track arrivals, fire when the expected count is reached.
-            let arrivals = {
-                let e = state.inclusive_arrivals.entry(id.to_string()).or_insert(0);
-                *e += 1;
-                *e
-            };
-            let expected = *state.inclusive_expected.get(id).unwrap_or(&0);
-            if expected > 0 && arrivals < expected {
-                if !state.ghost {
-                    self.notify(|l| l.on_token_left(token_event));
-                }
-                return Ok(true);
-            }
-            state.inclusive_arrivals.remove(id);
-            state.inclusive_expected.remove(id);
-            for flow in process.outgoing(id) {
-                state.fire(flow);
-            }
-            return Ok(false);
+            // Joining side: the token is held. The join opens once, when no other token of this
+            // scope can still reach it ([`Self::next_node`]).
+            state.work.hold(id);
+            self.notify_left(token_event, state);
+            return Ok(true);
         }
         // Forking side: take every flow whose condition holds; default if none.
         let outgoing = process.outgoing(id);
@@ -3517,14 +3878,14 @@ impl TokenExecutor {
                 Some(cond) => (self.condition_evaluator)(cond, &vars).map_err(Signal::Fatal)?,
             };
             if satisfied {
-                self.route_inclusive_fork(flow, state);
+                state.fire(flow);
                 taken += 1;
             }
         }
         if taken == 0 {
             if let Some(default_id) = default_flow_id {
                 if let Some(flow) = outgoing.iter().find(|f| f.id == default_id) {
-                    self.route_inclusive_fork(flow, state);
+                    state.fire(flow);
                     taken += 1;
                 }
             }
@@ -3538,13 +3899,6 @@ impl TokenExecutor {
         Ok(false)
     }
 
-    fn route_inclusive_fork(&self, flow: &SequenceFlow, state: &mut ExecutionState<'_>) {
-        state.fire(flow);
-        for join_id in reachable_inclusive_joins(state.process, &flow.target_ref) {
-            *state.inclusive_expected.entry(join_id).or_insert(0) += 1;
-        }
-    }
-
     fn handle_parallel(
         &self,
         id: &str,
@@ -3554,20 +3908,28 @@ impl TokenExecutor {
         let process = state.process;
         let incoming = process.incoming(id);
         if incoming.len() > 1 {
-            let arrived = {
-                let e = state.parallel_arrivals.entry(id.to_string()).or_insert(0);
-                *e += 1;
-                *e
-            };
-            if arrived < incoming.len() {
-                if !state.ghost {
-                    self.notify(|l| l.on_token_left(token_event));
-                }
+            // Counted for each incoming flow: a recurring boundary brings one token per
+            // occurrence over the same flow, which must not stand in for another one.
+            let over = state.work.over.clone().unwrap_or_default();
+            let arrived = state.parallel_arrivals.entry(id.to_string()).or_default();
+            *arrived.entry(over).or_insert(0) += 1;
+            if !incoming.iter().all(|f| arrived.contains_key(&f.id)) {
+                self.notify_left(token_event, state);
                 return Ok(true);
             }
-            // The join fired: its count starts over, so a loop that brings tokens back to it
-            // waits for a full set again instead of passing on the first arrival.
-            state.parallel_arrivals.remove(id);
+            // The join fired and takes one token from each flow, so a loop that brings tokens
+            // back to it waits for a full set again.
+            for flow in &incoming {
+                if let Some(tokens) = arrived.get_mut(&flow.id) {
+                    *tokens -= 1;
+                    if *tokens == 0 {
+                        arrived.remove(&flow.id);
+                    }
+                }
+            }
+            if arrived.is_empty() {
+                state.parallel_arrivals.remove(id);
+            }
         }
         for flow in process.outgoing(id) {
             state.fire(flow);
@@ -3588,9 +3950,7 @@ impl TokenExecutor {
         if incoming.len() > 1 {
             // Converging N-of-M join; a late token after the firing is absorbed.
             if state.complex_fired.contains(id) {
-                if !state.ghost {
-                    self.notify(|l| l.on_token_left(token_event));
-                }
+                self.notify_left(token_event, state);
                 return Ok(true);
             }
             let arrived = {
@@ -3609,9 +3969,7 @@ impl TokenExecutor {
                 }
             };
             if !fire {
-                if !state.ghost {
-                    self.notify(|l| l.on_token_left(token_event));
-                }
+                self.notify_left(token_event, state);
                 return Ok(true);
             }
             state.complex_fired.insert(id.to_string());
@@ -3634,14 +3992,14 @@ impl TokenExecutor {
                 Some(cond) => (self.condition_evaluator)(cond, &vars).map_err(Signal::Fatal)?,
             };
             if satisfied {
-                self.route_inclusive_fork(flow, state);
+                state.fire(flow);
                 taken += 1;
             }
         }
         if taken == 0 {
             if let Some(default_id) = default_flow_id {
                 if let Some(flow) = outgoing.iter().find(|f| f.id == default_id) {
-                    self.route_inclusive_fork(flow, state);
+                    state.fire(flow);
                     taken += 1;
                 }
             }
@@ -3685,7 +4043,7 @@ impl TokenExecutor {
             return Ok(());
         };
         let (sub, sub_deployment) = self.resolve_sub_process(id, &selected, state)?;
-        self.run_sub_process_inline(&sub, sub_deployment, state)
+        self.run_sub_process_inline(id, &sub, sub_deployment, state)
             .await
     }
 
@@ -3772,36 +4130,38 @@ impl TokenExecutor {
         ))
     }
 
-    /// Runs the sub-process inline against the same variable map as the parent.
+    /// Run a called process inline against the same variable map as the caller. An error nothing
+    /// in it catches is raised by the call activity `call_id`.
     #[async_recursion(?Send)]
     async fn run_sub_process_inline(
         &self,
+        call_id: &str,
         sub: &ProcessDefinition,
         sub_deployment: DeploymentId,
         parent: &mut ExecutionState<'_>,
     ) -> Result<(), Signal> {
-        let mut sub_state = ExecutionState::new(
-            sub,
-            sub_deployment,
-            parent.labels.clone(),
-            parent.instance_id.clone(),
-            Rc::clone(&parent.ctx),
-        );
-        sub_state.retry_parkable = false;
-        sub_state
-            .work
-            .push_back(sub.start_event().map_err(fatal)?.id().to_string());
-        while let Some(node_id) = sub_state.work.pop_front() {
-            match self.run_node(&node_id, &mut sub_state).await {
-                Ok(()) => {}
-                Err(Signal::BpmnError { source, code }) => {
-                    self.route_error(&source, &code, &mut sub_state).await?;
-                }
-                Err(other) => return Err(other),
-            }
+        let mut sub_state = parent.nested(sub, sub_deployment, Entered::Node(call_id));
+        let result: Result<(), Signal> = async {
+            sub_state
+                .work
+                .push_back(sub.start_event().map_err(fatal)?.id().to_string());
+            self.drain_scope(call_id, &mut sub_state).await?;
+            ensure_no_unanswered_wait("called process", &sub.id, &sub_state)
         }
-        ensure_no_unanswered_wait("called process", &sub.id, &sub_state)?;
-        Ok(())
+        .await;
+        self.rejoin(parent, &mut sub_state);
+        // The caller does not know what the called process protects, so its failure's text is
+        // masked before it crosses.
+        result.map_err(|signal| match signal {
+            Signal::Fatal(e) => {
+                // Also in a redaction-off window: the caller's records never show what only
+                // the called process protects.
+                let (e, masked) = masked_error(e, sub, &parent.ctx.borrow().variables, None);
+                parent.ctx.borrow_mut().failure_masked.extend(masked);
+                Signal::Fatal(e)
+            }
+            other => other,
+        })
     }
 
     /// Run an embedded sub-process inline, sharing the parent's variable scope. An
@@ -3813,45 +4173,18 @@ impl TokenExecutor {
         inner: &ProcessDefinition,
         parent: &mut ExecutionState<'_>,
     ) -> Result<(), Signal> {
-        let mut sub_state = ExecutionState::new(
-            inner,
-            parent.deployment.clone(),
-            parent.labels.clone(),
-            parent.instance_id.clone(),
-            Rc::clone(&parent.ctx),
-        );
-        // The sub-state's wait frontier is DISCARDED when this runner returns (only `visited`
-        // flows back to the parent), so nothing here can park: a `<q:retry>` backoff timer
-        // recorded on it would be silently dropped. The loader refuses the placement; this is the
-        // runtime floor that makes the refusal unnecessary to trust.
-        sub_state.retry_parkable = false;
+        // The nested state's wait frontier is DISCARDED when this runner returns (only `visited`
+        // flows back to the parent), so nothing there can park.
+        let mut sub_state = parent.nested(inner, parent.deployment.clone(), Entered::Node(sp_id));
         let result: Result<(), Signal> = async {
             sub_state
                 .work
                 .push_back(inner.start_event().map_err(fatal)?.id().to_string());
-            while let Some(node_id) = sub_state.work.pop_front() {
-                match self.run_node(&node_id, &mut sub_state).await {
-                    Ok(()) => {}
-                    Err(Signal::BpmnError { source, code }) => {
-                        if find_error_boundary(inner, &source, &code).is_some()
-                            || find_error_event_sub_process(inner, &code).is_some()
-                        {
-                            self.route_error(&source, &code, &mut sub_state).await?;
-                        } else {
-                            // Propagate to a boundary attached to the sub-process node.
-                            return Err(Signal::BpmnError {
-                                source: sp_id.to_string(),
-                                code,
-                            });
-                        }
-                    }
-                    Err(other) => return Err(other),
-                }
-            }
-            ensure_no_unanswered_wait("sub-process", sp_id, &sub_state)?;
-            Ok(())
+            self.drain_scope(sp_id, &mut sub_state).await?;
+            ensure_no_unanswered_wait("sub-process", sp_id, &sub_state)
         }
         .await;
+        self.rejoin(parent, &mut sub_state);
         parent.visited.extend(sub_state.visited.drain());
         result
     }
@@ -3865,49 +4198,59 @@ impl TokenExecutor {
         inner: &ProcessDefinition,
         parent: &mut ExecutionState<'_>,
     ) -> Result<bool, Signal> {
-        let mut sub_state = ExecutionState::new(
-            inner,
-            parent.deployment.clone(),
-            parent.labels.clone(),
-            parent.instance_id.clone(),
-            Rc::clone(&parent.ctx),
-        );
-        sub_state.store_tx = Some(HashMap::new()); // active transaction scope
-        sub_state.retry_parkable = false;
-        let result: Result<bool, Signal> = async {
+        let mut sub_state = parent.nested(inner, parent.deployment.clone(), Entered::Node(tsp_id));
+        // One transaction inside another keeps the outer one's store transactions and marks its
+        // own part of them with savepoints.
+        match sub_state.store_tx.as_mut() {
+            Some(scope) => scope.depth += 1,
+            None => {
+                sub_state.store_tx = Some(StoreTxScope {
+                    open: HashMap::new(),
+                    depth: 1,
+                })
+            }
+        }
+        let revs_on_entry = sub_state.store_revs.clone();
+        let mut result: Result<bool, Signal> = async {
             sub_state
                 .work
                 .push_back(inner.start_event().map_err(fatal)?.id().to_string());
-            let mut cancelled = false;
-            while let Some(node_id) = sub_state.work.pop_front() {
-                match self.run_node(&node_id, &mut sub_state).await {
-                    Ok(()) => {}
-                    Err(Signal::TxCancel) => {
-                        cancelled = true;
-                        sub_state.work.clear();
-                        break;
-                    }
-                    Err(Signal::BpmnError { source, code }) => {
-                        if find_error_boundary(inner, &source, &code).is_some()
-                            || find_error_event_sub_process(inner, &code).is_some()
-                        {
-                            self.route_error(&source, &code, &mut sub_state).await?;
-                        } else {
-                            // Error escaping the transaction → roll back + interrupt the
-                            // outer flow at the transaction node.
-                            return Err(Signal::BpmnError {
-                                source: tsp_id.to_string(),
-                                code,
-                            });
-                        }
-                    }
-                    Err(other) => return Err(other),
+            let cancelled = match self.drain_scope(tsp_id, &mut sub_state).await {
+                Ok(()) => false,
+                Err(Signal::TxCancel) => {
+                    sub_state.work.clear();
+                    true
                 }
-            }
+                Err(other) => return Err(other),
+            };
             if cancelled {
                 // Compensate the completed inner activities BEFORE the rollback, so a
                 // compensation handler still sees the transaction's pre-rollback data.
-                self.fire_compensation(&mut sub_state, None).await?;
+                self.fire_compensation(&mut sub_state, None)
+                    .await
+                    .map_err(|signal| match signal {
+                        Signal::BpmnError { source, code } => leaving(tsp_id, source, code),
+                        Signal::TxCancel => fatal_diag(
+                            codes::RUNTIME_COMPENSATION_FAILED,
+                            format!(
+                                "<bpmn:transaction> '{tsp_id}' is being cancelled, and a                                  compensation handler reached a cancel end event"
+                            ),
+                        ),
+                        // `up: 0` is a boundary inside the transaction that is being cancelled.
+                        Signal::Escalation { up: 0, boundary } => fatal_diag(
+                            codes::RUNTIME_COMPENSATION_FAILED,
+                            format!(
+                                "<bpmn:transaction> '{tsp_id}' is being cancelled, and a \
+                                 compensation handler raised an escalation that boundary \
+                                 '{boundary}' inside it would interrupt for"
+                            ),
+                        ),
+                        Signal::Escalation { up, boundary } => Signal::Escalation {
+                            up: up - 1,
+                            boundary,
+                        },
+                        other => other,
+                    })?;
             } else {
                 // Before the commit, so a wait that would be passed also rolls the store back.
                 ensure_no_unanswered_wait("transaction", tsp_id, &sub_state)?;
@@ -3921,43 +4264,60 @@ impl TokenExecutor {
             Ok(cancelled)
         }
         .await;
-        rollback_store_tx(&mut sub_state).await; // no-op after commit; rolls back on cancel/escape
+        if !matches!(result, Ok(false)) {
+            // Cancelled or failed: undo this transaction's writes, and forget what it read.
+            if let Err(failure) = rollback_store_tx(&mut sub_state).await {
+                result = Err(fatal_diag(
+                    codes::RUNTIME_UNEXPECTED,
+                    format!("<bpmn:transaction> '{tsp_id}' data-store {failure}"),
+                ));
+            }
+            sub_state.store_revs = revs_on_entry;
+        }
+        self.rejoin(parent, &mut sub_state);
         parent.visited.extend(sub_state.visited.drain());
         result
     }
 
-    /// Track H — run an ad-hoc sub-process: its task activities in document order, stopping
-    /// early when the FEEL completion condition holds.
+    /// Run an ad-hoc sub-process: a token at each of its [`ad_hoc_start_nodes`] in turn, which
+    /// follows the flows drawn inside, stopping early when the FEEL completion condition holds
+    /// after an activity.
     #[async_recursion(?Send)]
     async fn run_ad_hoc_sub_process(
         &self,
+        ahsp_id: &str,
         inner: &ProcessDefinition,
         completion_condition: Option<&str>,
         parent: &mut ExecutionState<'_>,
     ) -> Result<(), Signal> {
-        let mut sub_state = ExecutionState::new(
-            inner,
-            parent.deployment.clone(),
-            parent.labels.clone(),
-            parent.instance_id.clone(),
-            Rc::clone(&parent.ctx),
-        );
-        sub_state.store_tx = parent.store_tx.take(); // join the enclosing tx scope, if any
-        sub_state.retry_parkable = false;
+        let mut sub_state = parent.nested(inner, parent.deployment.clone(), Entered::Node(ahsp_id));
         let result: Result<(), Signal> = async {
-            for activity in inner.nodes() {
-                if !is_ad_hoc_activity(activity) {
-                    if activity.is_wait_state() {
-                        return Err(unanswered_wait(
-                            "ad-hoc sub-process",
-                            None,
-                            &[activity.id().to_string()],
-                        ));
+            let starts = ad_hoc_start_nodes(inner);
+            'starts: for (at, start) in starts.iter().enumerate() {
+                sub_state.work.push_back(start.clone());
+                // The start nodes still to come can put a token on a join too.
+                while let Some(node_id) = self.next_node(&mut sub_state, &starts[at + 1..]) {
+                    let before = sub_state.completed_activities.len();
+                    self.step_in_scope(ahsp_id, &node_id, &mut sub_state)
+                        .await?;
+                    ensure_no_unanswered_wait("ad-hoc sub-process", ahsp_id, &sub_state)?;
+                    // A terminate end event, or an event sub-process that caught an error.
+                    if sub_state.scope_over {
+                        break 'starts;
                     }
-                    continue;
-                }
-                self.run_ad_hoc_activity(activity, &mut sub_state).await?;
-                if let Some(expr) = completion_condition {
+                    let Some(expr) = completion_condition else {
+                        continue;
+                    };
+                    // A caught error or escalation and a compensation record a boundary event,
+                    // which completes no activity.
+                    let completed_an_activity = sub_state.completed_activities.len() > before
+                        && sub_state
+                            .completed_activities
+                            .last()
+                            .is_some_and(|id| inner.node(id).is_ok_and(is_activity));
+                    if !completed_an_activity {
+                        continue;
+                    }
                     let vars = sub_state.ctx.borrow().variables.clone();
                     let done = (self.condition_evaluator)(expr, &vars).map_err(|e| {
                         fatal_diag(
@@ -3969,20 +4329,29 @@ impl TokenExecutor {
                         )
                     })?;
                     if done {
-                        break;
+                        // The condition stops the activities, not a notice already given.
+                        sub_state.work.retain_escalated();
+                        self.drain_scope(ahsp_id, &mut sub_state).await?;
+                        ensure_no_unanswered_wait("ad-hoc sub-process", ahsp_id, &sub_state)?;
+                        break 'starts;
                     }
                 }
             }
             Ok(())
         }
         .await;
-        parent.store_tx = sub_state.store_tx.take();
+        self.rejoin(parent, &mut sub_state);
         parent.visited.extend(sub_state.visited.drain());
         result
     }
 
+    /// Run one activity within the current step and emit what it emits. The caller records
+    /// completion and moves the token. An activity that would have to wait fails closed.
+    ///
+    /// Every runner reaches it: a token, a loop iteration, an ad-hoc sub-process and a
+    /// compensation handler. The kinds are listed here once.
     #[async_recursion(?Send)]
-    async fn run_ad_hoc_activity(
+    async fn run_activity_inline(
         &self,
         activity: &Node,
         state: &mut ExecutionState<'_>,
@@ -3995,57 +4364,84 @@ impl TokenExecutor {
                 params,
                 ..
             } => {
-                // `false`: an ad-hoc iteration is an INLINE runner with no wait frontier of its
-                // own, so a `<q:retry>` here fails closed rather than parking a timer nothing
-                // would persist. The return can only be `false`.
+                // `false`: there is no token position to park here, so a `<q:retry>` fails
+                // closed. The return can only be `false`.
                 self.run_service_task(id, implementation, data_mapping, params, false, state)
                     .await?;
-                state.completed_activities.push(id.clone());
                 self.emit_reply_if_bound(id, state)?;
-                self.emit_send_if_bound(id, state, false)?;
-                Ok(())
+                self.emit_send_if_bound(id, state, false)
             }
             Node::DataTask {
                 id, data_mapping, ..
             } => {
                 self.run_data_task(id, data_mapping, state).await?;
-                state.completed_activities.push(id.clone());
                 self.emit_reply_if_bound(id, state)
             }
             Node::ScriptTask {
                 id, script_file, ..
-            } => {
-                self.run_script_task(id, script_file, state)?;
-                state.completed_activities.push(id.clone());
-                Ok(())
-            }
+            } => self.run_script_task(id, script_file, state),
             Node::BusinessRuleTask {
                 id, decision_file, ..
-            } => {
-                self.run_business_rule_task(id, decision_file, state)?;
-                state.completed_activities.push(id.clone());
-                Ok(())
-            }
-            Node::SendTask { id, .. } => {
-                state.completed_activities.push(id.clone());
-                self.emit_send_if_bound(id, state, true)
-            }
-            Node::ManualTask { id, .. } => {
-                state.completed_activities.push(id.clone());
-                Ok(())
-            }
+            } => self.run_business_rule_task(id, decision_file, state),
             Node::CallActivity {
                 id, called_element, ..
+            } => self.run_call_activity(id, called_element, state).await,
+            Node::SendTask { id, .. } => self.emit_send_if_bound(id, state, true),
+            Node::ManualTask { .. } => Ok(()),
+            Node::SubProcess { id, inner, .. } => {
+                self.run_embedded_sub_process(id, inner, state).await
+            }
+            Node::AdHocSubProcess {
+                id,
+                inner,
+                completion_condition,
+                ..
             } => {
-                self.run_call_activity(id, called_element, state).await?;
-                state.completed_activities.push(id.clone());
-                Ok(())
+                self.run_ad_hoc_sub_process(id, inner, completion_condition.as_deref(), state)
+                    .await
+            }
+            Node::MultiInstance {
+                id,
+                inner,
+                loop_cardinality,
+                loop_data_input_ref,
+                input_data_item,
+                completion_condition,
+                ..
+            } => {
+                self.run_multi_instance(
+                    id,
+                    inner,
+                    loop_cardinality.as_deref(),
+                    loop_data_input_ref.as_deref(),
+                    input_data_item.as_deref(),
+                    completion_condition.as_deref(),
+                    state,
+                )
+                .await
+            }
+            Node::StandardLoop {
+                id,
+                inner,
+                loop_condition,
+                test_before,
+                loop_maximum,
+                ..
+            } => {
+                self.run_standard_loop(
+                    id,
+                    inner,
+                    loop_condition.as_deref(),
+                    *test_before,
+                    *loop_maximum,
+                    state,
+                )
+                .await
             }
             other => Err(fatal_diag(
                 codes::RUNTIME_UNEXPECTED,
                 format!(
-                    "Ad-hoc sub-process activity '{}' of type {} is not a runnable task \
-                     activity.",
+                    "Node {} of type {} cannot run as an activity within one step",
                     other.id(),
                     node_type(other)
                 ),
@@ -4062,41 +4458,16 @@ impl TokenExecutor {
         inner: &ProcessDefinition,
         parent: &mut ExecutionState<'_>,
     ) -> Result<(), Signal> {
-        let mut sub_state = ExecutionState::new(
-            inner,
-            parent.deployment.clone(),
-            parent.labels.clone(),
-            parent.instance_id.clone(),
-            Rc::clone(&parent.ctx),
-        );
-        sub_state.store_tx = parent.store_tx.take();
+        let mut sub_state = parent.nested(inner, parent.deployment.clone(), Entered::Node(esp_id));
         let result: Result<(), Signal> = async {
             sub_state
                 .work
                 .push_back(inner.start_event().map_err(fatal)?.id().to_string());
-            while let Some(node_id) = sub_state.work.pop_front() {
-                match self.run_node(&node_id, &mut sub_state).await {
-                    Ok(()) => {}
-                    Err(Signal::BpmnError { source, code }) => {
-                        if find_error_boundary(inner, &source, &code).is_some()
-                            || find_error_event_sub_process(inner, &code).is_some()
-                        {
-                            self.route_error(&source, &code, &mut sub_state).await?;
-                        } else {
-                            return Err(Signal::BpmnError {
-                                source: esp_id.to_string(),
-                                code,
-                            });
-                        }
-                    }
-                    Err(other) => return Err(other),
-                }
-            }
-            ensure_no_unanswered_wait("event sub-process", esp_id, &sub_state)?;
-            Ok(())
+            self.drain_scope(esp_id, &mut sub_state).await?;
+            ensure_no_unanswered_wait("event sub-process", esp_id, &sub_state)
         }
         .await;
-        parent.store_tx = sub_state.store_tx.take();
+        self.rejoin(parent, &mut sub_state);
         parent.visited.extend(sub_state.visited.drain());
         result?;
         if sub_state.reached_end {
@@ -4136,7 +4507,7 @@ impl TokenExecutor {
                 ctx.variables
                     .insert(sutra_bpmn::LOOP_COUNTER_VARIABLE, FeelValue::from(i as i64));
             }
-            self.execute_inner(inner, state).await?;
+            self.run_activity_inline(inner, state).await?;
             if let Some(expr) = completion_condition {
                 let vars = state.ctx.borrow().variables.clone();
                 let done = (self.condition_evaluator)(expr, &vars).map_err(|e| {
@@ -4262,7 +4633,7 @@ impl TokenExecutor {
                     .borrow_mut()
                     .variables
                     .insert(sutra_bpmn::LOOP_COUNTER_VARIABLE, FeelValue::from(i));
-                self.execute_inner(inner, state).await?;
+                self.run_activity_inline(inner, state).await?;
                 i += 1;
             }
         } else {
@@ -4272,7 +4643,7 @@ impl TokenExecutor {
                     .borrow_mut()
                     .variables
                     .insert(sutra_bpmn::LOOP_COUNTER_VARIABLE, FeelValue::from(i));
-                self.execute_inner(inner, state).await?;
+                self.run_activity_inline(inner, state).await?;
                 i += 1;
                 if !(i < max && self.loop_continues(id, loop_condition, state)?) {
                     break;
@@ -4303,66 +4674,6 @@ impl TokenExecutor {
         })
     }
 
-    #[async_recursion(?Send)]
-    async fn execute_inner(
-        &self,
-        inner: &Node,
-        state: &mut ExecutionState<'_>,
-    ) -> Result<(), Signal> {
-        match inner {
-            Node::ServiceTask {
-                id,
-                implementation,
-                data_mapping,
-                params,
-                ..
-            } => {
-                // `false`: a loop iteration is not a token position the engine can re-enter, so
-                // a `<q:retry>` here fails closed (the loader already refuses the placement).
-                self.run_service_task(id, implementation, data_mapping, params, false, state)
-                    .await
-                    .map(|_parked| ())
-            }
-            Node::ScriptTask {
-                id, script_file, ..
-            } => self.run_script_task(id, script_file, state),
-            Node::ManualTask { .. } => Ok(()),
-            Node::CallActivity {
-                id, called_element, ..
-            } => self.run_call_activity(id, called_element, state).await,
-            Node::SubProcess { id, inner, .. } => {
-                self.run_embedded_sub_process(id, inner, state).await
-            }
-            // The wrapper records the shared id as completed, once, so these do not.
-            Node::DataTask {
-                id, data_mapping, ..
-            } => {
-                self.run_data_task(id, data_mapping, state).await?;
-                self.emit_reply_if_bound(id, state)
-            }
-            Node::BusinessRuleTask {
-                id, decision_file, ..
-            } => self.run_business_rule_task(id, decision_file, state),
-            Node::SendTask { id, .. } => self.emit_send_if_bound(id, state, true),
-            Node::AdHocSubProcess {
-                inner,
-                completion_condition,
-                ..
-            } => {
-                self.run_ad_hoc_sub_process(inner, completion_condition.as_deref(), state)
-                    .await
-            }
-            other => Err(fatal_diag(
-                codes::RUNTIME_UNEXPECTED,
-                format!(
-                    "Multi-instance inner node {} of type {} is not supported",
-                    other.id(),
-                    node_type(other)
-                ),
-            )),
-        }
-    }
-
     // ---- error / escalation / compensation ---------------------------------------------
 
     /// Routes a BPMN-error signal to a matching boundary event in scope, then to an
@@ -4376,18 +4687,17 @@ impl TokenExecutor {
     ) -> Result<(), Signal> {
         let process = state.process;
         if let Some(boundary_id) = find_error_boundary(process, source, code) {
-            self.report_boundary_fired(&boundary_id, state);
-            for flow in process.outgoing(&boundary_id) {
-                state.fire(flow);
-            }
-            // Durable, because the host never completed: a later pass's reconstruction walk
-            // reaches the boundary's route only through this record.
-            state.completed_activities.push(boundary_id.clone());
-            state.visited.insert(boundary_id);
+            self.fire_error_boundary(boundary_id, state);
             return Ok(());
         }
         if let Some(esp_id) = find_error_event_sub_process(process, code) {
+            // The waits end first, so that none of them holds an inclusive join on an
+            // escalation path; the second call ends a wait such a path has reached.
+            self.end_waits(state);
+            self.finish_escalations(state).await?;
             state.work.clear();
+            self.end_waits(state);
+            state.scope_over = true;
             let Node::EventSubProcess { inner, .. } = process.node(&esp_id).map_err(fatal)? else {
                 unreachable!("find_error_event_sub_process returns EventSubProcess ids");
             };
@@ -4403,42 +4713,105 @@ impl TokenExecutor {
         ))
     }
 
-    /// Route an escalation throw to matching in-process escalation boundaries by
-    /// code; returns true when an interrupting boundary caught it.
-    fn route_escalation(&self, code: Option<&str>, state: &mut ExecutionState<'_>) -> bool {
-        let process = state.process;
+    /// Report an error boundary, record it as fired and take its flows.
+    fn fire_error_boundary(&self, boundary_id: String, state: &mut ExecutionState<'_>) {
+        self.report_boundary_fired(&boundary_id, state);
+        for flow in state.process.outgoing(&boundary_id) {
+            state.fire(flow);
+        }
+        // Durable, because the host never completed: a later pass's reconstruction walk
+        // reaches the boundary's route only through this record.
+        state.completed_activities.push(boundary_id.clone());
+        state.visited.insert(boundary_id);
+    }
+
+    /// Offer an escalation throw to one scope after another, from the inside out; the first one
+    /// with a matching boundary takes it. `true` when an interrupting boundary of this scope
+    /// caught it, so the throwing token ends.
+    ///
+    /// 1. The scope of the throw: boundaries attached to an activity without an inner scope (a
+    ///    task). Such a boundary is this engine's handler for the scope it is drawn in.
+    /// 2. The enclosing scope: boundaries attached to the activity the escalation leaves, else
+    ///    that scope's boundaries as in 1.
+    /// 3. The same, one scope further out.
+    ///
+    /// A boundary further out that does not interrupt fires when the scopes in between have
+    /// ended; an interrupting one is returned as [`Signal::Escalation`], which ends them.
+    fn route_escalation(
+        &self,
+        throw_id: &str,
+        code: Option<&str>,
+        state: &mut ExecutionState<'_>,
+    ) -> Result<bool, Signal> {
         let code = code.unwrap_or("");
-        let mut interrupting_caught = false;
-        let mut fired: Vec<String> = Vec::new();
-        for n in process.nodes() {
-            if let Node::BoundaryEvent {
-                id,
-                kind: BoundaryKind::Escalation,
-                escalation_code,
-                interrupting,
-                ..
-            } = n
-            {
-                let matches = escalation_code
-                    .as_deref()
-                    .map(|bec| bec == code)
-                    .unwrap_or(true);
-                if matches {
-                    fired.push(id.clone());
-                    if *interrupting {
-                        interrupting_caught = true;
-                    }
+        let matching = |catches: &[EscalationCatch]| -> Vec<EscalationCatch> {
+            catches
+                .iter()
+                .filter(|c| c.code.as_deref().is_none_or(|c| c == code))
+                .cloned()
+                .collect()
+        };
+        // A compensation handler shares its process with the scope that is compensated, so what
+        // it throws is that scope's: the first level.
+        if !state.handler {
+            let local = matching(&escalation_catches_beside(state.process));
+            if !local.is_empty() {
+                for catch in &local {
+                    self.fire_escalation_boundary(&catch.boundary, state);
                 }
+                return Ok(local.iter().any(|c| c.interrupting));
             }
         }
-        for boundary_id in fired {
-            self.report_boundary_fired(&boundary_id, state);
-            for flow in process.outgoing(&boundary_id) {
-                state.fire(flow);
+        let levels = Rc::clone(&state.escalation_levels);
+        for (up, level) in levels.iter().enumerate() {
+            let mut found = matching(&level.attached);
+            if found.is_empty() {
+                found = matching(&level.beside);
             }
-            state.visited.insert(boundary_id);
+            if found.is_empty() {
+                continue;
+            }
+            let interrupting = found.iter().position(|c| c.interrupting);
+            let taken = interrupting.map(|at| found.remove(at));
+            state
+                .raised
+                .extend(found.into_iter().map(|c| (up, c.boundary)));
+            return match taken {
+                Some(catch) => Err(Signal::Escalation {
+                    up: up + 1,
+                    boundary: catch.boundary,
+                }),
+                None => Ok(false),
+            };
         }
-        interrupting_caught
+        tracing::info!(
+            node = %throw_id,
+            escalation = %code,
+            "escalation not caught; the flow goes on"
+        );
+        Ok(false)
+    }
+
+    /// Report an escalation boundary, record it as fired and take its flows.
+    fn fire_escalation_boundary(&self, boundary_id: &str, state: &mut ExecutionState<'_>) {
+        self.report_boundary_fired(boundary_id, state);
+        let interrupting = !matches!(
+            state.process.node(boundary_id),
+            Ok(Node::BoundaryEvent {
+                interrupting: false,
+                ..
+            })
+        );
+        let running = state.work.escalated;
+        state.work.escalated = running || !interrupting;
+        for flow in state.process.outgoing(boundary_id) {
+            state.fire(flow);
+        }
+        state.work.escalated = running;
+        // Durable, like a fired error boundary: a later pass's reconstruction walk reaches the
+        // boundary's route only through this record.
+        state.completed_activities.push(boundary_id.to_string());
+        state.visited.insert(boundary_id.to_string());
     }
 
     /// The intra-process goto of a link throw.
@@ -4491,6 +4864,7 @@ impl TokenExecutor {
                     for flow in process.outgoing(&boundary_id) {
                         state.fire(flow);
                     }
+                    state.completed_activities.push(boundary_id.clone());
                     state.visited.insert(boundary_id);
                     return Ok(());
                 }
@@ -4506,102 +4880,91 @@ impl TokenExecutor {
         ))
     }
 
-    /// Fire the compensation boundary handlers for completed activities in LIFO order,
-    /// optionally narrowed to a single activity (the throw's activityRef).
+    /// Run the compensation handlers of the scope's completed activities that have not been
+    /// compensated yet, the latest first, optionally narrowed to one activity (the throw's
+    /// `activityRef`). A handler that ran is recorded as its boundary among the completions.
+    #[async_recursion(?Send)]
     async fn fire_compensation(
         &self,
         state: &mut ExecutionState<'_>,
         only_activity: Option<&str>,
     ) -> Result<(), Signal> {
         let process = state.process;
-        let mut comp_by_activity: HashMap<String, String> = HashMap::new();
-        for n in process.nodes() {
-            if let Node::BoundaryEvent {
-                id,
-                kind: BoundaryKind::Compensation,
-                attached_to_ref,
-                ..
-            } = n
-            {
-                comp_by_activity.insert(attached_to_ref.clone(), id.clone());
-            }
-        }
-        let completed: Vec<String> = state.completed_activities.iter().rev().cloned().collect();
-        for activity_id in completed {
-            if let Some(only) = only_activity {
-                if only != activity_id {
-                    continue;
-                }
-            }
-            let Some(handler) = comp_by_activity.get(&activity_id).cloned() else {
+        let history: Vec<String> = state
+            .prior_history
+            .iter()
+            .chain(&state.completed_activities)
+            .cloned()
+            .collect();
+        for (activity_id, boundary) in open_compensations(process, &history, only_activity) {
+            if process.outgoing(&boundary).is_empty() {
+                // A new deploy refuses such a boundary; a stored package goes on.
+                tracing::warn!(
+                    process = %process.id,
+                    instance = %state.instance_id,
+                    activity = %activity_id,
+                    boundary = %boundary,
+                    "compensation boundary has no handler; nothing is compensated for the activity"
+                );
                 continue;
-            };
-            self.run_compensation_chain(&handler, state)
+            }
+            state.completed_activities.push(boundary.clone());
+            self.run_compensation_chain(&boundary, state)
                 .await
                 .map_err(|signal| match signal {
-                    Signal::Fatal(e) => fatal_diag(
-                        codes::RUNTIME_COMPENSATION_FAILED,
-                        format!(
-                            "Compensation for activity {activity_id} failed: {}",
-                            e.message()
-                        ),
-                    ),
+                    Signal::Fatal(e) if e.code() != codes::DISPATCH_WAIT_UNSUPPORTED_CONTEXT => {
+                        fatal_diag(
+                            codes::RUNTIME_COMPENSATION_FAILED,
+                            format!(
+                                "Compensation for activity {activity_id} failed: {}",
+                                e.message()
+                            ),
+                        )
+                    }
                     other => other,
                 })?;
         }
         Ok(())
     }
 
-    /// Walks the compensation handler's outgoing chain until it dead-ends.
+    /// Run the handler behind the compensation boundary `handler_id`: tokens like any other
+    /// path, over the same process, in a scope of its own.
+    #[async_recursion(?Send)]
     async fn run_compensation_chain(
         &self,
         handler_id: &str,
         state: &mut ExecutionState<'_>,
     ) -> Result<(), Signal> {
-        let process = state.process;
-        let mut chain: VecDeque<String> = process
-            .outgoing(handler_id)
-            .iter()
-            .map(|f| f.target_ref.clone())
-            .collect();
-        let mut seen: HashSet<String> = HashSet::new();
-        while let Some(id) = chain.pop_front() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            let node = process.node(&id).map_err(fatal)?;
-            match node {
-                Node::ServiceTask {
-                    id: st_id,
-                    implementation,
-                    data_mapping,
-                    params,
-                    ..
-                } => {
-                    // `false`: a compensation handler runs inside the unwinding chain, which
-                    // has no quiescent point to park at.
-                    self.run_service_task(
-                        st_id,
-                        implementation,
-                        data_mapping,
-                        params,
-                        false,
-                        state,
-                    )
-                    .await?;
-                    for flow in process.outgoing(&id) {
-                        chain.push_back(flow.target_ref.clone());
+        let mut handler = state.nested(state.process, state.deployment.clone(), Entered::Handler);
+        let result: Result<(), Signal> = async {
+            self.enqueue_outgoing(handler_id, &mut handler);
+            while let Some(node_id) = self.next_node(&mut handler, &[]) {
+                let stepped = match self.run_node(&node_id, &mut handler).await {
+                    // Only a boundary of the path catches here; any other error leaves as it
+                    // is, so that the enclosing scope offers it to its own catchers.
+                    Err(Signal::BpmnError { source, code })
+                        if find_error_boundary(handler.process, &source, &code).is_some() =>
+                    {
+                        self.route_error(&source, &code, &mut handler).await
                     }
-                }
-                Node::EndEvent { .. } => break,
-                _ => {
-                    for flow in process.outgoing(&id) {
-                        chain.push_back(flow.target_ref.clone());
-                    }
+                    other => other,
+                };
+                self.catch_escalation(stepped, &mut handler)?;
+                // A handler runs within one step and cannot be stored halfway.
+                if !handler.waiting.is_empty() {
+                    return Err(unanswered_wait(
+                        "compensation handler",
+                        Some(handler_id),
+                        &handler.waiting,
+                    ));
                 }
             }
+            Ok(())
         }
-        Ok(())
+        .await;
+        self.rejoin(state, &mut handler);
+        state.visited.extend(handler.visited.drain());
+        result
     }
 
     // ---- emissions (q:reply / q:send → EmissionSink) -------------------------------------
@@ -4642,6 +5005,39 @@ impl TokenExecutor {
             state,
         )?;
         Ok(())
+    }
+
+    /// What a throwing event does, for an intermediate throw and an end event. `true`: an
+    /// interrupting boundary took the throwing token.
+    async fn run_throw(
+        &self,
+        id: &str,
+        throw: &EndThrow,
+        state: &mut ExecutionState<'_>,
+        message_send_required: bool,
+    ) -> Result<bool, Signal> {
+        match throw.kind {
+            ThrowKind::Compensate => {
+                self.fire_compensation(state, throw.activity_ref.as_deref())
+                    .await?;
+            }
+            ThrowKind::Message => {
+                if !message_send_required && state.process.bindings_for(id).send.is_none() {
+                    tracing::warn!(
+                        node = %id,
+                        "message end event has no <q:send>; nothing is sent"
+                    );
+                }
+                self.emit_send_if_bound(id, state, message_send_required)?;
+            }
+            ThrowKind::Signal => self.emit_send_if_bound(id, state, false)?,
+            ThrowKind::Escalation => {
+                return self.route_escalation(id, throw.reference.as_deref(), state);
+            }
+            // Not a throw that runs here: a link jumps, and a bare throw passes through.
+            ThrowKind::Link | ThrowKind::None => {}
+        }
+        Ok(false)
     }
 
     fn emit_send_if_bound(
@@ -4763,7 +5159,7 @@ impl TokenExecutor {
             EmissionKind::Reply => "reply",
             EmissionKind::Send => "send",
         };
-        let emission = self.seal_and_record(
+        let mut emission = self.seal_and_record(
             emission,
             rb.codec.as_deref(),
             channel_codec,
@@ -4771,6 +5167,7 @@ impl TokenExecutor {
             kind_label,
             state,
         );
+        stamp_coverage_cycle(&mut emission, &state.cycle);
         if let Some(sink) = self.emissions.as_ref() {
             sink.emit(emission);
         }
@@ -4843,10 +5240,14 @@ impl TokenExecutor {
             || ctx.variables.iter().any(|(name, _)| {
                 name.ends_with(sutra_bpmn::REDACTION_COMPANION_SUFFIX) && name != companion.as_str()
             });
+        let list = format!("{SENT_VARIABLE}{}", sutra_bpmn::REDACTION_LIST_SUFFIX);
         if masks {
             ctx.variables.insert(companion, masked_sent_view(&view));
+            ctx.variables
+                .insert(list, redaction_list(&sent_spans(&view)));
         } else {
             ctx.variables.remove(&companion);
+            ctx.variables.remove(&list);
         }
         ctx.variables.insert(SENT_VARIABLE.to_string(), view);
     }
@@ -5030,17 +5431,61 @@ impl TokenExecutor {
                     };
                     // Best-effort: coverage is a metric side-effect, never a reason to fail the
                     // instance (the report op is where a broken store surfaces loudly).
-                    let _ = metric.write_fragment(deployment_id, &fragment).await;
+                    let _ = metric
+                        .write_fragment_in(deployment_id, &state.cycle, &fragment)
+                        .await;
                 }
                 None => {
                     // Intra-process path → flip its seeded metric flag, notifying only on a
                     // genuinely new cover.
-                    if let Ok(true) = metric.mark_path_covered(deployment_id, &path.id).await {
+                    if let Ok(true) = metric
+                        .mark_path_covered_in(deployment_id, &state.cycle, &path.id)
+                        .await
+                    {
                         self.notify(|l| l.on_path_covered(instance_event, &path.id));
                     }
                 }
             }
         }
+    }
+
+    /// The cycle a starting instance counts for: the one the delivery names, when the deployment
+    /// declares it, else the active one. One read at each start in a deployment that keeps
+    /// coverage, none elsewhere.
+    async fn cycle_at_start(
+        &self,
+        deployment: &DeploymentId,
+        named: Option<&str>,
+    ) -> CoverageCycle {
+        let Some(store) = self.coverage_metric_store.as_ref() else {
+            return CoverageCycle::Unknown;
+        };
+        let deployment_id = deployment.value();
+        if !store.keeps_coverage(deployment_id) {
+            return CoverageCycle::Unknown;
+        }
+        let read = async {
+            if let Some(label) = named {
+                if store.cycle_is_declared(deployment_id, label).await? {
+                    return Ok(CoverageCycle::Label(label.to_string()));
+                }
+            }
+            Ok::<_, crate::datastore::StoreError>(
+                store
+                    .active_cycle(deployment_id)
+                    .await?
+                    .map_or(CoverageCycle::None, CoverageCycle::Label),
+            )
+        };
+        read.await.unwrap_or_else(|error| {
+            tracing::warn!(
+                deployment.id = %deployment_id,
+                error = %error,
+                "the compliance cycle cannot be read; this instance's marks go to the cycle \
+                 that is active when it ends"
+            );
+            CoverageCycle::Unknown
+        })
     }
 
     /// The reserved coverage admin ops: `coverage:report:<process>` / `coverage:reset:<process>`.
@@ -5181,6 +5626,48 @@ impl TokenExecutor {
         }
     }
 
+    /// Reports a token leaving. When the plan says `Explicit` and the event is audited, evaluates
+    /// the point now, over the variables as the node left them, and sends a copy of the event
+    /// that carries it. A reconstruction walk reports nothing, so a resume repeats no point.
+    fn notify_left(&self, event: &TokenEvent, state: &ExecutionState<'_>) {
+        if state.ghost {
+            return;
+        }
+        match self.point_of(event, state) {
+            Some(point) => {
+                let mut carried = event.clone();
+                carried.point = Some(Box::new(point));
+                carried.trace_id = state.correlation.trace_id.clone();
+                self.notify(|l| l.on_token_left(&carried));
+            }
+            None => self.notify(|l| l.on_token_left(event)),
+        }
+    }
+
+    /// The record of the named audit point the node being left declares; `None` when the event
+    /// is not audited or the plan records no point there.
+    fn point_of(&self, event: &TokenEvent, state: &ExecutionState<'_>) -> Option<AuditPointRecord> {
+        event.audit_sink.as_ref()?;
+        let Some(sutra_bpmn::ElementAuditDisposition::Explicit { .. }) =
+            state.process.audit_plan().disposition(&event.node_id)
+        else {
+            return None;
+        };
+        let bindings = state.process.bindings_for(&event.node_id);
+        let binding = bindings.audit.as_ref()?.point.as_ref()?;
+        let evaluate = |expr: &str, vars: &Variables| (self.value_evaluator)(expr, vars).ok();
+        Some(audit_point_record(
+            state.process,
+            binding,
+            &state.ctx.borrow().variables,
+            &evaluate,
+            self.message_text,
+            // The record is clear exactly when the rest of the event is, so that a record
+            // written in clear is always marked as such.
+            event.clear.is_some(),
+        ))
+    }
+
     /// The audit destination of a process's instance events: `Some` when the process declares
     /// `<q:audit>` with a capture other than `none` — the resolved store name, or `""` when the
     /// deployment resolved none (the spool writer counts those as undeliverable and never
@@ -5200,12 +5687,58 @@ impl TokenExecutor {
         process: &ProcessDefinition,
         audited: bool,
         variables: &Variables,
-    ) -> BTreeMap<String, String> {
+    ) -> (BTreeMap<String, String>, Vec<MaskedItem>) {
         if !audited {
-            return BTreeMap::new();
+            return (BTreeMap::new(), Vec::new());
         }
         let evaluate = |expr: &str, vars: &Variables| (self.value_evaluator)(expr, vars).ok();
-        crate::audit_correlation::correlation_snapshot(process, variables, &evaluate)
+        crate::audit_correlation::correlation_snapshot_listed(process, variables, &evaluate)
+    }
+
+    /// The window's end when redaction is off for this deployment now.
+    fn clear_window(
+        &self,
+        deployment: &DeploymentId,
+        labels: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        self.redaction_window
+            .as_ref()
+            .and_then(|window| window(deployment, labels))
+    }
+
+    /// The unmasked values of an audited event while redaction is off; `None` otherwise.
+    fn clear_audit(
+        &self,
+        process: &ProcessDefinition,
+        audited: bool,
+        variables: &Variables,
+        deployment: &DeploymentId,
+        labels: &BTreeMap<String, String>,
+    ) -> Option<Box<ClearAudit>> {
+        if !audited {
+            return None;
+        }
+        self.clear_window(deployment, labels)?;
+        let evaluate = |expr: &str, vars: &Variables| (self.value_evaluator)(expr, vars).ok();
+        Some(Box::new(ClearAudit {
+            correlation: crate::audit_correlation::correlation_snapshot_clear(
+                process, variables, &evaluate,
+            ),
+            ..Default::default()
+        }))
+    }
+
+    /// Mark a pass's span while redaction is off for its deployment, so that the traces of a
+    /// window can be found. A span holds no value.
+    fn mark_span(
+        &self,
+        span: &tracing::Span,
+        deployment: &DeploymentId,
+        labels: &BTreeMap<String, String>,
+    ) {
+        if let Some(until) = self.clear_window(deployment, labels) {
+            span.record(SPAN_REDACTION_OFF, until.as_str());
+        }
     }
 
     /// `base` with its correlation keys refreshed from the pass's current variables — for the
@@ -5217,11 +5750,45 @@ impl TokenExecutor {
         state: &ExecutionState<'_>,
     ) -> InstanceEvent {
         let mut event = base.clone();
-        event.correlation = self.audit_correlation_of(
+        let (correlation, masked) = self.audit_correlation_of(
             state.process,
             event.audit_sink.is_some(),
             &state.ctx.borrow().variables,
         );
+        event.correlation = correlation;
+        event.masked = bounded_masked_list(masked);
+        event.clear = self.clear_audit(
+            state.process,
+            event.audit_sink.is_some(),
+            &state.ctx.borrow().variables,
+            &event.deployment,
+            &event.labels,
+        );
+        event
+    }
+
+    /// The event of a pass that failed: the keys as they stand, and what the failure's text and
+    /// they mask.
+    fn failed_event(
+        &self,
+        base: &InstanceEvent,
+        state: &ExecutionState<'_>,
+        of_the_text: Vec<MaskedItem>,
+        diagnostic: &SutraError,
+    ) -> InstanceEvent {
+        let mut event = self.instance_event_now(base, state);
+        if let Some(clear) = &mut event.clear {
+            clear.failure = diagnostic.clear.as_deref().cloned();
+        }
+        let mut masked = std::mem::take(&mut event.masked);
+        // A called process's failure was masked where it crossed to its caller.
+        let crossed = std::mem::take(&mut state.ctx.borrow_mut().failure_masked);
+        for item in of_the_text.into_iter().chain(crossed) {
+            if !masked.contains(&item) {
+                masked.push(item);
+            }
+        }
+        event.masked = bounded_masked_list(masked);
         event
     }
 
@@ -5238,7 +5805,10 @@ impl TokenExecutor {
             return TokenAudit::default();
         };
         let entered = match state.process.audit_plan().disposition(node_id) {
-            Some(ElementAuditDisposition::Desugared { entered, .. }) => *entered,
+            Some(
+                ElementAuditDisposition::Desugared { entered, .. }
+                | ElementAuditDisposition::Explicit { entered, .. },
+            ) => *entered,
             // A node the plan does not list (none is expected) follows the scope alone.
             None if state.process.audit.as_ref().map(|a| a.events)
                 == Some(AuditEventScope::All) =>
@@ -5248,9 +5818,21 @@ impl TokenExecutor {
             _ => return TokenAudit::default(),
         };
         let entered_sink = entered.then(|| sink.clone());
+        let mut payload_masked = Vec::new();
+        let mut clear_payload = None;
         let payload = if entered {
             match state.process.audit.as_ref().map(|a| a.capture) {
-                Some(AuditCapture::Payload) => Some(redacted_variable_snapshot(state)),
+                Some(AuditCapture::Payload) => {
+                    let (payload, masked) = redacted_variable_snapshot(state);
+                    payload_masked = masked;
+                    if self
+                        .clear_window(&state.deployment, &state.labels)
+                        .is_some()
+                    {
+                        clear_payload = Some(clear_variable_snapshot(state));
+                    }
+                    Some(payload)
+                }
                 Some(AuditCapture::Media) => media_reference_snapshot(state),
                 _ => None,
             }
@@ -5261,6 +5843,8 @@ impl TokenExecutor {
             entered: entered_sink,
             left: Some(sink),
             payload,
+            payload_masked,
+            clear_payload,
         }
     }
 }
@@ -5274,6 +5858,10 @@ struct TokenAudit {
     left: Option<String>,
     /// The payload snapshot `NODE_ENTERED` carries.
     payload: Option<String>,
+    /// What that snapshot masks.
+    payload_masked: Vec<MaskedItem>,
+    /// The same snapshot with nothing masked, while redaction is off.
+    clear_payload: Option<String>,
 }
 
 impl Builder {
@@ -5424,6 +6012,20 @@ impl Builder {
         self
     }
 
+    /// Wire the redaction-off window. Without one redaction is always on.
+    #[must_use]
+    pub fn with_redaction_window(mut self, window: Rc<RedactionWindowSeam>) -> Builder {
+        self.executor.redaction_window = Some(window);
+        self
+    }
+
+    /// Say whether a named audit point keeps message text. Without this it keeps none.
+    #[must_use]
+    pub fn with_message_text(mut self, policy: MessageTextPolicy) -> Builder {
+        self.executor.message_text = policy;
+        self
+    }
+
     pub fn build(self) -> TokenExecutor {
         self.executor
     }
@@ -5439,6 +6041,8 @@ struct InnerCtx {
     module_version: String,
     simulation: bool,
     variables: Variables,
+    /// What was masked in the text of a failure on its way out of a called process.
+    failure_masked: Vec<MaskedItem>,
 }
 
 struct ExecutionState<'p> {
@@ -5447,7 +6051,7 @@ struct ExecutionState<'p> {
     labels: BTreeMap<String, String>,
     instance_id: String,
     ctx: Rc<RefCell<InnerCtx>>,
-    work: VecDeque<String>,
+    work: Work,
     /// Ordered fired-flow ids, matched against `<q:coverage>` paths at completion.
     flow_trace: Vec<String>,
     /// Per declared `<q:coverage>` path, how many of its ordered flows have been
@@ -5458,25 +6062,38 @@ struct ExecutionState<'p> {
     /// from the historically-taken route (keyed by `CoveragePath::id`).
     path_progress: HashMap<String, usize>,
     visited: HashSet<String>,
-    parallel_arrivals: HashMap<String, usize>,
-    inclusive_arrivals: HashMap<String, usize>,
-    inclusive_expected: HashMap<String, usize>,
+    /// The tokens that wait at each converging parallel gateway, by the incoming flow they
+    /// came over.
+    parallel_arrivals: HashMap<String, BTreeMap<String, u32>>,
     complex_arrivals: HashMap<String, usize>,
     complex_fired: HashSet<String>,
     completed_activities: Vec<String>,
     end_outputs: Variables,
     reached_end: bool,
+    /// A terminate end event ran, or an event sub-process caught an error: an ad-hoc
+    /// sub-process starts nothing more.
+    scope_over: bool,
+    /// The paths of the escalation boundaries are being finished before an error ends the
+    /// scope.
+    finishing_escalations: bool,
+    /// The escalation boundaries of the enclosing scopes, innermost first.
+    escalation_levels: Rc<Vec<EscalationLevel>>,
+    /// Boundaries further out that caught something and do not interrupt: how many scopes
+    /// beyond the enclosing one, and the boundary.
+    raised: Vec<(usize, String)>,
+    /// This state runs a compensation handler.
+    handler: bool,
     trace_coverage: bool,
-    /// The open `<bpmn:transaction>` store transaction(s), keyed by store name.
-    store_tx: Option<HashMap<String, Rc<dyn DataStoreTx>>>,
+    /// The open store transactions of the `<bpmn:transaction>` this scope runs in.
+    store_tx: Option<StoreTxScope>,
     /// Data-store optimistic concurrency — revision captured per `"<store>#<key>"` at read time.
     store_revs: HashMap<String, i64>,
     /// Nodes completed in PRIOR passes of this instance (from a suspend snapshot; empty on
     /// a fresh start). Read only by a resume pass's reconstruction walk, which may follow a
     /// node only when it is here; a live token runs every node it reaches.
     prior_completed: HashSet<String>,
-    /// The same set, insertion-ordered (the snapshot's `completedNodes` order).
-    prior_completed_ordered: Vec<String>,
+    /// The completions the resume was given, repeats included, and the satisfied node.
+    prior_history: Vec<String>,
     /// Wait-state nodes the token parked at during THIS pass — the suspend frontier.
     waiting: Vec<String>,
     /// Wait nodes parked at the PRIOR quiescent point (the snapshot's frontier). The resume
@@ -5537,6 +6154,159 @@ struct ExecutionState<'p> {
     /// `mark_coverage` writes at completion. Defaults empty (both `None`) for internal passes; the
     /// spawn/relay drive sites populate it. Best-effort — the union-find is edge-tolerant.
     correlation: CoverageCorrelation,
+    /// The compliance cycle the instance counts for; never changes while it lives.
+    cycle: CoverageCycle,
+}
+
+/// One token on its way to a node.
+struct Token {
+    node: String,
+    /// The sequence flow it came over; `None` for a start node, a link catch and a resume entry.
+    over: Option<String>,
+    /// It belongs to the path of an escalation boundary that did not interrupt.
+    escalated: bool,
+}
+
+/// The tokens of one scope.
+#[derive(Default)]
+struct Work {
+    tokens: VecDeque<Token>,
+    /// The flow the token that runs came over.
+    over: Option<String>,
+    /// Whether that token is of an escalation path; the tokens put down now are of it too.
+    escalated: bool,
+    /// The inclusive joins that hold at least one token; `true` once one of these is of an
+    /// escalation path.
+    held: BTreeMap<String, bool>,
+}
+
+impl Work {
+    fn push_back(&mut self, node: String) {
+        self.tokens.push_back(Token {
+            node,
+            over: None,
+            escalated: self.escalated,
+        });
+    }
+
+    fn push_over(&mut self, node: String, flow: &str) {
+        self.tokens.push_back(Token {
+            node,
+            over: Some(flow.to_string()),
+            escalated: self.escalated,
+        });
+    }
+
+    fn pop_front(&mut self) -> Option<String> {
+        let Some(token) = self.tokens.pop_front() else {
+            // No token runs.
+            self.escalated = false;
+            return None;
+        };
+        self.over = token.over;
+        self.escalated = token.escalated;
+        Some(token.node)
+    }
+
+    fn hold(&mut self, join: &str) {
+        *self.held.entry(join.to_string()).or_insert(false) |= self.escalated;
+    }
+
+    /// Keeps only the tokens of escalation paths, in order, each with its flow, and the joins
+    /// that hold one.
+    fn retain_escalated(&mut self) {
+        self.tokens.retain(|token| token.escalated);
+        self.held.retain(|_, escalated| *escalated);
+    }
+
+    /// Drops every token, the held ones too: what ends a scope ends them.
+    fn clear(&mut self) {
+        self.tokens.clear();
+        self.over = None;
+        self.held.clear();
+    }
+}
+
+/// How a nested scope was entered: as the node with this id, or as a compensation handler.
+enum Entered<'a> {
+    Node(&'a str),
+    Handler,
+}
+
+/// The store transactions open in a transaction and in the scopes nested in it.
+struct StoreTxScope {
+    open: HashMap<(DeploymentId, String), OpenStoreTx>,
+    /// 1 in the outermost transaction, one more in each transaction inside it.
+    depth: u32,
+}
+
+struct OpenStoreTx {
+    tx: Rc<dyn DataStoreTx>,
+    /// Savepoints set so far: levels 1 to `savepoints`, for the transactions at depth 2 and
+    /// deeper.
+    savepoints: u32,
+}
+
+/// The escalation boundaries of one enclosing scope that a throw inside can reach.
+#[derive(Clone)]
+struct EscalationLevel {
+    /// Attached to the activity the escalation leaves.
+    attached: Vec<EscalationCatch>,
+    /// Attached to an activity of that scope without an inner scope.
+    beside: Vec<EscalationCatch>,
+}
+
+#[derive(Clone)]
+struct EscalationCatch {
+    boundary: String,
+    code: Option<String>,
+    interrupting: bool,
+}
+
+/// The escalation boundaries of `process` attached to a node `on` accepts, in document order.
+fn escalation_catches(
+    process: &ProcessDefinition,
+    on: impl Fn(&str) -> bool,
+) -> Vec<EscalationCatch> {
+    process
+        .nodes()
+        .iter()
+        .filter_map(|n| match n {
+            Node::BoundaryEvent {
+                id,
+                kind: BoundaryKind::Escalation,
+                attached_to_ref,
+                escalation_code,
+                interrupting,
+                ..
+            } if on(attached_to_ref) => Some(EscalationCatch {
+                boundary: id.clone(),
+                code: escalation_code.clone(),
+                interrupting: *interrupting,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The escalation boundaries of `process` attached to an activity without an inner scope.
+fn escalation_catches_beside(process: &ProcessDefinition) -> Vec<EscalationCatch> {
+    escalation_catches(process, |on| !process.node(on).is_ok_and(has_inner_scope))
+}
+
+/// True for an activity something can be thrown inside: a sub-process of any kind or a call
+/// activity, looped or not.
+fn has_inner_scope(node: &Node) -> bool {
+    match node {
+        Node::MultiInstance { inner, .. } | Node::StandardLoop { inner, .. } => {
+            has_inner_scope(inner)
+        }
+        Node::SubProcess { .. }
+        | Node::TransactionSubProcess { .. }
+        | Node::AdHocSubProcess { .. }
+        | Node::CallActivity { .. } => true,
+        _ => false,
+    }
 }
 
 /// Where a resume pass re-enters the graph (see [`TokenExecutor::resume`]).
@@ -5605,7 +6375,44 @@ struct ChannelCallFailure {
     message: String,
 }
 
+/// What a log line needs to mask a text before the pass ends.
+struct Masking<'p> {
+    process: &'p ProcessDefinition,
+    ctx: Rc<RefCell<InnerCtx>>,
+    /// The window's end when redaction is off for this pass's deployment.
+    window: Option<String>,
+}
+
+impl Masking<'_> {
+    /// What a log line shows of `text`, and the two fields that mark it while redaction is off.
+    fn line(&self, text: &str) -> (String, Option<&str>, Option<String>) {
+        let ctx = self.ctx.try_borrow().ok();
+        let failure = mask_failure_text(
+            self.process,
+            ctx.as_ref().map(|c| &c.variables),
+            text,
+            self.window.as_deref(),
+        );
+        match failure.clear {
+            Some(clear) => (
+                clear.text().to_string(),
+                self.window.as_deref(),
+                Some(clear.codes.into_iter().collect::<Vec<_>>().join(",")),
+            ),
+            None => (failure.text, None, None),
+        }
+    }
+}
+
 impl<'p> ExecutionState<'p> {
+    fn masking(&self, window: Option<String>) -> Masking<'p> {
+        Masking {
+            process: self.process,
+            ctx: Rc::clone(&self.ctx),
+            window,
+        }
+    }
+
     fn new(
         process: &'p ProcessDefinition,
         deployment: DeploymentId,
@@ -5620,23 +6427,26 @@ impl<'p> ExecutionState<'p> {
             labels,
             instance_id,
             ctx,
-            work: VecDeque::new(),
+            work: Work::default(),
             flow_trace: Vec::new(),
             path_progress: HashMap::new(),
             visited: HashSet::new(),
             parallel_arrivals: HashMap::new(),
-            inclusive_arrivals: HashMap::new(),
-            inclusive_expected: HashMap::new(),
             complex_arrivals: HashMap::new(),
             complex_fired: HashSet::new(),
             completed_activities: Vec::new(),
             end_outputs: Variables::new(),
             reached_end: false,
+            scope_over: false,
+            finishing_escalations: false,
+            escalation_levels: Rc::new(Vec::new()),
+            raised: Vec::new(),
+            handler: false,
             trace_coverage,
             store_tx: None,
             store_revs: HashMap::new(),
             prior_completed: HashSet::new(),
-            prior_completed_ordered: Vec::new(),
+            prior_history: Vec::new(),
             waiting: Vec::new(),
             prior_waiting: HashSet::new(),
             timer_waits: Vec::new(),
@@ -5651,7 +6461,46 @@ impl<'p> ExecutionState<'p> {
             ghost_flows: HashSet::new(),
             fresh_waits: Vec::new(),
             correlation: CoverageCorrelation::default(),
+            cycle: CoverageCycle::Unknown,
         }
+    }
+
+    /// The state of a scope that runs inline inside this one: same instance, variables and
+    /// labels, the open store transactions and the captured revisions. It cannot park, because
+    /// its runner drops its wait frontier. Give it back with [`TokenExecutor::rejoin`].
+    fn nested<'q>(
+        &mut self,
+        process: &'q ProcessDefinition,
+        deployment: DeploymentId,
+        entered: Entered<'_>,
+    ) -> ExecutionState<'q> {
+        let mut nested = ExecutionState::new(
+            process,
+            deployment,
+            self.labels.clone(),
+            self.instance_id.clone(),
+            Rc::clone(&self.ctx),
+        );
+        nested.cycle = self.cycle.clone();
+        nested.store_tx = self.store_tx.take();
+        nested.store_revs = std::mem::take(&mut self.store_revs);
+        nested.retry_parkable = false;
+        let attached = match entered {
+            Entered::Node(id) => escalation_catches(self.process, |on| on == id),
+            Entered::Handler => Vec::new(),
+        };
+        // On a handler's path, the boundaries beside are those of the compensated scope, which
+        // the handler's own first level already holds.
+        let beside = if self.handler {
+            Vec::new()
+        } else {
+            escalation_catches_beside(self.process)
+        };
+        let mut levels = vec![EscalationLevel { attached, beside }];
+        levels.extend(self.escalation_levels.iter().cloned());
+        nested.escalation_levels = Rc::new(levels);
+        nested.handler = matches!(entered, Entered::Handler);
+        nested
     }
 
     /// Take the fired-timer marker IF it targets `host_id` (consumes it — a fire routes
@@ -5699,11 +6548,9 @@ impl<'p> ExecutionState<'p> {
         }
     }
 
-    /// Seed one prior-completed node (resume pass), keeping insertion order deduplicated.
+    /// Seed one prior-completed node (resume pass).
     fn push_prior_completed(&mut self, node_id: &str) {
-        if self.prior_completed.insert(node_id.to_string()) {
-            self.prior_completed_ordered.push(node_id.to_string());
-        }
+        self.prior_completed.insert(node_id.to_string());
     }
 
     /// Fire a sequence flow: enqueue its target and (when coverage is tracked) record it in the
@@ -5713,8 +6560,10 @@ impl<'p> ExecutionState<'p> {
         if self.ghost && !self.ghost_flows.insert(flow.id.clone()) {
             return;
         }
-        self.work.push_back(flow.target_ref.clone());
-        if self.trace_coverage {
+        self.work.push_over(flow.target_ref.clone(), &flow.id);
+        // A reconstruction ghost repeats what a token did in an earlier pass, with the values of
+        // now: only a live token marks a path.
+        if self.trace_coverage && !self.ghost {
             self.flow_trace.push(flow.id.clone());
             // `self.process` is a `&'p` reference (Copy) — bind it out so the loop borrows the
             // process, leaving `self.path_progress` free to mutate.
@@ -5726,6 +6575,45 @@ impl<'p> ExecutionState<'p> {
                 }
             }
         }
+    }
+
+    /// The tokens that wait at converging gateways, in the form the snapshot stores.
+    fn gateway_state(&self) -> GatewayState {
+        let bounded = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
+        GatewayState {
+            parallel: self
+                .parallel_arrivals
+                .iter()
+                .map(|(gateway, flows)| (gateway.clone(), flows.clone()))
+                .collect(),
+            inclusive: self.work.held.keys().cloned().collect(),
+            complex: self
+                .complex_arrivals
+                .iter()
+                .map(|(gateway, arrived)| (gateway.clone(), bounded(*arrived)))
+                .collect(),
+            complex_fired: self.complex_fired.iter().cloned().collect(),
+        }
+    }
+
+    /// Put back what [`Self::gateway_state`] gave at the last quiescent point.
+    fn restore_gateways(&mut self, gateways: &GatewayState) {
+        self.parallel_arrivals = gateways
+            .parallel
+            .iter()
+            .map(|(gateway, flows)| (gateway.clone(), flows.clone()))
+            .collect();
+        self.work.held = gateways
+            .inclusive
+            .iter()
+            .map(|gateway| (gateway.clone(), false))
+            .collect();
+        self.complex_arrivals = gateways
+            .complex
+            .iter()
+            .map(|(gateway, arrived)| (gateway.clone(), *arrived as usize))
+            .collect();
+        self.complex_fired = gateways.complex_fired.iter().cloned().collect();
     }
 
     /// The per-path contiguous-prefix cursors as bounded `u64` counters, the wire form the
@@ -5753,6 +6641,8 @@ enum Signal {
     BpmnError { source: String, code: String },
     /// A `<bpmn:cancelEventDefinition>` end event unwinding to the transaction runner.
     TxCancel,
+    /// An interrupting escalation travelling to the boundary `up` scopes out.
+    Escalation { up: usize, boundary: String },
     /// A terminal failure.
     Fatal(ExecError),
 }
@@ -5844,6 +6734,24 @@ fn unanswered_wait(scope: &str, scope_id: Option<&str>, waiting: &[String]) -> S
     )
 }
 
+/// The error `code` on its way out of the scope `scope_id`: the scope raises it, so that a
+/// boundary event on the scope catches it. Which node raised it is logged, because the
+/// diagnostic of an error nobody catches names the outermost scope.
+fn leaving(scope_id: &str, source: String, code: String) -> Signal {
+    if source != scope_id {
+        tracing::info!(
+            node = %source,
+            scope = %scope_id,
+            error = %code,
+            "BPMN error leaves its scope"
+        );
+    }
+    Signal::BpmnError {
+        source: scope_id.to_string(),
+        code,
+    }
+}
+
 fn signal_to_error(signal: Signal, state: &ExecutionState<'_>) -> ExecError {
     match signal {
         Signal::Fatal(e) => e,
@@ -5854,6 +6762,13 @@ fn signal_to_error(signal: Signal, state: &ExecutionState<'_>) -> ExecError {
                  sub-process in scope caught it"
             ),
         ),
+        Signal::Escalation { boundary, .. } => ExecError::diag(
+            codes::RUNTIME_UNEXPECTED,
+            format!(
+                "Process {} lost the escalation on its way to boundary {boundary}",
+                state.process.id
+            ),
+        ),
         Signal::TxCancel => ExecError::diag(
             codes::RUNTIME_UNEXPECTED,
             format!(
@@ -5861,6 +6776,25 @@ fn signal_to_error(signal: Signal, state: &ExecutionState<'_>) -> ExecError {
                 state.process.id
             ),
         ),
+    }
+}
+
+/// `error` with its message as every surface may show it, and what was masked in it: the audit
+/// record, the stored failure detail, a dead letter, the answer and the log all read it from here.
+fn masked_error(
+    error: ExecError,
+    process: &ProcessDefinition,
+    variables: &Variables,
+    window: Option<&str>,
+) -> (ExecError, Vec<MaskedItem>) {
+    match error {
+        ExecError::Diagnostic(mut diagnostic) => {
+            let failure = mask_failure_text(process, Some(variables), &diagnostic.message, window);
+            diagnostic.message = failure.text;
+            diagnostic.clear = failure.clear.map(Box::new);
+            (ExecError::Diagnostic(diagnostic), failure.masked)
+        }
+        other => (other, Vec::new()),
     }
 }
 
@@ -6046,6 +6980,26 @@ fn masked_sent_view(view: &FeelValue) -> FeelValue {
         );
     }
     FeelValue::Map(masked)
+}
+
+/// The places [`masked_sent_view`] masks in `view`.
+fn sent_spans(view: &FeelValue) -> Vec<MaskedSpan> {
+    let FeelValue::Map(fields) = view else {
+        return Vec::new();
+    };
+    ["body", "bodyBase64", "headers"]
+        .into_iter()
+        .filter(|field| match fields.get(*field) {
+            Some(FeelValue::Map(headers)) => !headers.is_empty(),
+            other => other.is_some(),
+        })
+        .map(|field| MaskedSpan {
+            path: format!("/{field}"),
+            code: REDACT_SENT_MESSAGE.to_string(),
+            redactor: None,
+            undeclared: false,
+        })
+        .collect()
 }
 
 fn extract_reply_body(state: &ExecutionState<'_>) -> Vec<u8> {
@@ -6262,6 +7216,22 @@ fn as_store_key(value: &FeelValue, expr: &str, node_id: &str) -> Result<String, 
 /// counted a failed read as "uncovered", which quietly turned an unreachable store into a 0%
 /// measurement; the ruling that a missing database must be legible applies just as much to a
 /// broken one.
+/// Hand the instance's cycle on with what it sends, in place of a header of the same name. Set
+/// after the `sent` view is bound, which must not differ in a cycle. The dispatcher removes it
+/// from everything that does not stay inside the engine.
+fn stamp_coverage_cycle(emission: &mut Emission, cycle: &CoverageCycle) {
+    let CoverageCycle::Label(label) = cycle else {
+        return;
+    };
+    emission
+        .headers
+        .retain(|name, _| !name.eq_ignore_ascii_case(COVERAGE_CYCLE_HEADER));
+    emission.headers.insert(
+        COVERAGE_CYCLE_HEADER.to_string(),
+        encode_coverage_cycle(label),
+    );
+}
+
 fn coverage_store_failure(
     node_id: &str,
     op: &str,
@@ -6326,28 +7296,236 @@ async fn coverage_report(
     Ok(FeelValue::Map(report))
 }
 
-/// BFS from `start_id` to each inclusive join (multiple incoming) — the expected targets.
-fn reachable_inclusive_joins(process: &ProcessDefinition, start_id: &str) -> Vec<String> {
-    let mut hits = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    queue.push_back(start_id.to_string());
-    while let Some(cur) = queue.pop_front() {
-        if !seen.insert(cur.clone()) {
-            continue;
+/// The matching escalation boundaries beside a throw of `code` that fired in an earlier pass.
+fn fired_beside(state: &ExecutionState<'_>, code: Option<&str>) -> Vec<EscalationCatch> {
+    let code = code.unwrap_or("");
+    escalation_catches_beside(state.process)
+        .into_iter()
+        .filter(|c| c.code.as_deref().is_none_or(|c| c == code))
+        .filter(|c| state.prior_completed.contains(&c.boundary))
+        .collect()
+}
+
+/// The inclusive join that may open now: it holds a token, no token elsewhere can reach it, and no
+/// other holding join can. When holding joins can reach only one another, the first in document
+/// order.
+fn free_join(state: &ExecutionState<'_>, coming: &[String]) -> Option<String> {
+    if state.work.held.is_empty() {
+        return None;
+    }
+    // The list is empty here, so every other token waits, or is still to be put down. In the
+    // reconstruction walk those are the prior frontier and the resume entry.
+    let elsewhere: Vec<&str> = if state.ghost {
+        state
+            .prior_waiting
+            .iter()
+            .chain(&state.resume_entry)
+            .map(String::as_str)
+            .collect()
+    } else {
+        state
+            .waiting
+            .iter()
+            .chain(coming)
+            .map(String::as_str)
+            .collect()
+    };
+    let held: Vec<(&str, HashSet<String>)> = state
+        .process
+        .nodes()
+        .iter()
+        .map(Node::id)
+        .filter(|id| state.work.held.contains_key(*id))
+        .map(|id| (id, nodes_before(state.process, id)))
+        .collect();
+    let unreached: Vec<&(&str, HashSet<String>)> = held
+        .iter()
+        .filter(|(_, before)| !elsewhere.iter().any(|n| before.contains(*n)))
+        .collect();
+    unreached
+        .iter()
+        .find(|(id, before)| {
+            held.iter()
+                .all(|(other, _)| other == id || !before.contains(*other))
+        })
+        .or_else(|| {
+            unreached.iter().find(|(id, before)| {
+                held.iter()
+                    .filter(|(other, _)| before.contains(*other))
+                    .all(|(_, others)| others.contains(*id))
+            })
+        })
+        .map(|(id, _)| id.to_string())
+}
+
+/// Every node a token can come from to `join`, found backwards from it and not beyond it.
+fn nodes_before(process: &ProcessDefinition, join: &str) -> HashSet<String> {
+    let mut before: HashSet<String> = HashSet::new();
+    let mut queue = vec![join.to_string()];
+    while let Some(id) = queue.pop() {
+        let mut from: Vec<&str> = process
+            .incoming(&id)
+            .iter()
+            .map(|f| f.source_ref.as_str())
+            .collect();
+        match process.node(&id) {
+            Ok(Node::BoundaryEvent {
+                kind,
+                attached_to_ref,
+                escalation_code,
+                ..
+            }) if *kind != BoundaryKind::Compensation => {
+                from.push(attached_to_ref);
+                // A boundary beside a task also catches what is thrown elsewhere in the scope,
+                // and what comes out of an activity with an inner scope.
+                if *kind == BoundaryKind::Escalation
+                    && !process.node(attached_to_ref).is_ok_and(has_inner_scope)
+                {
+                    from.extend(
+                        process
+                            .nodes()
+                            .iter()
+                            .filter(|n| {
+                                has_inner_scope(n)
+                                    || escalation_thrown_by(n).is_some_and(|thrown| {
+                                        escalation_code.as_deref().is_none_or(|c| c == thrown)
+                                    })
+                            })
+                            .map(Node::id),
+                    );
+                }
+            }
+            Ok(Node::LinkCatchEvent { link_name, .. }) => from.extend(
+                process
+                    .nodes()
+                    .iter()
+                    .filter(|n| {
+                        matches!(n, Node::IntermediateThrowEvent {
+                            kind: ThrowKind::Link,
+                            reference,
+                            ..
+                        } if reference.as_deref().unwrap_or("") == link_name)
+                    })
+                    .map(Node::id),
+            ),
+            _ => {}
         }
-        let Ok(node) = process.node(&cur) else {
-            continue;
-        };
-        if matches!(node, Node::InclusiveGateway { .. }) && process.incoming(&cur).len() > 1 {
-            hits.push(cur);
-            continue; // don't traverse past the join
-        }
-        for flow in process.outgoing(&cur) {
-            queue.push_back(flow.target_ref.clone());
+        for node in from {
+            if node != join && before.insert(node.to_string()) {
+                queue.push(node.to_string());
+            }
         }
     }
-    hits
+    before
+}
+
+/// Whether a token can ever wait at a converging gateway of `process`.
+fn has_converging_join(process: &ProcessDefinition) -> bool {
+    process.nodes().iter().any(|n| {
+        matches!(
+            n,
+            Node::ParallelGateway { .. }
+                | Node::InclusiveGateway { .. }
+                | Node::ComplexGateway { .. }
+        ) && process.incoming(n.id()).len() > 1
+    })
+}
+
+/// The nodes the sequence flows of `id` lead to.
+fn targets_of<'p>(process: &'p ProcessDefinition, id: &str) -> Vec<&'p str> {
+    process
+        .outgoing(id)
+        .iter()
+        .map(|f| f.target_ref.as_str())
+        .collect()
+}
+
+/// In the reconstruction walk: something behind `join` was reached in an earlier pass. Follows the
+/// join's flows through the nodes that leave no record.
+fn went_on(state: &ExecutionState<'_>, join: &str) -> bool {
+    let process = state.process;
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut queue = targets_of(process, join);
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if state.prior_completed.contains(id)
+            || state.prior_waiting.contains(id)
+            || state.resume_entry.as_deref() == Some(id)
+        {
+            return true;
+        }
+        // A node that failed or escalated was reached, and only its boundary is recorded.
+        let caught = process.nodes().iter().any(|n| {
+            matches!(n, Node::BoundaryEvent { kind, attached_to_ref, .. }
+                if attached_to_ref == id && *kind != BoundaryKind::Compensation)
+                && state.prior_completed.contains(n.id())
+        });
+        if caught {
+            return true;
+        }
+        match process.node(id) {
+            Ok(
+                Node::ExclusiveGateway { .. }
+                | Node::InclusiveGateway { .. }
+                | Node::ParallelGateway { .. }
+                | Node::ComplexGateway { .. }
+                | Node::EventBasedGateway { .. }
+                | Node::LinkCatchEvent { .. },
+            ) => queue.extend(targets_of(process, id)),
+            Ok(Node::IntermediateThrowEvent {
+                kind, reference, ..
+            }) => match kind {
+                ThrowKind::Link => queue.extend(process.nodes().iter().filter_map(|n| match n {
+                    Node::LinkCatchEvent { id, link_name, .. }
+                        if reference.as_deref().unwrap_or("") == link_name =>
+                    {
+                        Some(id.as_str())
+                    }
+                    _ => None,
+                })),
+                ThrowKind::Escalation => {
+                    if !fired_beside(state, reference.as_deref()).is_empty() {
+                        return true;
+                    }
+                    queue.extend(targets_of(process, id));
+                }
+                _ => queue.extend(targets_of(process, id)),
+            },
+            Ok(node) => {
+                // An escalation end event a boundary beside it fired for was reached.
+                if let Some(thrown) = escalation_thrown_by(node) {
+                    if !fired_beside(state, Some(thrown)).is_empty() {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The escalation code `node` throws, when it is an escalation throw or end event.
+fn escalation_thrown_by(node: &Node) -> Option<&str> {
+    match node {
+        Node::IntermediateThrowEvent {
+            kind: ThrowKind::Escalation,
+            reference,
+            ..
+        }
+        | Node::EndEvent {
+            throws:
+                Some(EndThrow {
+                    kind: ThrowKind::Escalation,
+                    reference,
+                    ..
+                }),
+            ..
+        } => Some(reference.as_deref().unwrap_or("")),
+        _ => None,
+    }
 }
 
 /// The interrupting error boundary in `process` that catches the signal, if any.
@@ -6417,18 +7595,207 @@ fn record_call_failure(node_id: &str, code: &str, reason: &str, state: &Executio
         .insert(CALL_FAILURE_VARIABLE, FeelValue::Map(failure));
 }
 
-/// True for the task activities an ad-hoc sub-process runs.
-fn is_ad_hoc_activity(n: &Node) -> bool {
+/// Each activity with a compensation boundary, and that boundary.
+fn compensation_boundaries(process: &ProcessDefinition) -> HashMap<&str, &str> {
+    process
+        .nodes()
+        .iter()
+        .filter_map(|n| match n {
+            Node::BoundaryEvent {
+                id,
+                kind: BoundaryKind::Compensation,
+                attached_to_ref,
+                ..
+            } => Some((attached_to_ref.as_str(), id.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The completions still to compensate, latest first, as (activity, compensation boundary).
+/// `history` lists completions in order; a boundary in it stands for one completion of its
+/// activity that was compensated, so of an activity's completions the latest ones are open.
+fn open_compensations(
+    process: &ProcessDefinition,
+    history: &[String],
+    only: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut open: Vec<(usize, &str, &str)> = Vec::new();
+    for (activity, boundary) in compensation_boundaries(process) {
+        if only.is_some_and(|only| only != activity) {
+            continue;
+        }
+        let at: Vec<usize> = (0..history.len())
+            .filter(|i| history[*i] == activity)
+            .collect();
+        let compensated = history.iter().filter(|id| *id == boundary).count();
+        let left = at.len().saturating_sub(compensated);
+        open.extend(
+            at[at.len() - left..]
+                .iter()
+                .map(|i| (*i, activity, boundary)),
+        );
+    }
+    open.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
+    open.into_iter()
+        .map(|(_, activity, boundary)| (activity.to_string(), boundary.to_string()))
+        .collect()
+}
+
+/// The history to store: prior and new completions in order. An id is kept once, except
+/// activities with a compensation boundary and those boundaries, which are kept each time they
+/// occur.
+fn merge_completed(process: &ProcessDefinition, prior: &[String], pass: &[String]) -> Vec<String> {
+    let counted: HashSet<&str> = compensation_boundaries(process)
+        .into_iter()
+        .flat_map(|(activity, boundary)| [activity, boundary])
+        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    prior
+        .iter()
+        .chain(pass)
+        .filter(|id| counted.contains(id.as_str()) || seen.insert(id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// True for a node that completes an activity: a task, a call activity, a sub-process of any
+/// kind, or a looped one of these.
+fn is_activity(node: &Node) -> bool {
     matches!(
-        n,
+        node,
         Node::ServiceTask { .. }
             | Node::DataTask { .. }
             | Node::ScriptTask { .. }
             | Node::BusinessRuleTask { .. }
             | Node::SendTask { .. }
             | Node::ManualTask { .. }
+            | Node::UserTask { .. }
+            | Node::ReceiveTask { .. }
             | Node::CallActivity { .. }
+            | Node::SubProcess { .. }
+            | Node::TransactionSubProcess { .. }
+            | Node::AdHocSubProcess { .. }
+            | Node::MultiInstance { .. }
+            | Node::StandardLoop { .. }
     )
+}
+
+/// The nodes an ad-hoc sub-process puts a token on, in the order it does: those without an
+/// incoming flow. Boundary events, event sub-processes, link catch events and activities marked
+/// `isForCompensation` are each reached in a way of their own. A node leads to the targets of its
+/// flows, and a link throw to the link catch of the same name. What nothing leads to and yet has
+/// an incoming flow lies on a closed circle: its first node in document order starts too. A link
+/// catch that no throw names, and what lies behind it, never runs.
+fn ad_hoc_start_nodes(inner: &ProcessDefinition) -> Vec<String> {
+    let link_name = |node: &Node| match node {
+        Node::IntermediateThrowEvent {
+            kind: ThrowKind::Link,
+            reference,
+            ..
+        } => reference.clone(),
+        _ => None,
+    };
+    let catches: Vec<(&str, &str)> = inner
+        .nodes()
+        .iter()
+        .filter_map(|n| match n {
+            Node::LinkCatchEvent { id, link_name, .. } => Some((id.as_str(), link_name.as_str())),
+            _ => None,
+        })
+        .collect();
+    // Everything a token at one of `from` can get to, `from` included.
+    let reach = |from: Vec<String>, seen: &mut HashSet<String>| {
+        let mut queue = from;
+        while let Some(id) = queue.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            queue.extend(inner.outgoing(&id).iter().map(|f| f.target_ref.clone()));
+            if let Ok(node) = inner.node(&id) {
+                if let Some(name) = link_name(node) {
+                    queue.extend(
+                        catches
+                            .iter()
+                            .filter(|(_, caught)| *caught == name)
+                            .map(|(id, _)| id.to_string()),
+                    );
+                }
+            }
+        }
+    };
+    let marked = |id: &str| inner.compensation_activities.iter().any(|m| m == id);
+    let mut starts: Vec<String> = inner
+        .nodes()
+        .iter()
+        .filter(|n| {
+            !matches!(
+                n,
+                Node::BoundaryEvent { .. }
+                    | Node::EventSubProcess { .. }
+                    | Node::LinkCatchEvent { .. }
+            ) && !marked(n.id())
+                && inner.incoming(n.id()).is_empty()
+        })
+        .map(|n| n.id().to_string())
+        .collect();
+
+    let mut reached = HashSet::new();
+    let boundaries = inner
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n, Node::BoundaryEvent { .. }))
+        .map(|n| n.id().to_string());
+    reach(
+        starts.iter().cloned().chain(boundaries).collect(),
+        &mut reached,
+    );
+
+    let thrown: HashSet<String> = inner.nodes().iter().filter_map(link_name).collect();
+    let catches_that = |named: bool| {
+        catches
+            .iter()
+            .filter(|(_, name)| thrown.contains(*name) == named)
+            .map(|(id, _)| id.to_string())
+            .collect::<Vec<_>>()
+    };
+    let mut never = HashSet::new();
+    reach(catches_that(false), &mut never);
+    let mut behind_a_throw = HashSet::new();
+    reach(catches_that(true), &mut behind_a_throw);
+
+    loop {
+        let unreached: Vec<&str> = inner
+            .nodes()
+            .iter()
+            .filter(|n| {
+                (is_activity(n)
+                    || matches!(
+                        n,
+                        Node::ExclusiveGateway { .. }
+                            | Node::InclusiveGateway { .. }
+                            | Node::ParallelGateway { .. }
+                            | Node::ComplexGateway { .. }
+                            | Node::EventBasedGateway { .. }
+                            | Node::IntermediateThrowEvent { .. }
+                    ))
+                    && !marked(n.id())
+                    && !reached.contains(n.id())
+                    && !never.contains(n.id())
+            })
+            .map(Node::id)
+            .collect();
+        // What lies behind a link throw is reached through it, once its circle has started.
+        let Some(next) = unreached
+            .iter()
+            .find(|id| !behind_a_throw.contains(**id))
+            .or_else(|| unreached.first())
+        else {
+            return starts;
+        };
+        starts.push(next.to_string());
+        reach(vec![next.to_string()], &mut reached);
+    }
 }
 
 fn send_as_reply(sb: &SendBinding, destination: Option<String>) -> ReplyBinding {
@@ -6502,7 +7869,8 @@ fn node_type(node: &Node) -> &'static str {
 /// all is the PROCESS's `<q:audit capture>` level, decided by [`TokenExecutor::resolve_token_audit`];
 /// this only renders. Captured at node ENTRY (input context); leave-time capture is a future
 /// refinement.
-fn redacted_variable_snapshot(state: &ExecutionState<'_>) -> String {
+fn redacted_variable_snapshot(state: &ExecutionState<'_>) -> (String, Vec<MaskedItem>) {
+    let mut masked = Vec::new();
     let sensitive: HashSet<&str> = state
         .process
         .declared_variables
@@ -6514,21 +7882,46 @@ fn redacted_variable_snapshot(state: &ExecutionState<'_>) -> String {
     let mut obj = serde_json::Map::new();
     for (name, value) in ctx.variables.iter() {
         // `<v>.redacted` companions are the DLP projection intake stored — surfaced IN PLACE OF
-        // the raw `<v>` below, never on their own line (the raw payload must not leak).
-        if name.ends_with(sutra_bpmn::REDACTION_COMPANION_SUFFIX) {
+        // the raw `<v>` below, never on their own line (the raw payload must not leak). Their
+        // lists become the record's list.
+        if sutra_bpmn::is_companion_name(name) {
             continue;
         }
         let companion = format!("{name}{}", sutra_bpmn::REDACTION_COMPANION_SUFFIX);
         let rendered = if sensitive.contains(name) {
+            masked.push(named_item(
+                MaskedPart::Payload,
+                name,
+                REDACT_SENSITIVE_VARIABLE,
+            ));
             serde_json::Value::String(sutra_bpmn::REDACTED_PLACEHOLDER.to_string())
-        } else if let Some(masked) = ctx.variables.get(&companion) {
+        } else if let Some(projection) = ctx.variables.get(&companion) {
             // Redaction-controlled: show the masked projection, not the raw payload.
-            feel_to_json(masked)
+            let list = format!("{name}{}", sutra_bpmn::REDACTION_LIST_SUFFIX);
+            masked.extend(masked_items_of_list(
+                MaskedPart::Payload,
+                name,
+                ctx.variables.get(&list).unwrap_or(&FeelValue::Null),
+            ));
+            feel_to_json(projection)
         } else {
             feel_to_json(value)
         };
         obj.insert(name.to_string(), rendered);
     }
+    (serde_json::Value::Object(obj).to_string(), masked)
+}
+
+/// [`redacted_variable_snapshot`] with every variable as it is, for the records written while
+/// redaction is off. The companions (masked projections and their lists) are left out.
+fn clear_variable_snapshot(state: &ExecutionState<'_>) -> String {
+    let ctx = state.ctx.borrow();
+    let obj: serde_json::Map<String, serde_json::Value> = ctx
+        .variables
+        .iter()
+        .filter(|(name, _)| !sutra_bpmn::is_companion_name(name))
+        .map(|(name, value)| (name.to_string(), feel_to_json(value)))
+        .collect();
     serde_json::Value::Object(obj).to_string()
 }
 
@@ -6552,7 +7945,7 @@ fn media_reference_snapshot(state: &ExecutionState<'_>) -> Option<String> {
     let ctx = state.ctx.borrow();
     let mut found: Vec<serde_json::Value> = Vec::new();
     for (name, value) in ctx.variables.iter() {
-        if sensitive.contains(name) || name.ends_with(sutra_bpmn::REDACTION_COMPANION_SUFFIX) {
+        if sensitive.contains(name) || sutra_bpmn::is_companion_name(name) {
             continue;
         }
         collect_media_references(&feel_to_json(value), MEDIA_REFERENCE_DEPTH, &mut found);
@@ -6598,15 +7991,32 @@ fn collect_media_references(
     }
 }
 
-/// Commit and release the open store transaction(s), if any. Returns the first backend
-/// failure any transaction reported (a durable provider records into `last_error`) — the
-/// caller fails the instance closed rather than replying success on an uncommitted write.
+/// Leave a transaction by committing it. The outermost one commits and releases the open store
+/// transaction(s); one inside it only releases its savepoints, and the outer one decides. Returns
+/// the first backend failure — the caller fails the instance closed rather than replying success
+/// on an uncommitted write.
 async fn commit_store_tx(state: &mut ExecutionState<'_>) -> Option<String> {
+    if let Some(scope) = state.store_tx.as_mut().filter(|scope| scope.depth > 1) {
+        let level = scope.depth - 1;
+        for ((_, store), open) in &mut scope.open {
+            if open.savepoints != level {
+                continue;
+            }
+            if let Err(err) = open.tx.release_savepoint(level).await {
+                return Some(format!(
+                    "release of a savepoint on store '{store}' failed: {err}"
+                ));
+            }
+            open.savepoints -= 1;
+        }
+        scope.depth -= 1;
+        return None;
+    }
     let mut first_error = None;
-    if let Some(txs) = state.store_tx.take() {
-        for (store, tx) in &txs {
+    if let Some(scope) = state.store_tx.take() {
+        for ((_, store), open) in &scope.open {
             // Commit is async + typed; a backend failure is the first Err (fail-closed).
-            if let Err(err) = tx.commit().await {
+            if let Err(err) = open.tx.commit().await {
                 if first_error.is_none() {
                     first_error = Some(format!("commit of store '{store}' failed: {err}"));
                 }
@@ -6622,17 +8032,27 @@ async fn commit_store_tx(state: &mut ExecutionState<'_>) -> Option<String> {
 /// one (an edited, already-applied migration is `SUTRA.RUNTIME.DATASTORE.MIGRATION_CHECKSUM`),
 /// otherwise `SUTRA.RUNTIME.UNEXPECTED`. A coded failure is also logged, without the key, because
 /// a dead-lettered message's log line carries only the code.
-fn store_op_failed(store: &str, key: &str, node_id: &str, op: &str, err: &StoreError) -> Signal {
+fn store_op_failed(
+    masking: &Masking<'_>,
+    store: &str,
+    key: &str,
+    node_id: &str,
+    op: &str,
+    err: &StoreError,
+) -> Signal {
     let code = err.code().unwrap_or(codes::RUNTIME_UNEXPECTED);
+    let (text, redaction_off, codes_off) = masking.line(err.message());
     if code == codes::RUNTIME_DATASTORE_UNAVAILABLE {
         tracing::warn!(
             code = %code,
             store = %store,
             node = %node_id,
             op = %op,
+            sutra.redaction_off = redaction_off,
+            sutra.redaction_off.codes = codes_off,
             "data store unreachable; the step is not committed and the delivery is refused for a \
              retry: {}",
-            err.message()
+            text
         );
     } else if err.code().is_some() {
         tracing::error!(
@@ -6640,8 +8060,10 @@ fn store_op_failed(store: &str, key: &str, node_id: &str, op: &str, err: &StoreE
             store = %store,
             node = %node_id,
             op = %op,
+            sutra.redaction_off = redaction_off,
+            sutra.redaction_off.codes = codes_off,
             "data store refused the operation: {}",
-            err.message()
+            text
         );
     }
     fatal_diag(
@@ -6650,13 +8072,31 @@ fn store_op_failed(store: &str, key: &str, node_id: &str, op: &str, err: &StoreE
     )
 }
 
-/// Roll back and release the open store transaction(s), if any (no-op after commit).
-async fn rollback_store_tx(state: &mut ExecutionState<'_>) {
-    if let Some(txs) = state.store_tx.take() {
-        for tx in txs.values() {
-            let _ = tx.rollback().await;
+/// Leave a transaction by undoing it. The outermost one rolls back and releases the open store
+/// transaction(s); one inside it goes back to its savepoints, and the outer transaction stays
+/// usable. A failure to do that is returned: the outer transaction then cannot go on. No-op
+/// after a commit.
+async fn rollback_store_tx(state: &mut ExecutionState<'_>) -> Result<(), String> {
+    if let Some(scope) = state.store_tx.as_mut().filter(|scope| scope.depth > 1) {
+        let level = scope.depth - 1;
+        for ((_, store), open) in &mut scope.open {
+            if open.savepoints != level {
+                continue;
+            }
+            open.savepoints -= 1;
+            open.tx.rollback_to_savepoint(level).await.map_err(|err| {
+                format!("rollback to a savepoint on store '{store}' failed: {err}")
+            })?;
+        }
+        scope.depth -= 1;
+        return Ok(());
+    }
+    if let Some(scope) = state.store_tx.take() {
+        for open in scope.open.values() {
+            let _ = open.tx.rollback().await;
         }
     }
+    Ok(())
 }
 
 /// Random UUID v4 (`getrandom`-seeded), formatted 8-4-4-4-12 lowercase hex.
@@ -6681,4 +8121,136 @@ fn now_utc() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODEL: &str = r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="p">
+    <bpmn:startEvent id="S"/>
+    <bpmn:manualTask id="A"/>
+    <bpmn:boundaryEvent id="BA" attachedToRef="A"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>
+    <bpmn:manualTask id="B"/>
+    <bpmn:boundaryEvent id="BB" attachedToRef="B"><bpmn:compensateEventDefinition/></bpmn:boundaryEvent>
+    <bpmn:manualTask id="C"/>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="B"/>
+    <bpmn:sequenceFlow id="f3" sourceRef="B" targetRef="C"/>
+    <bpmn:sequenceFlow id="f4" sourceRef="C" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+
+    fn process(model: &str) -> ProcessDefinition {
+        sutra_bpmn::BpmnModelLoader::new()
+            .load(model.as_bytes())
+            .expect("loads")
+            .process("p")
+            .expect("process")
+            .clone()
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_history_without_compensation_is_stored_as_before() {
+        let plain = process(&MODEL.replace(
+            "<bpmn:compensateEventDefinition/>",
+            "<bpmn:errorEventDefinition/>",
+        ));
+        let prior = ids(&["S", "A", "B", "A"]);
+        let pass = ids(&["C", "B", "C"]);
+        assert_eq!(
+            merge_completed(&plain, &prior, &pass),
+            ids(&["S", "A", "B", "C"])
+        );
+        assert_eq!(
+            merge_completed(&process(MODEL), &prior, &ids(&["BA", "C", "BA", "C"])),
+            ids(&["S", "A", "B", "A", "BA", "C", "BA"])
+        );
+    }
+
+    #[test]
+    fn open_compensations_are_the_latest_uncompensated_ones() {
+        let process = process(MODEL);
+        let pair = |activity: &str, boundary: &str| (activity.to_string(), boundary.to_string());
+        // Two completions of A, the first of them compensated before the second.
+        let history = ids(&["A", "BA", "A", "B", "C"]);
+        assert_eq!(
+            open_compensations(&process, &history, None),
+            [pair("B", "BB"), pair("A", "BA")]
+        );
+        let history = ids(&["A", "B", "A", "BA", "BA", "A"]);
+        assert_eq!(
+            open_compensations(&process, &history, None),
+            [pair("A", "BA"), pair("B", "BB")]
+        );
+        assert_eq!(
+            open_compensations(&process, &history, Some("B")),
+            [pair("B", "BB")]
+        );
+        assert!(open_compensations(&process, &history, Some("C")).is_empty());
+    }
+
+    #[test]
+    fn a_sensitive_variable_has_one_entry() {
+        let declared = process(&MODEL.replace(
+            r#"<bpmn:process id="p">"#,
+            r#"<bpmn:process id="p">
+    <bpmn:extensionElements><q:variables xmlns:q="urn:sutra:q:1.0">
+      <q:variable name="secret" sensitive="true"/>
+    </q:variables></bpmn:extensionElements>"#,
+        ));
+        let span = MaskedSpan {
+            path: "/a-key".to_string(),
+            code: "ACME.REDACT.ID".to_string(),
+            redactor: Some("acme-id".to_string()),
+            undeclared: false,
+        };
+        let variables: Variables = [
+            ("secret".to_string(), FeelValue::String("S-1".to_string())),
+            (
+                "secret.redacted".to_string(),
+                FeelValue::String("[REDACTED]".to_string()),
+            ),
+            (
+                "secret.redactions".to_string(),
+                redaction_list(std::slice::from_ref(&span)),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let ctx = Rc::new(RefCell::new(InnerCtx {
+            deployment: DeploymentId::unresolved(),
+            labels: BTreeMap::new(),
+            instance_id: "i".to_string(),
+            module_id: "p".to_string(),
+            module_version: String::new(),
+            simulation: false,
+            variables,
+            failure_masked: Vec::new(),
+        }));
+        let state = ExecutionState::new(
+            &declared,
+            DeploymentId::unresolved(),
+            BTreeMap::new(),
+            "i".to_string(),
+            ctx,
+        );
+        let (payload, masked) = redacted_variable_snapshot(&state);
+        assert_eq!(payload, r#"{"secret":"***REDACTED***"}"#);
+        assert_eq!(
+            masked,
+            [named_item(
+                MaskedPart::Payload,
+                "secret",
+                REDACT_SENSITIVE_VARIABLE
+            )]
+        );
+    }
 }

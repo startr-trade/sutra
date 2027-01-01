@@ -11,7 +11,7 @@ dunce = { workspace = true }
 # syn on the STABLE toolchain — rustdoc-JSON is nightly-only and deliberately NOT used (R15).
 # `full` unlocks every `syn::Item` variant + statements; `printing` (default) gives ToTokens for
 # signature rendering.
-syn = { version = "2", features = ["full"] }
+syn = { version = "2", features = ["full", "visit"] }
 proc-macro2 = "1"
 quote = "1"
 # Cargo.toml manifest parsing (crate name / description / path dependencies). Parse-only:

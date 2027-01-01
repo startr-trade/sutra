@@ -282,6 +282,7 @@ mod tests {
     ///
     /// The fd exhaustion runs in a child process (this same test binary, re-executed for this one
     /// test under a low `ulimit -n`), so no other test in this binary ever sees it.
+    #[cfg(unix)]
     #[test]
     fn clients_built_after_the_process_runs_out_of_file_descriptors_reuse_the_loaded_roots() {
         const CHILD: &str = "SUTRA_TEST_FD_EXHAUSTION_CHILD";

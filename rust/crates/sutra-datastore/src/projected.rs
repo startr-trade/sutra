@@ -697,12 +697,11 @@ impl ProjectedStore {
                     "column '{}' (declared field '{}') is missing",
                     field.column, field.field
                 )),
-                Some(column) if field.nullable && !column.nullable => faults.push(format!(
-                    "column '{}' is NOT NULL, but declared field '{}' is optional — an absent \
-                     value has no way to be stored",
-                    field.column, field.field
-                )),
-                Some(_) => {}
+                Some(column) => {
+                    if let Some(reason) = field.nullability_fault(column.nullable) {
+                        faults.push(format!("column '{}' is NOT NULL: {reason}", field.column));
+                    }
+                }
             }
         }
         for column in actual {

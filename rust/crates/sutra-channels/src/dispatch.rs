@@ -15,17 +15,22 @@ use std::sync::Arc;
 
 use sutra_bpmn::model::CHANNEL_CALL_PREFIX;
 use sutra_bpmn::qbindings::{AliasBinding, AliasConflict};
-use sutra_bpmn::{DeclaredVariable, Node, ProcessDefinition, ProcessModule};
+use sutra_bpmn::{DeclaredVariable, Node, ProcessDefinition, ProcessModule, SutraError};
 use sutra_codec_spi::{CodecValue, DecodeResult};
+use sutra_executor::audit_correlation::shown_alias_value;
+use sutra_executor::failure_text::mask_failure_text;
+use sutra_executor::listener::{redaction_entry, REDACT_ALIAS_VALUE};
 use sutra_executor::telemetry;
 use sutra_executor::variables::feel_to_json;
 use sutra_executor::{
-    CoverageCorrelation, DeploymentId, ExecResult, StatefulExecResult, TimerFire, TimerWait,
-    TokenExecutor, Variables,
+    decode_coverage_cycle, CarriedState, CoverageCorrelation, DeploymentId, ExecResult,
+    StatefulExecResult, TimerFire, TimerWait, TokenExecutor, Variables, COVERAGE_CYCLE_HEADER,
 };
 use sutra_feel::FeelValue;
 
 use crate::ack::DeferredAckRegistry;
+use crate::audit_chain::{ChainAudit, ChainFacts};
+use crate::audit_spool::AUDIT_SPOOL_SYNC_FAILED;
 use crate::bridge::{
     auth_ref_to_json, cloud_event_to_json, new_uuid, AliasRecord, InstanceBridge,
     InstanceClaimOutcome, OutboxEmission, SuspendedInstance, TimerWaitRecord,
@@ -37,19 +42,23 @@ use crate::capacity::{
 use crate::codes;
 use crate::config::{ChannelBinding, ChannelDefinition, Namespace};
 use crate::diag::Diagnostic;
+use crate::held_claims::{ClaimHold, HoldState};
 use crate::inline::{InlineCaller, InlineCallerRegistry, InlineFailure, InlineResponse};
 use crate::inline_chain::{
     InlineCall, InlineCallResult, InlineContinuation, InlineHandoff, InlineRetry, InlineStep,
 };
 use crate::intake::{InboundChain, IntakeOutcome};
+use crate::outbox_dispatch::remove_coverage_cycle_header;
 use crate::policy::{
     ConcurrencyStore, FeatureProvider, PayloadCapPolicy, QuotaCheckResult, TenantQuotaEnforcer,
 };
+use crate::redaction_window::RedactionWindow;
 use crate::registry::{ChannelRegistry, DrainingSink, HandlerMatch, ProcessModuleRegistry};
 use crate::source::DeferredSettle;
 use crate::stores::{
     AliasStore, CollectingOutbox, InboundIncident, InboxStore, IncidentSink, OutboxSink,
 };
+use crate::transport_audit::TransportAuditRegistry;
 use crate::uncorrelated::{TriedCorrelationKey, UncorrelatedOutcome, UncorrelatedRelayRecord};
 
 /// A [`Diagnostic`] attribute the dispatcher stamps on an execution-failure diagnostic to
@@ -286,7 +295,9 @@ async fn release_claim_best_effort(
             instance_id,
             deployment = deployment.value(),
             code = d.code,
-            message = d.message,
+            message = d.log_text(),
+            sutra.redaction_off = d.clear_until(),
+            sutra.redaction_off.codes = d.clear_codes(),
             "instance claim release failed — the StuckInstanceScanner will reclaim it \
              after sutra.instance.claim-timeout"
         );
@@ -307,6 +318,11 @@ pub struct ChannelEngine {
     aliases: Option<Rc<dyn AliasStore>>,
     /// Durable suspend→resume persistence. `None` = no wait-state support.
     bridge: Option<Rc<dyn InstanceBridge>>,
+    /// The process's redaction-off window: what marks a dispatch span, and unmasks the lines
+    /// and records written here.
+    redaction_window: Arc<RedactionWindow>,
+    /// Where the audit records this engine writes about a message no instance owns go.
+    transport_audit: Arc<TransportAuditRegistry>,
     /// The durable dead-letter / incident sink. On a NON-idempotent process's execution
     /// failure the dispatcher records the incident here (then acks — at-most-once). `None` = no
     /// durable incident store wired (the failure is still logged at error level).
@@ -353,7 +369,7 @@ pub struct ChannelEngine {
     /// deployment is then alone.
     owner_scopes: Arc<crate::owner_scopes::OwnerScopes>,
     /// The engine-wide deferred-ack registry (`ack-mode: on-complete` broker
-    /// transports). Shared (`Arc`) with the executor's listener bus, the sweep task and
+    /// transports). Shared (`Arc`) with the sweep task and
     /// across activation flips; `None` = no deferral capability (tests / bare builders):
     /// `dispatch_deferred` then settles every delivery immediately.
     deferred_acks: Option<Arc<DeferredAckRegistry>>,
@@ -418,6 +434,8 @@ impl ChannelEngine {
     ) -> ChannelEngineBuilder {
         ChannelEngineBuilder {
             engine: ChannelEngine {
+                redaction_window: Arc::new(RedactionWindow::closed()),
+                transport_audit: Arc::default(),
                 channels: ChannelRegistry::new(),
                 processes: Arc::new(ProcessModuleRegistry::new()),
                 chain,
@@ -635,6 +653,7 @@ impl ChannelEngine {
             channel = %message.channel,
             tenant = %message.tenant,
             deployment.id = tracing::field::Empty,
+            sutra.redaction_off = tracing::field::Empty,
         );
         let _guard = span.enter();
 
@@ -651,6 +670,12 @@ impl ChannelEngine {
             .clone();
         let deployment = binding.deployment_id();
         span.record("deployment.id", tracing::field::display(deployment.value()));
+        if let Some(until) = self
+            .redaction_window
+            .clear_until(deployment.value(), &binding.namespace.module_key())
+        {
+            span.record("sutra.redaction_off", until);
+        }
 
         // ---- tenant quota (BEFORE the tenant-binding check) -----------------------------
         // The dispatcher consults the quota enforcer before the binding's
@@ -1025,19 +1050,23 @@ impl ChannelEngine {
         reserved: &[HandlerMatch],
     ) -> Result<DispatchOutcome, Diagnostic> {
         let marker = uncorrelated_marker(&diagnostic.code, &tried);
-        let record = UncorrelatedRelayRecord::of(
+        let mut record = UncorrelatedRelayRecord::of(
             message,
             deployment.value(),
             message_type,
             &diagnostic.code,
             tried,
         );
+        record.clear_until = self
+            .redaction_window
+            .clear_until(deployment.value(), &message.module_key)
+            .map(str::to_string);
         let Some(handler) = reserved.first() else {
-            record.report(&UncorrelatedOutcome::Refused);
+            record.report(&self.transport_audit, &UncorrelatedOutcome::Refused);
             return Err(diagnostic);
         };
         if !binding.broadcast && reserved.len() > 1 {
-            record.report(&UncorrelatedOutcome::Refused);
+            record.report(&self.transport_audit, &UncorrelatedOutcome::Refused);
             let starts: Vec<String> = reserved
                 .iter()
                 .map(|h| format!("{}/{}", h.process.id, h.start_event_id))
@@ -1076,7 +1105,7 @@ impl ChannelEngine {
                 code: refusal.code.clone(),
             },
         };
-        record.report(&outcome);
+        record.report(&self.transport_audit, &outcome);
         result
     }
 
@@ -1214,6 +1243,7 @@ impl ChannelEngine {
         // pool rejects without executing anything. The pass re-keys it to the instance where
         // the instance outlives the pass (a park, a synchronous chain); otherwise it is
         // released here.
+        self.ready_for_pass()?;
         let admission = self.admit_to_pool(binding, deployment, message).await?;
         *self.pool_admission.borrow_mut() = admission;
         let result = self
@@ -1277,6 +1307,7 @@ impl ChannelEngine {
         let correlation = CoverageCorrelation {
             trace_id: inbound_traceparent(message),
             business_key: spawn_business_key,
+            cycle: inbound_coverage_cycle(message),
         };
         // Drive the async executor to completion HERE (Phase 3): its store ops await on
         // this same task, and the persistence commit below awaits after it — strictly
@@ -1300,8 +1331,14 @@ impl ChannelEngine {
         // in-memory hook serves persistence-less hosts and tests.
         match result {
             Ok(exec) => {
-                self.commit_sync_emissions(binding, deployment, message, process)
-                    .await?;
+                if let Err(refusal) = self
+                    .commit_sync_emissions(binding, deployment, message, process)
+                    .await
+                {
+                    return self
+                        .refused_start(process, deployment, message, refusal)
+                        .await;
+                }
                 self.mark_instance_ended(deployment, &exec.instance_id)
                     .await;
                 let reply = self.build_reply(binding, process, message, &exec)?;
@@ -1318,15 +1355,40 @@ impl ChannelEngine {
                 // Gate the ack disposition on the process's idempotency assertion: an
                 // idempotent process is retried (NackRequeue), a non-idempotent one is consumed +
                 // dead-lettered (at-most-once) rather than blind-redelivered-and-reprocessed.
-                self.gate_execution_failure(
-                    process,
-                    deployment,
-                    message,
-                    Diagnostic::error(&d.code, d.message.clone()),
-                )
-                .await
+                self.gate_execution_failure(process, deployment, message, diagnostic_of(&d))
+                    .await
             }
         }
+    }
+
+    /// Ask the bridge whether a pass that starts now could commit its step. Asked before
+    /// anything is claimed or run, so the delivery comes again with nothing done.
+    fn ready_for_pass(&self) -> Result<(), Diagnostic> {
+        match &self.bridge {
+            Some(bridge) => bridge.ready_for_pass().map_err(offer_again),
+            None => Ok(()),
+        }
+    }
+
+    /// Answer a start whose step was refused at its commit. A refusal by the audit spool comes
+    /// after the tasks ran, so the process's idempotency assertion decides, as for a failure of
+    /// the flow: an idempotent one is offered again, any other is recorded as a dead letter and
+    /// is never run again unasked. Any other error is returned as it is.
+    async fn refused_start(
+        &self,
+        process: &ProcessDefinition,
+        deployment: &DeploymentId,
+        message: &InboundMessage,
+        refusal: Diagnostic,
+    ) -> Result<DispatchOutcome, Diagnostic> {
+        if refusal.code != AUDIT_SPOOL_SYNC_FAILED {
+            return Err(refusal);
+        }
+        // Nothing was committed: the records of this pass do not ship, however the delivery
+        // is answered.
+        self.settle_unfinished_audit_attempts(false);
+        self.gate_execution_failure(process, deployment, message, offer_again(refusal))
+            .await
     }
 
     /// Map an EXECUTION failure (a selected process's executor `Err`) to an ack disposition
@@ -1422,6 +1484,10 @@ impl ChannelEngine {
     /// then hand back the diagnostic to surface. Called from both resume paths — the relay
     /// correlation and the timer fire — so they agree on the verdict.
     ///
+    /// `Err` only when the FAILED step lost the claim (the instance goes on elsewhere) or the
+    /// audit spool refused it (the instance stands where it was): nothing is freed or settled,
+    /// and the caller answers with that diagnostic in place of the cause.
+    ///
     /// Only fatal signals reach here: the executor returns `Err` for `Uncaught`/`Diag` only, while
     /// a BPMN error routes to its boundary or error event sub-process inside the executor and never
     /// surfaces as a failed step. A failure to WRITE the marker is logged, not raised: the
@@ -1433,7 +1499,7 @@ impl ChannelEngine {
         instance_id: &str,
         snapshot: &SuspendedInstance,
         cause: &Diagnostic,
-    ) {
+    ) -> Result<(), Diagnostic> {
         // The failing step's emissions never reached a quiescent point — nothing may be delivered.
         let _ = self.emissions.drain();
         tracing::error!(
@@ -1445,22 +1511,39 @@ impl ChannelEngine {
             "resumed instance FAILED fatally — persisting durable FAILED state; it is no longer \
              resumable by relay or timer"
         );
-        if let Err(e) = bridge
+        match bridge
             .commit_failed(pinned, instance_id, &cause.code, &cause.message)
             .await
         {
-            tracing::error!(
+            Ok(()) => self.settle_start(instance_id, false),
+            Err(e) if e.code == codes::RUNTIME_RESUME_CLAIM_HELD => return Err(e),
+            // The instance is where it was, and the delivery comes again.
+            Err(e) if e.code == AUDIT_SPOOL_SYNC_FAILED => return Err(offer_again(e)),
+            Err(e) => tracing::error!(
                 instance = %instance_id,
-                error = %e.message,
+                error = %e.log_text(),
+                sutra.redaction_off = e.clear_until(),
+                sutra.redaction_off.codes = e.clear_codes(),
                 "durable FAILED state could not be committed — the instance stays at its previous \
                  frontier (the failure is still on the log floor above)"
-            );
+            ),
         }
         // A dead instance holds no admission slot: free it exactly as a terminal step does.
         if let Some(store) = &self.concurrency {
             store.record_terminal(pinned, instance_id).await;
         }
         self.release_pool_slots(pinned, instance_id).await;
+        Ok(())
+    }
+
+    /// Free what an ended instance holds: its admission slot, its pool slots and the settlement
+    /// of the delivery that started it. Repeating it is harmless.
+    async fn release_ended_instance(&self, deployment: &DeploymentId, instance_id: &str) {
+        if let Some(store) = &self.concurrency {
+            store.record_terminal(deployment, instance_id).await;
+        }
+        self.release_pool_slots(deployment, instance_id).await;
+        self.settle_start(instance_id, false);
     }
 
     /// Settle a resumed step that could not be committed, and hand back the diagnostic to
@@ -1488,10 +1571,22 @@ impl ChannelEngine {
         labels: &BTreeMap<String, String>,
         error: ResumeCommitError,
     ) -> Diagnostic {
-        let cause = match error {
+        let mut cause = match error {
             ResumeCommitError::Transient(d) => return d,
+            ResumeCommitError::Ended(d) => {
+                tracing::info!(
+                    instance = %instance_id,
+                    deployment = %pinned.value(),
+                    "the instance ended while the pass ran — its step was discarded"
+                );
+                self.release_ended_instance(pinned, instance_id).await;
+                return d;
+            }
             ResumeCommitError::Refused(d) => d,
         };
+        // No pass state here: the listeners, the stored detail and the caller all get the text a
+        // process that protects anything may show. The listeners' event is masked by the
+        // executor, which is given the raw text for what a redaction-off window shows.
         self.executor.notify_instance_failed(
             process,
             instance_id,
@@ -1500,9 +1595,19 @@ impl ChannelEngine {
             &cause.code,
             &cause.message,
         );
-        self.mark_instance_failed(bridge, pinned, instance_id, snapshot, &cause)
-            .await;
-        cause
+        let window = self
+            .redaction_window
+            .clear_until_for(pinned.value(), labels);
+        let failure = mask_failure_text(process, None, &cause.message, window);
+        cause.message = failure.text;
+        cause.clear = failure.clear.map(Box::new);
+        match self
+            .mark_instance_failed(bridge, pinned, instance_id, snapshot, &cause)
+            .await
+        {
+            Ok(()) => cause,
+            Err(lost) => lost,
+        }
     }
 
     /// Take a start's capacity-pool slot when its channel draws from a pool (`pool:`): under a
@@ -1577,7 +1682,9 @@ impl ChannelEngine {
                     channel = %binding.channel_name,
                     pool,
                     code = %d.code,
-                    error = %d.message,
+                    error = %d.log_text(),
+                    sutra.redaction_off = d.clear_until(),
+                    sutra.redaction_off.codes = d.clear_codes(),
                     "capacity-pool acquisition failed — admitting without a slot (fail-open)"
                 );
                 Ok(None)
@@ -1598,6 +1705,21 @@ impl ChannelEngine {
                 .await;
         }
         true
+    }
+
+    /// Settle the delivery that started an instance, once the commit that ended the instance has
+    /// succeeded: acknowledge it, or reject it. No other outcome settles it — after a lost claim,
+    /// a store error or a FAILED state that could not be stored the instance goes on, and its real
+    /// end (else the timeout sweep) settles the delivery.
+    fn settle_start(&self, instance_id: &str, completed: bool) {
+        let Some(registry) = &self.deferred_acks else {
+            return;
+        };
+        if completed {
+            registry.on_instance_completed(instance_id);
+        } else {
+            registry.on_instance_failed(instance_id);
+        }
     }
 
     /// The instance has FINISHED (End, a failure, a cancel): release every capacity-pool slot
@@ -1916,6 +2038,9 @@ impl ChannelEngine {
     ) -> Result<(), Diagnostic> {
         for emission in emissions.iter_mut() {
             self.validate_emission(module_key, deployment, host_channel, process, emission)?;
+            // Before the row is written: the stored headers never name a cycle to another
+            // destination, whoever delivers the row.
+            remove_coverage_cycle_header(&mut emission.headers, &emission.destination);
             self.stamp_capacity_pool(module_key, process, emission);
             stamp_send_channel(process, emission);
             stamp_media_capture(process, emission);
@@ -2008,16 +2133,14 @@ impl ChannelEngine {
                 match &value {
                     FeelValue::Null => continue, // empty alias-list — a valid no-op
                     FeelValue::List(items) => {
+                        let hidden = mask_alias_copy(process, &alias, &value, variables);
                         for item in items {
                             if item.is_null() {
                                 continue;
                             }
-                            self.record_alias_row(
-                                deployment,
-                                intake_id,
-                                &alias,
-                                &sutra_feel::value::canonical_string_of(item),
-                            )?;
+                            let key = sutra_feel::value::canonical_string_of(item);
+                            let shown = hidden.as_deref().unwrap_or(&key);
+                            self.record_alias_row(deployment, intake_id, &alias, &key, shown)?;
                         }
                         variables.insert(alias.name.clone(), value.clone());
                     }
@@ -2045,7 +2168,9 @@ impl ChannelEngine {
                 if first_key.is_none() {
                     first_key = Some(sval.clone());
                 }
-                self.record_alias_row(deployment, intake_id, &alias, &sval)?;
+                let hidden = mask_alias_copy(process, &alias, &value, variables);
+                let shown = hidden.as_deref().unwrap_or(&sval);
+                self.record_alias_row(deployment, intake_id, &alias, &sval, shown)?;
                 variables.insert(alias.name.clone(), value);
             }
         }
@@ -2060,6 +2185,7 @@ impl ChannelEngine {
         intake_id: &str,
         alias: &sutra_bpmn::qbindings::AliasBinding,
         value: &str,
+        shown: &str,
     ) -> Result<(), Diagnostic> {
         let Some(store) = &self.aliases else {
             return Ok(()); // no alias store wired — materialisation only
@@ -2078,7 +2204,7 @@ impl ChannelEngine {
             AliasConflict::Reject => Err(Diagnostic::error(
                 codes::INBOUND_ALIAS_CONFLICT_REJECT,
                 format!(
-                    "<q:alias {}> = '{value}' already bound to live instance {owner} for \
+                    "<q:alias {}> = '{shown}' already bound to live instance {owner} for \
                      deployment {} (unique=true, onConflict=reject)",
                     alias.name,
                     deployment.value()
@@ -2087,7 +2213,7 @@ impl ChannelEngine {
             AliasConflict::Correlate => Err(Diagnostic::error(
                 codes::INBOUND_ALIAS_CONFLICT_REJECT,
                 format!(
-                    "<q:alias {}> = '{value}' already bound to live instance {owner} \
+                    "<q:alias {}> = '{shown}' already bound to live instance {owner} \
                      (onConflict=correlate); signal-routing to the existing instance is a \
                      follow-up — for now the second arrival is rejected",
                     alias.name
@@ -2152,7 +2278,7 @@ impl ChannelEngine {
                         "<q:alias {}> = '{}' already bound to live instance {owner} \
                          (onConflict={}); for now the second arrival is rejected",
                         row.record.name,
-                        row.record.value,
+                        shown_row(process, &row.record, &variables),
                         match row.on_conflict {
                             AliasConflict::Reject => "reject",
                             AliasConflict::Correlate => "correlate",
@@ -2172,7 +2298,8 @@ impl ChannelEngine {
                     format!(
                         "<q:alias {}> = '{}' already bound to in-flight instance {owner} \
                          (a synchronous call chain); the second arrival is rejected",
-                        row.record.name, row.record.value
+                        row.record.name,
+                        shown_row(process, &row.record, &variables)
                     ),
                 ));
             }
@@ -2189,6 +2316,7 @@ impl ChannelEngine {
         let correlation = CoverageCorrelation {
             trace_id: inbound_traceparent(message),
             business_key: spawn_business_key,
+            cycle: inbound_coverage_cycle(message),
         };
         let result = match self
             .executor
@@ -2214,12 +2342,7 @@ impl ChannelEngine {
                 let _ = self.emissions.drain();
                 let d = e.to_diagnostic();
                 return self
-                    .gate_execution_failure(
-                        process,
-                        deployment,
-                        message,
-                        Diagnostic::error(&d.code, d.message.clone()),
-                    )
+                    .gate_execution_failure(process, deployment, message, diagnostic_of(&d))
                     .await;
             }
         };
@@ -2232,8 +2355,14 @@ impl ChannelEngine {
             } => {
                 // Ran straight through to COMPLETED (no wait node was actually reached) —
                 // behave exactly like a sync-eligible flow, reply included.
-                self.commit_sync_emissions(binding, deployment, message, process)
-                    .await?;
+                if let Err(refusal) = self
+                    .commit_sync_emissions(binding, deployment, message, process)
+                    .await
+                {
+                    return self
+                        .refused_start(process, deployment, message, refusal)
+                        .await;
+                }
                 self.mark_instance_ended(deployment, &instance_id).await;
                 let exec = ExecResult {
                     instance_id: instance_id.clone(),
@@ -2260,6 +2389,7 @@ impl ChannelEngine {
                 retry_attempts,
                 retry_backoff,
                 fresh_waits,
+                carried,
             } => {
                 // Respond-and-continue: when the pass parked at a `<q:reply continue>`
                 // service task, flush the produced reply to the caller NOW. Built BEFORE the park
@@ -2320,6 +2450,7 @@ impl ChannelEngine {
                                 coverage: coverage_progress.clone(),
                                 retry_attempts: retry_attempts.clone(),
                                 retry_backoff: retry_backoff.clone(),
+                                carried: carried.clone(),
                                 pending_timers: timer_waits.clone(),
                                 emissions: Vec::new(),
                                 alias_rows: alias_rows.iter().map(|r| r.record.clone()).collect(),
@@ -2328,6 +2459,8 @@ impl ChannelEngine {
                                 pooled: false,
                                 marked: false,
                                 stored: None,
+            hold: None,
+            audit: None,
                                 settle: if self.deferred_acks.is_some() {
                                     self.pending_settle.borrow_mut().take()
                                 } else {
@@ -2372,6 +2505,7 @@ impl ChannelEngine {
                     waiting_nodes: waiting_nodes.clone(),
                     start_node: start_node.unwrap_or_default(),
                     coverage: coverage_progress,
+                    carried,
                     // A first pass CAN already carry failed retry attempts: a <q:retry> task that
                     // failed on this very activation parks here, and its attempt count must land
                     // with the snapshot or the re-drive would start the budget over.
@@ -2449,7 +2583,9 @@ impl ChannelEngine {
                     if let (Some(registry), Some(id)) = (&self.deferred_acks, &registered_settle) {
                         registry.withdraw(id);
                     }
-                    return Err(commit_error);
+                    return self
+                        .refused_start(process, deployment, message, commit_error)
+                        .await;
                 }
                 // §6.1: an initial park committed on this lane.
                 self.shard_metrics.parked();
@@ -3091,16 +3227,19 @@ impl ChannelEngine {
                 .await
                 .unwrap_or(false);
             let expression = alias_expression(process, &target.wait_node_id, &alias_name);
+            let shown_value = shown_relay_value(
+                process,
+                &target.wait_node_id,
+                &message.channel,
+                &alias_name,
+                expression.unwrap_or(""),
+                &alias_value,
+                &relay_vars,
+            );
             let key = TriedCorrelationKey {
                 process_id: process.id.clone(),
                 wait_node_id: target.wait_node_id.clone(),
-                shown_value: sutra_executor::audit_correlation::shown_alias_value(
-                    process,
-                    &alias_name,
-                    expression.unwrap_or(""),
-                    &alias_value,
-                    &relay_vars,
-                ),
+                shown_value: shown_value.clone(),
                 alias_name: alias_name.clone(),
                 alias_value: alias_value.clone(),
                 deployment_id: deployment.value().to_string(),
@@ -3110,7 +3249,7 @@ impl ChannelEngine {
                 Diagnostic::error(
                     codes::RUNTIME_RELAY_CORRELATION_NOT_FOUND,
                     format!(
-                        "No live instance carries alias {alias_name}={alias_value} for \
+                        "No live instance carries alias {alias_name}={shown_value} for \
                          deployment {}: the instance that carried it has ended, so no \
                          instance waits for this relay.",
                         deployment.value()
@@ -3120,7 +3259,7 @@ impl ChannelEngine {
                 Diagnostic::error(
                     codes::RUNTIME_RELAY_CORRELATION_NOT_FOUND,
                     format!(
-                        "No live instance carries alias {alias_name}={alias_value} for \
+                        "No live instance carries alias {alias_name}={shown_value} for \
                          deployment {}; the relay cannot be correlated to a waiting instance.",
                         deployment.value()
                     ),
@@ -3241,20 +3380,17 @@ impl ChannelEngine {
         // Claiming after the load would leave the classic read-then-act window: two
         // replicas both load the same frontier, both execute, both commit a step.
         //
-        // Heartbeat: NOT wired, deliberately. A step here runs between two quiescent points
-        // — synchronous executor work plus one local transaction, milliseconds to low
-        // seconds — while `sutra.instance.claim-timeout` defaults to PT5M. The claim (and
-        // its re-entrant refresh) stamps `last_heartbeat_at` at every claim, so the sweeper
-        // can only reclaim an instance whose owner has been silent for two orders of
-        // magnitude longer than a step takes. A long-running step (a future async/external
-        // task that holds the instance across a network call) is what would make a
-        // mid-step heartbeat load-bearing; until such a step exists, the timeout margin IS
-        // the liveness signal.
+        // A claim is held for the whole pass (`hold_claim`), so a task that runs longer than
+        // `sutra.instance.claim-timeout` does not lose its instance to the sweep.
         if let Some(held) = self.inline_held_guard(instance_id, channel) {
             return Err(held);
         }
+        self.ready_for_pass()?;
+        let mut _hold = None;
         match bridge.claim_instance(deployment, instance_id).await? {
-            InstanceClaimOutcome::Granted => {}
+            InstanceClaimOutcome::Granted => {
+                _hold = bridge.hold_claim(deployment, instance_id, wait_node_id);
+            }
             InstanceClaimOutcome::HeldByOther => {
                 // The CAS matched no row: either a live claim stands, or the instance
                 // completed between the alias hit and the claim. Only the first is
@@ -3282,9 +3418,8 @@ impl ChannelEngine {
             }
         }
         // The claim is now held. Everything below runs inside a panic-catching wrapper so
-        // EVERY exit that did not release in-transaction — an `Err`, a DRAINING-scope
-        // success (step committed under a different key), or a panic the actor loop will
-        // catch — hands the claim back before this function returns (the async replacement
+        // EVERY exit that did not release in-transaction — an `Err`, or a panic the actor loop
+        // will catch — hands the claim back before this function returns (the async replacement
         // for the old drop-guard; the release itself must be awaited, which `Drop` cannot).
         let released_in_tx = std::cell::Cell::new(false);
         let body = async {
@@ -3383,6 +3518,7 @@ impl ChannelEngine {
                     ),
                 ));
             };
+            require_own_pin(instance_id, deployment, &pinned)?;
 
             // Several wait nodes of one process may take messages from the same channel (a
             // hang-up awaited while listening, and again after asking for one). Target
@@ -3450,6 +3586,7 @@ impl ChannelEngine {
             let correlation = CoverageCorrelation {
                 trace_id: traceparent.clone(),
                 business_key: Some(alias_value.to_string()),
+                cycle: None,
             };
             let result = match self
                 .executor
@@ -3468,6 +3605,7 @@ impl ChannelEngine {
                     &snapshot.retry_attempts,
                     &snapshot.retry_backoff,
                     correlation,
+                    &snapshot.carried,
                 )
                 .await
             {
@@ -3476,14 +3614,14 @@ impl ChannelEngine {
                     // The resumed step failed FATALLY. Persist the durable FAILED marker (the instance
                     // used to be left silently sitting at its old frontier), then surface the cause.
                     let d = e.to_diagnostic();
-                    let cause = Diagnostic::error(&d.code, d.message.clone());
+                    let cause = diagnostic_of(&d);
                     if let Some(refusal) = transient_execution_refusal(&cause) {
                         // The instance stays at its frontier; the delivery comes again.
                         let _ = self.emissions.drain();
                         return Err(refusal);
                     }
                     self.mark_instance_failed(bridge, &pinned, instance_id, &snapshot, &cause)
-                        .await;
+                        .await?;
                     return Err(cause);
                 }
             };
@@ -3521,13 +3659,10 @@ impl ChannelEngine {
                         .await)
                 }
             };
-            // The step committed under `pinned`; when that is the key we claimed under (the
-            // ordinary case — a DRAINING-scope resume is the exception), the release already rode
-            // that transaction and there is nothing left to hand back. A synchronous chain took
-            // the claim with it: the chain's final commit (or its failure) hands it back.
-            if pinned == *deployment || matches!(outcome, DispatchOutcome::InlineCalls(_)) {
-                released_in_tx.set(true);
-            }
+            // The release rode the step's transaction, so there is nothing left to hand back. A
+            // synchronous chain took the claim with it: the chain's final commit (or its
+            // failure) hands it back.
+            released_in_tx.set(true);
             Ok(outcome)
         };
         match catch_unwind_completion(body).await {
@@ -3637,7 +3772,8 @@ impl ChannelEngine {
                 bridge
                     .commit_complete(pinned, &instance_id, &emissions)
                     .await
-                    .map_err(Transient)?;
+                    .map_err(commit_error)?;
+                self.settle_start(&instance_id, true);
                 // §6.1: a resume pass committed (terminal) on this lane.
                 self.shard_metrics.resumed();
                 // The instance is terminal — free its channel_instance slot (unless the terminal
@@ -3690,6 +3826,7 @@ impl ChannelEngine {
                 retry_attempts,
                 retry_backoff,
                 fresh_waits,
+                carried,
             } => {
                 // The re-park step carries the emissions collected up to this
                 // quiescent point.
@@ -3736,6 +3873,7 @@ impl ChannelEngine {
                                     coverage_progress,
                                     retry_attempts,
                                     retry_backoff,
+                                    carried,
                                     fresh_waits,
                                     relay_alias,
                                 },
@@ -3790,6 +3928,7 @@ impl ChannelEngine {
                     waiting_nodes: waiting_nodes.clone(),
                     start_node: start_node.unwrap_or_default(),
                     coverage: coverage_progress,
+                    carried,
                     // AUTHORITATIVE, not merged with the prior snapshot: the executor was seeded
                     // from `prior_snapshot.retry_attempts` at the top of this pass, so what it
                     // hands back already carries every branch's count — including the increment
@@ -3837,7 +3976,7 @@ impl ChannelEngine {
                         &retired,
                     )
                     .await
-                    .map_err(Transient)?;
+                    .map_err(commit_error)?;
                 // §6.1: a resume pass committed (re-park) on this lane.
                 self.shard_metrics.resumed();
                 self.flush_session_releases().await;
@@ -3884,8 +4023,15 @@ impl ChannelEngine {
             channel = SCHEDULE_CHANNEL,
             tenant = %fire.tenant,
             deployment.id = %fire.deployment.value(),
+            sutra.redaction_off = tracing::field::Empty,
         );
         let _guard = span.enter();
+        if let Some(until) = self
+            .redaction_window
+            .clear_until(fire.deployment.value(), &fire.module_key)
+        {
+            span.record("sutra.redaction_off", until);
+        }
 
         // ---- resolve the model, fail STALE (never loud) on a model that moved on -----------
         let Some(process) = self
@@ -4026,14 +4172,17 @@ impl ChannelEngine {
         if let Some(held) = self.inline_held_guard(&fire.instance_id, &fire.node_id) {
             return Err(held);
         }
+        self.ready_for_pass()?;
         // Ownership first, exactly as the relay path does (see the claim/heartbeat rationale
         // there): a fired timer and a correlated relay are the two ways one instance gets
         // resumed, and they can land on different replicas at the same instant.
-        match bridge
+        let _hold = match bridge
             .claim_instance(&fire.deployment, &fire.instance_id)
             .await?
         {
-            InstanceClaimOutcome::Granted => {}
+            InstanceClaimOutcome::Granted => {
+                bridge.hold_claim(&fire.deployment, &fire.instance_id, &fire.node_id)
+            }
             InstanceClaimOutcome::HeldByOther => {
                 // Row gone ⇒ the timer outlived its instance: STALE, and the poller resolves
                 // the row. Row present ⇒ genuine contention: fail with the retry-safe code so
@@ -4060,7 +4209,7 @@ impl ChannelEngine {
                     Ok(TimerFireOutcome::Stale)
                 };
             }
-        }
+        };
         // The claim is now held. Same async release posture as the relay path (see
         // `resume_correlated_claimed`): every exit below that did not release
         // in-transaction — incl. the uncaught-timeout terminal arm, whose `commit_failed`
@@ -4084,6 +4233,20 @@ impl ChannelEngine {
             // and nobody to tell, only a timer row to retire. It falls through the `!suspended` arm
             // below; this comment is here because the arm's meaning quietly widened with retention.
             if !snapshot.suspended {
+                return Ok(TimerFireOutcome::Stale);
+            }
+            // The fire belongs to the wait it was claimed for. An instance that has come to the
+            // node again waits anew, and this claim keeps that wait as it is until the step
+            // commits.
+            if !bridge
+                .timer_waits(
+                    &fire.deployment,
+                    &fire.instance_id,
+                    &fire.node_id,
+                    &fire.due_at,
+                )
+                .await?
+            {
                 return Ok(TimerFireOutcome::Stale);
             }
             // Same fail-closed pin resolution as the relay path: an unreadable pin is a
@@ -4116,6 +4279,7 @@ impl ChannelEngine {
                     ),
                 ));
             };
+            require_own_pin(&fire.instance_id, &fire.deployment, &pinned)?;
             // Frontier check: the timer's HOST (a boundary's attached activity, or the timer
             // catch node itself) must still be parked — otherwise the row is stale.
             let (host, fired_boundary) = match process.node(&fire.node_id) {
@@ -4203,11 +4367,12 @@ impl ChannelEngine {
                         &snapshot.coverage,
                         &snapshot.retry_attempts,
                         &snapshot.retry_backoff,
+                        &snapshot.carried,
                     )
                     .await
             } else if retry_redrive || process.has_continue_reply(&fire.node_id) {
                 self.executor
-                    .resume(
+                    .resume_correlated(
                         &process,
                         &fire.instance_id,
                         &snapshot.completed_nodes,
@@ -4221,6 +4386,8 @@ impl ChannelEngine {
                         &snapshot.coverage,
                         &snapshot.retry_attempts,
                         &snapshot.retry_backoff,
+                        CoverageCorrelation::default(),
+                        &snapshot.carried,
                     )
                     .await
             } else {
@@ -4236,6 +4403,7 @@ impl ChannelEngine {
                         &snapshot.coverage,
                         &snapshot.retry_attempts,
                         &snapshot.retry_backoff,
+                        &snapshot.carried,
                     )
                     .await
             };
@@ -4248,7 +4416,7 @@ impl ChannelEngine {
                     // stops the due row refiring forever, plus a marker an operator can find. The
                     // diagnostic then surfaces to the poller as before.
                     let d = e.to_diagnostic();
-                    let cause = Diagnostic::error(&d.code, d.message.clone());
+                    let cause = diagnostic_of(&d);
                     if let Some(refusal) = transient_execution_refusal(&cause) {
                         // The timer stays due; the poller fires it again after its backoff.
                         let _ = self.emissions.drain();
@@ -4261,7 +4429,7 @@ impl ChannelEngine {
                         &snapshot,
                         &cause,
                     )
-                    .await;
+                    .await?;
                     return Err(cause);
                 }
             };
@@ -4287,7 +4455,10 @@ impl ChannelEngine {
             {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    return Err(self
+                    // An ended instance has nothing left for the timer to do: the poller
+                    // resolves the row, which the cancel has already done.
+                    let ended = matches!(e, ResumeCommitError::Ended(_));
+                    let d = self
                         .fail_refused_resume(
                             &bridge,
                             &process,
@@ -4297,7 +4468,12 @@ impl ChannelEngine {
                             &BTreeMap::new(),
                             e,
                         )
-                        .await)
+                        .await;
+                    return if ended {
+                        Ok(TimerFireOutcome::Stale)
+                    } else {
+                        Err(d)
+                    };
                 }
             };
             // A synchronous chain carries the claim on; the poller's task drives it to its end.
@@ -4305,11 +4481,8 @@ impl ChannelEngine {
                 released_in_tx.set(true);
                 return Ok(TimerFireOutcome::InlineCalls(handoff));
             }
-            // Released inside the step transaction when the step's key is the one we claimed
-            // under (see the relay path's note on the pinned-vs-scope exception).
-            if pinned == fire.deployment {
-                released_in_tx.set(true);
-            }
+            // Released inside the step transaction.
+            released_in_tx.set(true);
             Ok(TimerFireOutcome::Resumed {
                 instance_id: fire.instance_id.clone(),
                 completed,
@@ -4366,21 +4539,24 @@ impl ChannelEngine {
         if self.inline_held.borrow().contains(&fire.instance_id) {
             return Ok(ChannelCallPoisonOutcome::NotApplicable);
         }
+        self.ready_for_pass()?;
         // Ownership first, exactly as the relay and timer paths do: a poison wake and a
         // correlated relay can land on different replicas at the same instant, and claims
         // are what arbitrate every §2.1-style window.
-        match bridge
+        let _hold = match bridge
             .claim_instance(&fire.deployment, &fire.instance_id)
             .await?
         {
-            InstanceClaimOutcome::Granted => {}
+            InstanceClaimOutcome::Granted => {
+                bridge.hold_claim(&fire.deployment, &fire.instance_id, &fire.node_id)
+            }
             InstanceClaimOutcome::HeldByOther => {
                 // Contended or vanished — either way the wake is DROPPED, not retried: the
                 // prompt is best-effort and the timeout boundary is the guaranteed detector.
                 // (The winning owner's step will see the poisoned row itself if relevant.)
                 return Ok(ChannelCallPoisonOutcome::NotApplicable);
             }
-        }
+        };
         let released_in_tx = std::cell::Cell::new(false);
         let body = async {
             let Some(snapshot) = bridge.load(&fire.deployment, &fire.instance_id).await? else {
@@ -4417,6 +4593,7 @@ impl ChannelEngine {
             let Some(process) = self.processes.find_in_module(&pinned, &snapshot.process_id) else {
                 return Ok(ChannelCallPoisonOutcome::NotApplicable);
             };
+            require_own_pin(&fire.instance_id, &fire.deployment, &pinned)?;
             let is_call = matches!(
                 process.node(&fire.node_id),
                 Ok(Node::ServiceTask { implementation, .. })
@@ -4477,6 +4654,7 @@ impl ChannelEngine {
                     &snapshot.coverage,
                     &snapshot.retry_attempts,
                     &snapshot.retry_backoff,
+                    &snapshot.carried,
                 )
                 .await;
             let result = match result {
@@ -4485,7 +4663,7 @@ impl ChannelEngine {
                     // Exhausted budget / non-retryable classification: the durable FAILED
                     // snapshot, exactly as an exhausted registered-task retry.
                     let d = e.to_diagnostic();
-                    let cause = Diagnostic::error(&d.code, d.message.clone());
+                    let cause = diagnostic_of(&d);
                     if let Some(refusal) = transient_execution_refusal(&cause) {
                         let _ = self.emissions.drain();
                         return Err(refusal);
@@ -4497,7 +4675,7 @@ impl ChannelEngine {
                         &snapshot,
                         &cause,
                     )
-                    .await;
+                    .await?;
                     return Ok(ChannelCallPoisonOutcome::Failed {
                         instance_id: fire.instance_id.clone(),
                     });
@@ -4521,26 +4699,33 @@ impl ChannelEngine {
             {
                 Ok(_) => {}
                 Err(ResumeCommitError::Transient(d)) => return Err(d),
+                Err(ResumeCommitError::Ended(_)) => {
+                    self.release_ended_instance(&pinned, &fire.instance_id)
+                        .await;
+                    return Ok(ChannelCallPoisonOutcome::NotApplicable);
+                }
                 Err(refused @ ResumeCommitError::Refused(_)) => {
                     // The same durable FAILED step as the executor-error arm above.
-                    self.fail_refused_resume(
-                        &bridge,
-                        &process,
-                        &pinned,
-                        &fire.instance_id,
-                        &snapshot,
-                        &BTreeMap::new(),
-                        refused,
-                    )
-                    .await;
+                    let d = self
+                        .fail_refused_resume(
+                            &bridge,
+                            &process,
+                            &pinned,
+                            &fire.instance_id,
+                            &snapshot,
+                            &BTreeMap::new(),
+                            refused,
+                        )
+                        .await;
+                    if d.code == codes::RUNTIME_RESUME_CLAIM_HELD {
+                        return Err(d);
+                    }
                     return Ok(ChannelCallPoisonOutcome::Failed {
                         instance_id: fire.instance_id.clone(),
                     });
                 }
             }
-            if pinned == fire.deployment {
-                released_in_tx.set(true);
-            }
+            released_in_tx.set(true);
             Ok(ChannelCallPoisonOutcome::Parked {
                 instance_id: fire.instance_id.clone(),
             })
@@ -4590,6 +4775,7 @@ impl ChannelEngine {
                 match &value {
                     FeelValue::Null => continue,
                     FeelValue::List(items) => {
+                        mask_alias_copy(process, &alias, &value, variables);
                         for item in items {
                             if item.is_null() {
                                 continue;
@@ -4616,6 +4802,7 @@ impl ChannelEngine {
                     continue;
                 }
                 out.push(evaluated_alias(&alias, &value));
+                mask_alias_copy(process, &alias, &value, variables);
                 variables.insert(alias.name.clone(), value);
             }
         }
@@ -4951,6 +5138,12 @@ impl ChannelEngine {
         drained: Vec<sutra_executor::Emission>,
         sites: Vec<SyncCallSite>,
     ) -> Result<DispatchOutcome, Diagnostic> {
+        // A chain over a stored instance holds its claim until it ends, also between its turns.
+        // Taken while the pass's own hold still stands, so what that pass read carries over.
+        if let (Some(bridge), Some(stored)) = (&self.bridge, &chain.stored) {
+            let node = stored.satisfied.first().map_or("", String::as_str);
+            chain.hold = bridge.hold_claim(&stored.claim_scope, &chain.instance_id, node);
+        }
         // With a durable bridge a key is written, and so owned, only by `begin_inline_chain`
         // below. Until then a failure here must not release it: it may be an earlier delivery's.
         let unowned_keys = if self.bridge.is_some() {
@@ -4976,10 +5169,11 @@ impl ChannelEngine {
                         format!(
                             "<q:alias {}> = '{}' already bound to in-flight instance {owner} \
                              (a synchronous call chain); the second arrival is rejected",
-                            row.name, row.value
+                            row.name,
+                            shown_row(&chain.process, row, &chain.variables)
                         ),
                     );
-                    self.release_chain(&chain, ChainEnd::Aborted).await;
+                    self.release_chain(&mut chain, ChainEnd::Aborted).await;
                     return Err(d);
                 }
             }
@@ -5025,7 +5219,7 @@ impl ChannelEngine {
                 {
                     Ok(owned) => chain.dedup_keys = owned,
                     Err(d) => {
-                        self.release_chain(&chain, ChainEnd::Aborted).await;
+                        self.release_chain(&mut chain, ChainEnd::Aborted).await;
                         return Err(d);
                     }
                 }
@@ -5035,22 +5229,15 @@ impl ChannelEngine {
         let calls = self.issue_inline_calls(&mut chain, drained, &sites);
         if calls.is_empty() {
             // Unreachable: a fresh synchronous call always emits its request.
-            self.release_chain(&chain, ChainEnd::Aborted).await;
+            self.release_chain(&mut chain, ChainEnd::Aborted).await;
             return Err(Diagnostic::error(
                 codes::RUNTIME_UNEXPECTED,
                 "internal: a synchronous call chain started with no request to make",
             ));
         }
-        let heartbeat = chain
-            .stored
-            .as_ref()
-            .map(|stored| (stored.claim_scope.clone(), chain.instance_id.clone()));
+        self.end_chain_turn(&mut chain);
         Ok(DispatchOutcome::InlineCalls(InlineHandoff::new(
-            InlineContinuation {
-                chain,
-                calls,
-                heartbeat,
-            },
+            InlineContinuation { chain, calls },
         )))
     }
 
@@ -5173,6 +5360,48 @@ impl ChannelEngine {
         )
     }
 
+    /// A turn of `chain` ended with calls out: settle or keep its audit as a chain that may
+    /// never end needs it. Nothing to do for a lane without an attempt tracker, or a process
+    /// that is not audited.
+    fn end_chain_turn(&self, chain: &mut InlineChain) {
+        let Some((spool, tracker)) = self.audit_listener.as_ref().and_then(|l| l.attempt_log())
+        else {
+            return;
+        };
+        let Some(sink) = chain
+            .process
+            .audit
+            .as_ref()
+            .filter(|a| a.capture != sutra_bpmn::qbindings::AuditCapture::None)
+            .map(|a| a.sink.clone().unwrap_or_default())
+        else {
+            return;
+        };
+        let labels = chain.labels();
+        let facts = ChainFacts {
+            deployment: chain.deployment.value(),
+            instance_id: &chain.instance_id,
+            tenant: labels.get("tenant").map_or("", String::as_str),
+            sink: &sink,
+            audit_seq: chain.audit_seq,
+            stored: chain.stored.is_some(),
+        };
+        chain
+            .audit
+            .get_or_insert_with(|| ChainAudit::new(spool.clone()))
+            .turn_ended(tracker, facts, now_rfc3339());
+    }
+
+    /// A turn of `chain` begins: the attempts it holds are the lane's again.
+    fn begin_chain_turn(&self, chain: &mut InlineChain) {
+        if let (Some(audit), Some((_, tracker))) = (
+            chain.audit.as_mut(),
+            self.audit_listener.as_ref().and_then(|l| l.attempt_log()),
+        ) {
+            audit.turn_begins(tracker);
+        }
+    }
+
     /// Apply one call's answer to the in-memory instance — the actor half of the chain. Runs
     /// one resume pass and ends the chain, or hands it back with any calls the pass issued.
     pub(crate) async fn resume_in_memory(
@@ -5181,9 +5410,25 @@ impl ChannelEngine {
         node_id: String,
         result: InlineCallResult,
     ) -> InlineStep {
+        // First, so that a turn that fails or panics finds the held attempts with the lane,
+        // which drops them.
+        self.begin_chain_turn(&mut chain);
         // A chain pass is a step of its own: the lane ran other requests while the call was out.
         self.discard_stale_emissions();
         chain.in_flight.remove(&node_id);
+        // A chain that has lost its instance makes no more calls: those still out are dropped
+        // with it.
+        match chain.hold.as_ref().map(ClaimHold::state) {
+            Some(HoldState::Lost) => {
+                let d = chain_claim_lost(&chain.instance_id);
+                return self.abort_chain(chain, d).await;
+            }
+            Some(HoldState::Ended) => {
+                let d = chain_instance_ended(&chain.instance_id);
+                return self.abort_chain(chain, d).await;
+            }
+            Some(HoldState::Held) | None => {}
+        }
         let process = Arc::clone(&chain.process);
         let policy = process.retry_policy(&node_id).cloned();
         let mut flow_reason = None;
@@ -5241,6 +5486,37 @@ impl ChannelEngine {
         }
         // No policy and nothing catches it: an uncaught task failure fails the flow, as a
         // registered task's does.
+        self.fail_uncaught_call(chain, failure).await
+    }
+
+    /// A call failure nothing retries or catches. No pass runs for it, so the listeners are told
+    /// here, and the text the chain stores and returns is masked: it can quote the answer.
+    async fn fail_uncaught_call(
+        &self,
+        chain: Box<InlineChain>,
+        mut failure: Diagnostic,
+    ) -> InlineStep {
+        // A transient refusal fails nothing for good.
+        if transient_execution_refusal(&failure).is_some() {
+            return self.fail_chain(chain, failure).await;
+        }
+        let labels = chain.labels();
+        self.seed_audit(&chain.instance_id, chain.audit_seq);
+        // The raw text: the executor masks it, and keeps it only for a redaction-off window.
+        self.executor.notify_instance_failed(
+            &chain.process,
+            &chain.instance_id,
+            &chain.deployment,
+            &labels,
+            &failure.code,
+            &failure.message,
+        );
+        let window = self
+            .redaction_window
+            .clear_until_for(chain.deployment.value(), &labels);
+        let masked = mask_failure_text(&chain.process, None, &failure.message, window);
+        failure.message = masked.text;
+        failure.clear = masked.clear.map(Box::new);
         self.fail_chain(chain, failure).await
     }
 
@@ -5264,6 +5540,7 @@ impl ChannelEngine {
                         .find(|r| r.unique)
                         .or_else(|| chain.alias_rows.first())
                         .map(|r| r.value.clone()),
+                    cycle: None,
                 };
                 let result = self
                     .executor
@@ -5282,6 +5559,7 @@ impl ChannelEngine {
                         &chain.retry_attempts,
                         &chain.retry_backoff,
                         correlation,
+                        &chain.carried,
                     )
                     .await;
                 (node_id.to_string(), result)
@@ -5313,6 +5591,7 @@ impl ChannelEngine {
                         &chain.coverage,
                         &chain.retry_attempts,
                         &chain.retry_backoff,
+                        &chain.carried,
                     )
                     .await;
                 (boundary, result)
@@ -5342,6 +5621,7 @@ impl ChannelEngine {
                         &chain.coverage,
                         &attempts,
                         &chain.retry_backoff,
+                        &chain.carried,
                     )
                     .await;
                 (node_id.to_string(), result)
@@ -5351,9 +5631,7 @@ impl ChannelEngine {
             Ok(result) => result,
             Err(e) => {
                 let d = e.to_diagnostic();
-                return self
-                    .fail_chain(chain, Diagnostic::error(&d.code, d.message.clone()))
-                    .await;
+                return self.fail_chain(chain, diagnostic_of(&d)).await;
             }
         };
         // The satisfied wait consumed its own timer rows (and, for a fired boundary, its host's).
@@ -5397,6 +5675,7 @@ impl ChannelEngine {
                 retry_attempts,
                 retry_backoff,
                 fresh_waits,
+                carried,
                 ..
             } => {
                 chain.waiting_nodes = waiting_nodes;
@@ -5415,6 +5694,7 @@ impl ChannelEngine {
                 chain.coverage = coverage_progress;
                 chain.retry_attempts = retry_attempts;
                 chain.retry_backoff = retry_backoff;
+                chain.carried = carried;
                 chain.pending_timers.extend(timer_waits);
                 chain.audit_seq = chain.audit_seq.max(self.take_audit_seq(&chain.instance_id));
                 // Respond-and-continue reached mid-chain: the caller is still waiting on the
@@ -5461,6 +5741,7 @@ impl ChannelEngine {
                     return self.park_chain(chain).await;
                 }
                 self.flush_session_releases().await;
+                self.end_chain_turn(&mut chain);
                 InlineStep::More { chain, calls }
             }
         }
@@ -5499,6 +5780,7 @@ impl ChannelEngine {
             {
                 return self.abort_chain(chain, d).await;
             }
+            self.settle_start(&chain.instance_id, true);
             self.shard_metrics.resumed();
             if let Some(store) = &self.concurrency {
                 if !self.terminal_commit_released_admission(store.as_ref()) {
@@ -5507,7 +5789,7 @@ impl ChannelEngine {
                         .await;
                 }
             }
-            self.release_chain(&chain, ChainEnd::Completed).await;
+            self.release_chain(&mut chain, ChainEnd::Completed).await;
             chain.visited.extend(visited_nodes);
             let acceptance = chain_acceptance_facts(&chain, &outputs);
             let reply = self.stored_chain_reply(&chain, outputs, chain.visited.clone(), false);
@@ -5540,7 +5822,7 @@ impl ChannelEngine {
         };
         let reply = self.build_reply(&chain.binding, &chain.process, &chain.message, &exec);
         // The step is committed either way: the dedup row stays, as on the run-to-end path.
-        self.release_chain(&chain, ChainEnd::Completed).await;
+        self.release_chain(&mut chain, ChainEnd::Completed).await;
         self.flush_session_releases().await;
         let outcome = reply.map(|reply| DispatchOutcome::Completed {
             instance_id: exec.instance_id.clone(),
@@ -5614,6 +5896,7 @@ impl ChannelEngine {
             waiting_nodes: chain.waiting_nodes.clone(),
             start_node: chain.start_node.clone().unwrap_or_default(),
             coverage: chain.coverage.clone(),
+            carried: chain.carried.clone(),
             retry_attempts: chain.retry_attempts.clone(),
             retry_backoff: chain.retry_backoff.clone(),
             // The chain's own high-water (taken at its last quiescent point) or what the
@@ -5661,7 +5944,7 @@ impl ChannelEngine {
                 return self.abort_chain(chain, d).await;
             }
             self.shard_metrics.resumed();
-            self.release_chain(&chain, ChainEnd::Parked).await;
+            self.release_chain(&mut chain, ChainEnd::Parked).await;
             self.flush_session_releases().await;
             return InlineStep::Done {
                 outcome: Ok(DispatchOutcome::Completed {
@@ -5729,7 +6012,7 @@ impl ChannelEngine {
                 .record_suspended(&chain.deployment, &chain.instance_id)
                 .await;
         }
-        self.release_chain(&chain, ChainEnd::Parked).await;
+        self.release_chain(&mut chain, ChainEnd::Parked).await;
         self.flush_session_releases().await;
         InlineStep::Done {
             outcome: Ok(DispatchOutcome::Completed {
@@ -5746,12 +6029,12 @@ impl ChannelEngine {
     /// The flow failed inside the chain. A start has no row to stamp, so the ack disposition
     /// is gated on the process's idempotency exactly as on the run-to-end path; a stored
     /// instance is persisted FAILED, exactly as a failed resume.
-    async fn fail_chain(&self, chain: Box<InlineChain>, cause: Diagnostic) -> InlineStep {
+    async fn fail_chain(&self, mut chain: Box<InlineChain>, cause: Diagnostic) -> InlineStep {
         let _ = self.emissions.drain();
         if let Some(refusal) = transient_execution_refusal(&cause) {
             // Nothing reached a quiescent commit: a stored instance stays at its frontier, a
             // start leaves nothing behind, and the delivery comes again.
-            self.release_chain(&chain, ChainEnd::Aborted).await;
+            self.release_chain(&mut chain, ChainEnd::Aborted).await;
             return InlineStep::Done {
                 outcome: Err(refusal),
                 settle_consumed: false,
@@ -5759,22 +6042,29 @@ impl ChannelEngine {
             };
         }
         if let (Some(stored), Some(bridge)) = (&chain.stored, self.bridge.clone()) {
-            self.mark_instance_failed(
-                &bridge,
-                &chain.deployment,
-                &chain.instance_id,
-                &stored.prior,
-                &cause,
-            )
-            .await;
-            self.release_chain(&chain, ChainEnd::Failed).await;
+            if let Err(lost) = self
+                .mark_instance_failed(
+                    &bridge,
+                    &chain.deployment,
+                    &chain.instance_id,
+                    &stored.prior,
+                    &cause,
+                )
+                .await
+            {
+                return self.abort_chain(chain, lost).await;
+            }
+            self.release_chain(&mut chain, ChainEnd::Failed).await;
             return InlineStep::Done {
                 outcome: Err(cause),
                 settle_consumed: false,
                 completed: false,
             };
         }
-        self.release_chain(&chain, ChainEnd::Failed).await;
+        // The failure is the end of this trail, whatever becomes of the delivery: the last
+        // turn's records ship before the answer.
+        self.settle_unfinished_audit_attempts(true);
+        self.release_chain(&mut chain, ChainEnd::Failed).await;
         let outcome = self
             .gate_execution_failure(&chain.process, &chain.deployment, &chain.message, cause)
             .await;
@@ -5788,11 +6078,24 @@ impl ChannelEngine {
     /// The chain could not reach a quiescent commit (a rejected emission, a failed commit):
     /// surfaced as-is, like the same failure on the park path. A stored instance stays at the
     /// frontier it had before the chain.
-    async fn abort_chain(&self, chain: Box<InlineChain>, d: Diagnostic) -> InlineStep {
+    async fn abort_chain(&self, mut chain: Box<InlineChain>, d: Diagnostic) -> InlineStep {
         let _ = self.emissions.drain();
-        self.release_chain(&chain, ChainEnd::Aborted).await;
+        let end = if chain.stored.is_some() && d.code == codes::RUNTIME_RESUME_NOT_SUSPENDED {
+            ChainEnd::InstanceEnded
+        } else {
+            ChainEnd::Aborted
+        };
+        self.release_chain(&mut chain, end).await;
+        // A start's last step the audit spool refused is answered as a start's refused commit,
+        // its calls having been made; a stored instance is where it was.
+        let outcome = if chain.stored.is_none() {
+            self.refused_start(&chain.process, &chain.deployment, &chain.message, d)
+                .await
+        } else {
+            Err(offer_again_if_spool(d))
+        };
         InlineStep::Done {
-            outcome: Err(d),
+            outcome,
             settle_consumed: false,
             completed: false,
         }
@@ -5803,18 +6106,31 @@ impl ChannelEngine {
     /// transaction); its in-flight marker; and — when nothing of it was persisted — the inbox
     /// dedup rows of its delivery, so the client's retry runs again instead of being swallowed
     /// as a duplicate.
-    async fn release_chain(&self, chain: &InlineChain, end: ChainEnd) {
+    async fn release_chain(&self, chain: &mut InlineChain, end: ChainEnd) {
+        // A chain that ended needs no interruption record. One that did not commit keeps what
+        // it holds until it is dropped, which settles it as interrupted.
+        if matches!(
+            end,
+            ChainEnd::Completed | ChainEnd::Parked | ChainEnd::Failed
+        ) {
+            if let Some(audit) = chain.audit.take() {
+                audit.finish();
+            }
+        }
         if chain.held_aliases {
             self.retire_aliases(&chain.deployment, &chain.instance_id);
         }
         // The instance is over (or, for a start, was never persisted): it holds no slot. A
         // STORED instance whose chain aborted stays parked at its frontier, slots and all.
         let ended = match end {
-            ChainEnd::Completed | ChainEnd::Failed => true,
+            ChainEnd::Completed | ChainEnd::Failed | ChainEnd::InstanceEnded => true,
             ChainEnd::Aborted => chain.stored.is_none(),
             ChainEnd::Parked => false,
         };
-        if ended {
+        if end == ChainEnd::InstanceEnded {
+            self.release_ended_instance(&chain.deployment, &chain.instance_id)
+                .await;
+        } else if ended {
             if chain.counted {
                 if let Some(store) = &self.concurrency {
                     // A stored chain that completed went through `commit_complete`, which may
@@ -5837,7 +6153,7 @@ impl ChannelEngine {
         // A FAILED stored instance was persisted; everything else that did not commit leaves
         // its delivery free to be redelivered.
         let unpersisted = match end {
-            ChainEnd::Aborted => true,
+            ChainEnd::Aborted | ChainEnd::InstanceEnded => true,
             ChainEnd::Failed => chain.stored.is_none(),
             ChainEnd::Parked | ChainEnd::Completed => false,
         };
@@ -5865,8 +6181,7 @@ impl ChannelEngine {
                 );
             }
             if let Some(stored) = &chain.stored {
-                let released_in_tx = stored.claim_scope == chain.deployment
-                    && matches!(end, ChainEnd::Parked | ChainEnd::Completed);
+                let released_in_tx = matches!(end, ChainEnd::Parked | ChainEnd::Completed);
                 if !released_in_tx {
                     release_claim_best_effort(bridge, &stored.claim_scope, &chain.instance_id)
                         .await;
@@ -5919,29 +6234,6 @@ impl ChannelEngine {
             .with_attribute("instanceId", instance_id)
             .with_attribute(ACK_DISPOSITION_ATTR, ACK_DISPOSITION_REQUEUE)
         })
-    }
-
-    /// Keep a stored chain's claim alive while its calls run: a re-claim by the same owner
-    /// restamps the heartbeat the stuck-instance sweep reads.
-    pub(crate) async fn refresh_inline_claim(&self, deployment: &DeploymentId, instance_id: &str) {
-        let Some(bridge) = &self.bridge else {
-            return;
-        };
-        match bridge.claim_instance(deployment, instance_id).await {
-            Ok(InstanceClaimOutcome::Granted) => {}
-            Ok(InstanceClaimOutcome::HeldByOther) => tracing::error!(
-                instance = instance_id,
-                deployment = deployment.value(),
-                "a synchronous call chain lost its instance claim — another replica may resume \
-                 the instance; the chain's final commit will not apply to a moved frontier"
-            ),
-            Err(d) => tracing::warn!(
-                instance = instance_id,
-                code = %d.code,
-                "synchronous call chain claim refresh failed: {}",
-                d.message
-            ),
-        }
     }
 
     /// A relayed turn's reply: the `<q:reply>` THIS turn reached, rendered against the relay's
@@ -6058,6 +6350,7 @@ impl ChannelEngine {
             coverage: pass.coverage_progress,
             retry_attempts: pass.retry_attempts,
             retry_backoff: pass.retry_backoff,
+            carried: pass.carried,
             pending_timers: pass.timer_waits,
             emissions: Vec::new(),
             alias_rows: Vec::new(),
@@ -6070,6 +6363,8 @@ impl ChannelEngine {
             in_flight: BTreeSet::new(),
             audit_seq: self.take_audit_seq(&pass.instance_id),
             early_reply: None,
+            hold: None,
+            audit: None,
             stored: Some(StoredChain {
                 claim_scope: claim_scope.clone(),
                 prior: prior.clone(),
@@ -6320,6 +6615,19 @@ impl ChannelEngineBuilder {
         self
     }
 
+    /// Wire the process's redaction-off window. Without it redaction is always on.
+    pub fn with_redaction_window(mut self, window: Arc<RedactionWindow>) -> Self {
+        self.engine.redaction_window = window;
+        self
+    }
+
+    /// Wire the registry this engine's transport audit journal is installed in. Without it the
+    /// records about messages no instance owns are not written.
+    pub fn with_transport_audit(mut self, registry: Arc<TransportAuditRegistry>) -> Self {
+        self.engine.transport_audit = registry;
+        self
+    }
+
     /// Wire the durable dead-letter / incident sink. Without it a NON-idempotent process's
     /// execution failure is still consumed (at-most-once) and logged at error level, but no durable
     /// incident row lands (the persistence-less posture, mirroring an absent inbox/alias store).
@@ -6338,9 +6646,8 @@ impl ChannelEngineBuilder {
     }
 
     /// Wire the engine-wide deferred-ack registry (`ack-mode: on-complete`
-    /// broker transports). The SAME `Arc` must also observe the executor's listener bus
-    /// (via [`crate::ack::DeferredAckListener`]) so terminal events settle the entries,
-    /// and ride any sweep schedule. Without it (the default) `dispatch_deferred` settles
+    /// broker transports). The dispatcher settles an entry after the commit that ended its
+    /// instance; the SAME `Arc` must ride any sweep schedule. Without it (the default) `dispatch_deferred` settles
     /// every delivery immediately — the on-persist-equivalent posture.
     pub fn with_deferred_acks(mut self, registry: Arc<DeferredAckRegistry>) -> Self {
         self.engine.deferred_acks = Some(registry);
@@ -6402,6 +6709,91 @@ enum ResumeCommitError {
     /// Anything else: the store failed to commit, or the failure came after the step committed.
     /// The instance is not failed; the caller's own retry policy applies.
     Transient(Diagnostic),
+    /// The instance ended while the pass ran (a cancel): nothing was committed and nothing is
+    /// retried.
+    Ended(Diagnostic),
+}
+
+/// Sort a bridge's commit error: the not-suspended code means the instance has ended. A lost
+/// claim needs no variant of its own: its diagnostic is returned untouched, like a store error.
+fn commit_error(d: Diagnostic) -> ResumeCommitError {
+    if d.code == codes::RUNTIME_RESUME_NOT_SUSPENDED {
+        ResumeCommitError::Ended(d)
+    } else {
+        ResumeCommitError::Transient(offer_again_if_spool(d))
+    }
+}
+
+/// A refusal that is worth repeating as it is: nothing was committed, and neither the delivery
+/// nor the instance is at fault. A broker delivery goes back for redelivery, and the in-process
+/// sink and the timer poller retry.
+fn offer_again(d: Diagnostic) -> Diagnostic {
+    d.with_attribute(TRANSIENT_ATTR, "true")
+        .with_attribute(ACK_DISPOSITION_ATTR, ACK_DISPOSITION_REQUEUE)
+}
+
+/// [`offer_again`] for a commit the audit spool refused; any other diagnostic as it is.
+fn offer_again_if_spool(d: Diagnostic) -> Diagnostic {
+    if d.code == AUDIT_SPOOL_SYNC_FAILED {
+        offer_again(d)
+    } else {
+        d
+    }
+}
+
+/// A step is written under the deployment its instance was claimed and read under. A park stores
+/// both from one value and a migration rewrites both, so any other pin is a damaged row: nothing
+/// is executed and the instance is left as it is.
+fn require_own_pin(
+    instance_id: &str,
+    claimed: &DeploymentId,
+    pinned: &DeploymentId,
+) -> Result<(), Diagnostic> {
+    if claimed == pinned {
+        return Ok(());
+    }
+    Err(Diagnostic::error(
+        codes::RUNTIME_UNEXPECTED,
+        format!(
+            "instance {instance_id} is stored under deployment {} and pinned to deployment {}; \
+             the row is damaged and nothing was executed",
+            claimed.value(),
+            pinned.value()
+        ),
+    )
+    .with_attribute("instanceId", instance_id))
+}
+
+/// The answer of a chain whose instance another replica has taken.
+fn chain_claim_lost(instance_id: &str) -> Diagnostic {
+    Diagnostic::error(
+        codes::RUNTIME_RESUME_CLAIM_HELD,
+        format!(
+            "Instance {instance_id} was taken over while its synchronous calls ran; the chain \
+             stops and nothing of it is written. The delivery is retry-safe and requeued."
+        ),
+    )
+    .with_attribute("instanceId", instance_id)
+    .with_attribute(ACK_DISPOSITION_ATTR, ACK_DISPOSITION_REQUEUE)
+}
+
+/// The answer of a chain whose instance ended under it.
+fn chain_instance_ended(instance_id: &str) -> Diagnostic {
+    Diagnostic::error(
+        codes::RUNTIME_RESUME_NOT_SUSPENDED,
+        format!(
+            "Instance {instance_id} ended while its synchronous calls ran; the chain stops and \
+             nothing of it is written."
+        ),
+    )
+    .with_attribute("instanceId", instance_id)
+}
+
+/// An execution failure as a diagnostic, with the raw text a redaction-off window kept beside it.
+fn diagnostic_of(error: &SutraError) -> Diagnostic {
+    let mut diagnostic = Diagnostic::error(&error.code, error.message.clone());
+    diagnostic.clear = error.clear.clone();
+    diagnostic
 }
 
 fn module_key_of_labels(labels: &BTreeMap<String, String>) -> String {
@@ -6600,6 +6992,92 @@ fn uncorrelated_marker(code: &str, tried: &[TriedCorrelationKey]) -> FeelValue {
 
 /// The expression of the `<q:alias>` named `alias_name` the relay path correlates on: the wait
 /// node's own first, then a start event's.
+/// An alias binds a copy of a value of the message under its own name, where no projection of the
+/// source covers it. When the value copies a protected one, store what a surface may show of it
+/// under `<alias>.redacted` and answer that: audit, inspect and the at-rest encryption follow from
+/// the companion. The flow and the alias index keep the real value. A list of keys is hidden whole.
+fn mask_alias_copy(
+    process: &ProcessDefinition,
+    alias: &sutra_bpmn::qbindings::AliasBinding,
+    value: &FeelValue,
+    variables: &mut Variables,
+) -> Option<String> {
+    let real = sutra_feel::value::canonical_string_of(value);
+    let shown = shown_alias_value(process, &alias.name, &alias.expression, &real, variables);
+    if shown == real {
+        return None;
+    }
+    let shown = if alias.multi {
+        sutra_bpmn::REDACTED_PLACEHOLDER.to_string()
+    } else {
+        shown
+    };
+    variables.insert(
+        format!("{}{}", alias.name, sutra_bpmn::REDACTION_COMPANION_SUFFIX),
+        FeelValue::String(shown.clone()),
+    );
+    variables.insert(
+        format!("{}{}", alias.name, sutra_bpmn::REDACTION_LIST_SUFFIX),
+        FeelValue::List(vec![redaction_entry(REDACT_ALIAS_VALUE)]),
+    );
+    Some(shown)
+}
+
+/// How an alias row's value is shown in a diagnostic: masked when it copies a protected value.
+fn shown_row(process: &ProcessDefinition, row: &AliasRecord, variables: &Variables) -> String {
+    let expression = alias_expression(process, "", &row.name).unwrap_or("");
+    shown_alias_value(process, &row.name, expression, &row.value, variables)
+}
+
+/// How the key a relay was tried with is shown. A start event's alias can name the payload as its
+/// own source does, while the relay holds it under the wait node's source name, so what protects
+/// the relayed payload is carried over to that name.
+fn shown_relay_value(
+    process: &ProcessDefinition,
+    wait_node_id: &str,
+    channel: &str,
+    alias_name: &str,
+    expression: &str,
+    value: &str,
+    relay_vars: &Variables,
+) -> String {
+    let relayed = process
+        .bindings_for(wait_node_id)
+        .sources
+        .iter()
+        .find(|source| source.channel == channel)
+        .map(|source| source.name.as_str());
+    let mut view = relay_vars.clone();
+    if let Some(relayed) = relayed {
+        let companion = |name: &str| format!("{name}{}", sutra_bpmn::REDACTION_COMPANION_SUFFIX);
+        let relayed_is_sensitive = process
+            .declared_variables
+            .iter()
+            .any(|d| d.sensitive && d.name == relayed);
+        for start in process.start_events() {
+            let Some(name) = process
+                .bindings_for(start.id())
+                .source()
+                .map(|source| source.name.as_str())
+            else {
+                continue;
+            };
+            if name == relayed || relay_vars.contains_key(name) {
+                continue;
+            }
+            if relayed_is_sensitive
+                && sutra_executor::audit_correlation::expression_reads(expression, name)
+            {
+                return sutra_bpmn::REDACTED_PLACEHOLDER.to_string();
+            }
+            if let Some(projection) = relay_vars.get(&companion(relayed)) {
+                view.insert(companion(name), projection.clone());
+            }
+        }
+    }
+    shown_alias_value(process, alias_name, expression, value, &view)
+}
+
 fn alias_expression<'p>(
     process: &'p ProcessDefinition,
     wait_node_id: &str,
@@ -6656,6 +7134,8 @@ pub struct InlineChain {
     coverage: BTreeMap<String, u64>,
     retry_attempts: BTreeMap<String, u32>,
     retry_backoff: BTreeMap<String, String>,
+    /// What the last pass hands to the next one beside the values above.
+    carried: CarriedState,
     /// Every timer row still pending (fresh rows of each pass, minus those a resume resolved).
     pending_timers: Vec<TimerWait>,
     /// Emissions that are not synchronous requests — committed with the chain's last step.
@@ -6684,6 +7164,11 @@ pub struct InlineChain {
     /// Set when the chain drives a STORED instance (a relay or timer resume): the chain ends
     /// with the commits that fit a stored row instead of a first park.
     stored: Option<StoredChain>,
+    /// The hold on a stored instance's claim, dropped with the chain.
+    hold: Option<ClaimHold>,
+    /// The audit the chain has not settled while its calls are out: `Some` once a turn of an
+    /// audited process ended with calls in flight.
+    audit: Option<ChainAudit>,
     /// The waits the chain's passes parked as NEW waits and that are still waiting — the ones
     /// the chain's durable park records fresh wait and alias rows for. A wait the stored
     /// snapshot already had and no pass re-entered is not here: its rows already exist.
@@ -6702,8 +7187,7 @@ impl InlineChain {
 
 /// What a chain over a stored instance keeps besides the in-memory state.
 struct StoredChain {
-    /// The deployment the instance's claim was taken under (a DRAINING-scope resume claims
-    /// under the scope, not the pin).
+    /// The deployment the instance's claim was taken under: its pin.
     claim_scope: DeploymentId,
     /// The snapshot as loaded: the frontier the instance returns to if the chain aborts, and
     /// the key id and indexed waits the final re-park keeps.
@@ -6729,6 +7213,7 @@ struct StoredPass {
     coverage_progress: BTreeMap<String, u64>,
     retry_attempts: BTreeMap<String, u32>,
     retry_backoff: BTreeMap<String, String>,
+    carried: CarriedState,
     fresh_waits: Vec<String>,
     relay_alias: Option<(String, String)>,
 }
@@ -6778,6 +7263,9 @@ enum ChainEnd {
     Failed,
     /// No quiescent commit was reached — nothing changed durably.
     Aborted,
+    /// The stored instance ended under the chain (a cancel): nothing is written, and it holds
+    /// nothing any more.
+    InstanceEnded,
 }
 
 /// The outbound channel a `channel:<name>` service task calls.
@@ -6980,10 +7468,10 @@ fn rebind_relay_to_waiting(
     };
     if let (Some(from), Some(to)) = (name_of(named), name_of(waiting_node)) {
         if from != to {
-            if let Some(value) = relay_vars.get(&from).cloned() {
-                relay_vars.remove(&from);
-                relay_vars.insert(to, value);
-            }
+            relay_vars.rename_with_companions(&from, &to);
+            // Intake names the validation result after the source, so it moves too.
+            relay_vars
+                .rename_with_companions(&format!("{from}.validation"), &format!("{to}.validation"));
         }
     }
     (waiting_node.clone(), relay_vars)
@@ -7298,6 +7786,16 @@ fn channel_call_output_mapping(
     for name in &data_mapping.outputs {
         if let Some(v) = relay_vars.get(name) {
             mapped.insert(name.clone(), v.clone());
+            // A masked value stays masked: its masked form and the list of it come along.
+            for suffix in [
+                sutra_bpmn::REDACTION_COMPANION_SUFFIX,
+                sutra_bpmn::REDACTION_LIST_SUFFIX,
+            ] {
+                let companion = format!("{name}{suffix}");
+                if let Some(kept) = relay_vars.get(&companion).cloned() {
+                    mapped.insert(companion, kept);
+                }
+            }
         }
     }
     Ok(Some(mapped))
@@ -7353,6 +7851,16 @@ fn to_outbox_emissions(
             headers: emission.headers,
         })
         .collect()
+}
+
+/// The cycle a delivery inside the engine names ([`COVERAGE_CYCLE_HEADER`]), decoded. Outside
+/// senders cannot: the engine handle drops the header from what they send.
+fn inbound_coverage_cycle(message: &InboundMessage) -> Option<String> {
+    message
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(COVERAGE_CYCLE_HEADER))
+        .and_then(|(_, value)| decode_coverage_cycle(value))
 }
 
 /// The inbound `traceparent` header (case-insensitive), trimmed, when the client sent a
@@ -8274,5 +8782,185 @@ mod channel_call_reply_event_tests {
             kept.get("kept"),
             Some(&FeelValue::String("yes".to_string()))
         );
+    }
+}
+
+#[cfg(test)]
+mod relayed_masked_form_tests {
+    use super::*;
+
+    fn process(body: &str) -> ProcessDefinition {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:q="urn:sutra:q:1.0">
+                 <bpmn:process id="p">
+                   <bpmn:startEvent id="S"/>
+                   {body}
+                   <bpmn:endEvent id="E"/>
+                 </bpmn:process>
+               </bpmn:definitions>"#
+        );
+        let module = sutra_bpmn::BpmnModelLoader::new()
+            .load(xml.as_bytes())
+            .expect("loads");
+        module.process("p").expect("process").clone()
+    }
+
+    fn text_of(variables: &Variables) -> Vec<(String, String)> {
+        let mut all: Vec<(String, String)> = variables
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.to_string(),
+                    sutra_feel::value::canonical_string_of(value),
+                )
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn variables(pairs: &[(&str, &str)]) -> Variables {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), FeelValue::String(value.to_string())))
+            .collect()
+    }
+
+    /// Two waits take messages from one channel under different source names; the relay was
+    /// decoded for the first and the instance is parked at the second.
+    #[test]
+    fn a_rebound_relay_keeps_its_masked_form() {
+        let flow = process(
+            r#"<bpmn:receiveTask id="A"><bpmn:extensionElements><q:source channel="c" name="a"/></bpmn:extensionElements></bpmn:receiveTask>
+               <bpmn:receiveTask id="B"><bpmn:extensionElements><q:source channel="c" name="b"/></bpmn:extensionElements></bpmn:receiveTask>
+               <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A"/>
+               <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="B"/>
+               <bpmn:sequenceFlow id="f3" sourceRef="B" targetRef="E"/>"#,
+        );
+        let relay = variables(&[
+            ("a", "clear"),
+            ("a.redacted", "masked"),
+            ("a.redactions", "list"),
+            ("a.validation", "issues"),
+            ("a.validation.redacted", "masked issues"),
+        ]);
+        let (node, rebound) =
+            rebind_relay_to_waiting(Some(&flow), &["B".to_string()], "A", &[], "c", relay);
+        assert_eq!(node, "B");
+        assert_eq!(
+            text_of(&rebound),
+            text_of(&variables(&[
+                ("b", "clear"),
+                ("b.redacted", "masked"),
+                ("b.redactions", "list"),
+                ("b.validation", "issues"),
+                ("b.validation.redacted", "masked issues"),
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_mapped_output_keeps_its_masked_form() {
+        let flow = process(
+            r#"<bpmn:serviceTask id="Call" implementation="channel:out">
+                 <bpmn:extensionElements><q:timeout duration="PT5S"/></bpmn:extensionElements>
+                 <bpmn:dataOutputAssociation><bpmn:targetRef>payload</bpmn:targetRef></bpmn:dataOutputAssociation>
+               </bpmn:serviceTask>
+               <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Call"/>
+               <bpmn:sequenceFlow id="f2" sourceRef="Call" targetRef="E"/>"#,
+        );
+        let answer = variables(&[
+            ("payload", "clear"),
+            ("payload.redacted", "masked"),
+            ("payload.redactions", "list"),
+            ("other", "dropped"),
+        ]);
+        let mapped = channel_call_output_mapping(&flow, "Call", &answer)
+            .expect("maps")
+            .expect("a mapping");
+        assert_eq!(
+            text_of(&mapped),
+            text_of(&variables(&[
+                ("payload", "clear"),
+                ("payload.redacted", "masked"),
+                ("payload.redactions", "list"),
+            ]))
+        );
+    }
+}
+
+#[cfg(test)]
+mod coverage_cycle_header_tests {
+    use super::*;
+    use sutra_bpmn::BpmnModelLoader;
+
+    const PROCESS: &str = r#"<?xml version="1.0"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="p">
+    <bpmn:startEvent id="S"/>
+    <bpmn:endEvent id="E"/>
+    <bpmn:sequenceFlow id="f" sourceRef="S" targetRef="E"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+
+    fn emission(destination: &str, header: &str) -> sutra_executor::Emission {
+        sutra_executor::Emission {
+            kind: sutra_executor::EmissionKind::Send,
+            node_id: "S".to_string(),
+            instance_id: "i".to_string(),
+            mode: sutra_bpmn::qbindings::ReplyMode::Native,
+            destination: destination.to_string(),
+            content_type: None,
+            required: false,
+            body: b"x".to_vec().into(),
+            cloud_event: None,
+            auth_ref: None,
+            headers: BTreeMap::from([
+                (header.to_string(), "2026-12".to_string()),
+                ("x-other".to_string(), "kept".to_string()),
+            ]),
+            outbox_key: "k".to_string(),
+            sealed: true,
+        }
+    }
+
+    #[test]
+    fn the_cycle_header_leaves_on_local_deliveries_only() {
+        let module = BpmnModelLoader::new()
+            .load(PROCESS.as_bytes())
+            .expect("BPMN loads");
+        let process = module.process("p").expect("process present");
+        let emissions = Rc::new(DrainingSink::new());
+        let executor = TokenExecutor::builder(sutra_executor::TaskRegistry::new()).build();
+        let engine = ChannelEngine::builder(
+            executor,
+            emissions,
+            InboundChain::new(
+                crate::registry::CodecRegistry::with_builtins(),
+                crate::registry::FormatRegistry::with_builtins(),
+                crate::validators::ValidatorRegistry::new(),
+            ),
+        )
+        .build();
+        let deployment = DeploymentId::of("dep-0000000000000000000000e1").expect("id");
+        let mut drained = vec![
+            emission("local://t/m/v1/in", COVERAGE_CYCLE_HEADER),
+            emission("https://example.test/in", "X-Sutra-Coverage-CYCLE"),
+            emission("kafka://topic", COVERAGE_CYCLE_HEADER),
+            emission("pull://work", COVERAGE_CYCLE_HEADER),
+        ];
+        engine
+            .validate_emissions("t/m/v1", &deployment, "in", process, &mut drained)
+            .expect("nothing refuses these");
+        let kept: Vec<bool> = drained
+            .iter()
+            .map(|e| {
+                e.headers
+                    .keys()
+                    .any(|n| n.eq_ignore_ascii_case(COVERAGE_CYCLE_HEADER))
+            })
+            .collect();
+        assert_eq!(kept, [true, false, false, false]);
+        assert!(drained.iter().all(|e| e.headers.contains_key("x-other")));
     }
 }

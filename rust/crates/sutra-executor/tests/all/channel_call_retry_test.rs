@@ -26,8 +26,8 @@ use std::rc::Rc;
 
 use crate::common::*;
 use sutra_executor::{
-    CollectingSink, DeploymentId, EmissionSink, OutboundChannelRegistry, ResolvedOutboundChannel,
-    StatefulExecResult, TaskRegistry, TimerFire, TokenExecutor, Variables,
+    CarriedState, CollectingSink, DeploymentId, EmissionSink, OutboundChannelRegistry,
+    ResolvedOutboundChannel, StatefulExecResult, TaskRegistry, TimerFire, TokenExecutor, Variables,
 };
 use sutra_feel::FeelValue;
 
@@ -149,6 +149,7 @@ async fn a_routeless_timeout_on_a_retry_call_parks_a_backoff_instead_of_erroring
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &CarriedState::default(),
             )
             .await
             .expect("the timeout is a RETRYABLE failure here, not the uncaught BPMN error"),
@@ -194,6 +195,7 @@ async fn the_timeout_classification_honours_non_retryable_codes() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &CarriedState::default(),
         )
         .await
         .expect_err("a non-retryable classification fails the pass immediately");
@@ -232,6 +234,7 @@ async fn the_redrive_re_emits_the_request_and_re_arms_the_timeout() {
                 &BTreeMap::new(),
                 &BTreeMap::from([("Call".to_string(), 1u32)]),
                 &BTreeMap::from([("Call".to_string(), TIMEOUT_CODE.to_string())]),
+                &CarriedState::default(),
             )
             .await
             .expect("the re-drive re-parks the fresh attempt"),
@@ -278,6 +281,7 @@ async fn a_second_timeout_grows_the_backoff_and_exhaustion_fails_with_retry_exha
                 &BTreeMap::new(),
                 &BTreeMap::from([("Call".to_string(), 1u32)]),
                 &BTreeMap::new(),
+                &CarriedState::default(),
             )
             .await
             .expect("attempt 2 still has budget"),
@@ -303,6 +307,7 @@ async fn a_second_timeout_grows_the_backoff_and_exhaustion_fails_with_retry_exha
             &BTreeMap::new(),
             &BTreeMap::from([("Call".to_string(), 2u32)]),
             &BTreeMap::new(),
+            &CarriedState::default(),
         )
         .await
         .expect_err("the budget is spent");
@@ -338,6 +343,7 @@ async fn a_poison_failure_parks_the_backoff_with_the_delivery_exhausted_classifi
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &CarriedState::default(),
             )
             .await
             .expect("a poisoned delivery is a retryable task failure"),
@@ -381,6 +387,7 @@ async fn a_poison_classification_can_be_declared_non_retryable() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &CarriedState::default(),
         )
         .await
         .expect_err("the declared non-retryable poison fails immediately");
@@ -585,6 +592,7 @@ async fn deliver_refusal(
             &BTreeMap::new(),
             &attempts,
             &BTreeMap::new(),
+            &CarriedState::default(),
         )
         .await
 }
@@ -738,6 +746,7 @@ async fn a_timeout_without_a_policy_leaves_its_reason_for_the_catching_path() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &CarriedState::default(),
         )
         .await
         .expect("caught");

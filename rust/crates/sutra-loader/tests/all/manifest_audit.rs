@@ -33,13 +33,11 @@ const BPMN: &str = r#"<?xml version="1.0"?>
     </bpmn:definitions>"#;
 
 fn lint_package(audit_block: &str) -> LintReport {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let root = std::env::temp_dir().join(format!(
         "manifest-audit-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(root.join("bpmn")).unwrap();
     std::fs::write(
@@ -127,4 +125,18 @@ fn manifest_has_no_events_key() {
     let err = PackageConfig::parse("audit:\n  sink: sql\n  events: all\n")
         .expect_err("events is not a manifest key");
     assert!(err.to_string().contains("events"), "{err}");
+}
+
+/// Redaction is switched off by the engine's configuration alone: no manifest key does it.
+#[test]
+fn manifest_cannot_turn_redaction_off() {
+    for key in [
+        "redaction: off",
+        "redaction.off-until: 2030-01-01T00:00:00Z",
+        "redaction.off-reason: tracing a fault",
+    ] {
+        let err = PackageConfig::parse(&format!("audit:\n  sink: sql\n  {key}\n"))
+            .expect_err("not a manifest key");
+        assert!(err.to_string().contains("redaction"), "{err}");
+    }
 }

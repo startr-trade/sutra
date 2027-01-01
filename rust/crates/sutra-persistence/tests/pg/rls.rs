@@ -19,7 +19,9 @@ use sutra_persistence::stores::{
 use sutra_persistence::DeploymentId;
 use uuid::Uuid;
 
-use crate::fixture::{create_app_role, dep_a, dep_b, fresh_pool_named, now_micros, role_pool};
+use crate::fixture::{
+    create_app_role, dep_a, dep_b, fresh_audit_pool, fresh_pool_named, now_micros, role_pool,
+};
 
 /// Runs one statement batch as `role` with the GUC set (or not) inside a transaction.
 async fn count_as(pool: &sqlx::PgPool, role: &str, guc: Option<&DeploymentId>, table: &str) -> i64 {
@@ -504,4 +506,219 @@ async fn llm_job_rows_are_deployment_scoped_under_enforcing_rls() {
     assert_eq!(count_as(&pool, &role, Some(&dep_a()), "llm_job").await, 1);
     assert_eq!(count_as(&pool, &role, Some(&dep_b()), "llm_job").await, 1);
     assert_eq!(count_as(&pool, &role, None, "llm_job").await, 0);
+}
+
+/// Run one statement on `pool` and give the SQLSTATE it was refused with.
+async fn refusal(pool: &sqlx::PgPool, statement: &str, instance: Option<Uuid>) -> Option<String> {
+    let mut query = sqlx::query(statement);
+    if let Some(instance) = instance {
+        query = query.bind(instance);
+    }
+    match query.execute(pool).await {
+        Ok(_) => None,
+        Err(e) => e
+            .as_database_error()
+            .and_then(|db| db.code())
+            .map(|code| code.into_owned()),
+    }
+}
+
+/// A mark empties every later row of an instance, so it takes the right an erasure takes, and
+/// forgetting marks the right to delete rows. No role that only writes audit rows reaches the marks
+/// themselves.
+#[ignore = "docker"]
+#[tokio::test]
+async fn only_a_role_that_may_amend_audit_rows_marks_an_erasure() {
+    let (owner, db) = fresh_pool_named().await;
+    let granted = |grants: &'static [&'static str]| {
+        let owner = owner.clone();
+        let db = db.clone();
+        async move {
+            let role = create_app_role(&owner, &[]).await;
+            for grant in grants {
+                sqlx::query(&format!("GRANT {grant} TO {role}"))
+                    .execute(&owner)
+                    .await
+                    .unwrap();
+            }
+            role_pool(&db, &role).await
+        }
+    };
+    let instance = Uuid::new_v4();
+    let mark = "SELECT audit_mark_erased($1, ARRAY[1::bigint])";
+    let forget = "SELECT audit_forget_erased(0)";
+    let refused = Some("42501".to_owned());
+
+    for grants in [
+        &[][..],
+        &["SELECT ON audit_event"][..],
+        &["INSERT ON audit_event"][..],
+    ] {
+        let role = granted(grants).await;
+        assert_eq!(
+            refusal(&role, mark, Some(instance)).await,
+            refused,
+            "{grants:?}"
+        );
+        assert_eq!(refusal(&role, forget, None).await, refused, "{grants:?}");
+        for statement in [
+            "SELECT * FROM audit_erasure",
+            "INSERT INTO audit_erasure (instance_id) VALUES (gen_random_uuid())",
+            "UPDATE audit_erasure SET erased_at = now()",
+            "DELETE FROM audit_erasure",
+        ] {
+            assert_eq!(
+                refusal(&role, statement, None).await,
+                refused,
+                "{grants:?}: {statement}"
+            );
+        }
+    }
+    sqlx::query(
+        "INSERT INTO audit_event (deployment_id, instance_id, seq, at, event_type, payload_json) \
+         VALUES ($1, $2, 1, now(), 'NODE_ENTERED', '{\"name\":\"value\"}')",
+    )
+    .bind(dep_a().as_str())
+    .bind(instance)
+    .execute(&owner)
+    .await
+    .unwrap();
+    let kept: String =
+        sqlx::query_scalar("SELECT payload_json FROM audit_event WHERE instance_id = $1")
+            .bind(instance)
+            .fetch_one(&owner)
+            .await
+            .unwrap();
+    assert_eq!(kept, r#"{"name":"value"}"#);
+
+    let amender = granted(&["SELECT, UPDATE ON audit_event"]).await;
+    assert_eq!(refusal(&amender, mark, Some(instance)).await, None);
+    assert_eq!(refusal(&amender, forget, None).await, refused);
+    let marks = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_erasure")
+            .fetch_one(&owner)
+            .await
+            .unwrap()
+    };
+    assert_eq!(marks().await, 1);
+
+    let deleter = granted(&["SELECT, DELETE ON audit_event"]).await;
+    assert_eq!(refusal(&deleter, forget, None).await, None);
+    assert_eq!(marks().await, 0);
+}
+
+/// Store an instance under `deployment`, finished or not.
+async fn stored_instance(owner: &sqlx::PgPool, deployment: &DeploymentId, finished: bool) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO instance_state (deployment_id, instance_id, serialised, terminal_at) \
+         VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
+    )
+    .bind(deployment.as_str())
+    .bind(id)
+    .bind(b"rls-bytes".as_slice())
+    .bind(finished)
+    .execute(owner)
+    .await
+    .unwrap();
+    id
+}
+
+/// The engine's role learns which deployments hold finished instances, and nothing else of them.
+#[ignore = "docker"]
+#[tokio::test]
+async fn the_finished_deployments_are_listed_under_row_level_security() {
+    let (owner, db) = fresh_pool_named().await;
+    let role = create_app_role(&owner, &["instance_state"]).await;
+    let app = role_pool(&db, &role).await;
+    let store = PgInstanceStore::new(app.clone());
+    assert!(store.finished_deployments().await.unwrap().is_empty());
+
+    let open = DeploymentId::new("dep-cccccccccccccccccccccccc").unwrap();
+    stored_instance(&owner, &dep_b(), true).await;
+    stored_instance(&owner, &dep_a(), true).await;
+    stored_instance(&owner, &dep_a(), true).await;
+    stored_instance(&owner, &open, false).await;
+
+    assert_eq!(
+        store.finished_deployments().await.unwrap(),
+        vec![dep_a(), dep_b()]
+    );
+    let visible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM instance_state")
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert_eq!(visible, 0, "the rows themselves stay out of reach");
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_finished_instance_names_its_deployment() {
+    let (owner, db) = fresh_pool_named().await;
+    let role = create_app_role(&owner, &["instance_state"]).await;
+    let store = PgInstanceStore::new(role_pool(&db, &role).await);
+
+    stored_instance(&owner, &dep_a(), true).await;
+    let finished = stored_instance(&owner, &dep_b(), true).await;
+    let open = stored_instance(&owner, &dep_a(), false).await;
+
+    assert_eq!(
+        store.finished_deployment_of(finished).await.unwrap(),
+        Some(dep_b())
+    );
+    assert_eq!(store.finished_deployment_of(open).await.unwrap(), None);
+    assert_eq!(
+        store.finished_deployment_of(Uuid::new_v4()).await.unwrap(),
+        None
+    );
+}
+
+/// A function with the owner's rights that changes rows by their ids would let any role that can
+/// connect empty them. None of those a role may call directly changes `audit_event`, and the
+/// trigger function, which does, cannot be called. A function with the caller's rights can do no
+/// more than the caller can.
+#[ignore = "docker"]
+#[tokio::test]
+async fn no_function_empties_a_row_by_its_id() {
+    let pool = fresh_audit_pool().await;
+    let db: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let role = create_app_role(&pool, &[]).await;
+    let changes = r"(update|delete\s+from|insert\s+into)\s+audit_event\y";
+
+    // The audit database holds the functions of the audit scripts and no others.
+    let callable: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT p.proname::text, p.prosrc ~* $2 FROM pg_proc p \
+          WHERE p.pronamespace = 'public'::regnamespace AND p.prorettype <> 'trigger'::regtype \
+            AND has_function_privilege($1, p.oid, 'EXECUTE') AND p.prosecdef ORDER BY 1",
+    )
+    .bind(&role)
+    .bind(changes)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        callable.iter().any(|f| f.0 == "audit_mark_erased"),
+        "{callable:?}"
+    );
+    assert!(callable.iter().all(|f| !f.1), "{callable:?}");
+
+    // The check does see a change to the table: the trigger function makes one.
+    let trigger_changes: bool = sqlx::query_scalar(
+        "SELECT prosrc ~* $1 FROM pg_proc WHERE proname = 'audit_event_register_deployment'",
+    )
+    .bind(changes)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(trigger_changes);
+    let app = role_pool(&db, &role).await;
+    assert_eq!(
+        refusal(&app, "SELECT audit_event_register_deployment()", None)
+            .await
+            .as_deref(),
+        Some("0A000"),
+    );
 }

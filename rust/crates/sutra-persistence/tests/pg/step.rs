@@ -4,17 +4,20 @@
 
 use std::collections::BTreeMap;
 
+use sutra_persistence::placement::cancel_instance_gated_in;
 use sutra_persistence::scope::begin_deployment_tx;
 use sutra_persistence::snapshot::{InstanceSnapshot, STATUS_COMPLETED, STATUS_TERMINATED};
 use sutra_persistence::step::{
-    commit_instance_cancel, commit_step, commit_step_with_timers_releasing,
-    write_instance_cancel_in, write_step_in, InstanceCancelOutcome, StepAlias, StepSubject,
-    StepWait, StepWrite,
+    commit_instance_cancel, commit_step, commit_step_with_timers,
+    commit_step_with_timers_retiring_gated, write_instance_cancel_in, write_step_in, CancelGate,
+    CancelledInstance, CommitGate, InstanceCancelOutcome, NoGate, StepAlias, StepInstanceRow,
+    StepSubject, StepWait, StepWrite,
 };
 use sutra_persistence::stores::{
-    AliasStore, ChannelConcurrencyStore, InstanceState, InstanceStore, OutboxEntry, OutboxStore,
-    PgAliasStore, PgChannelConcurrencyStore, PgInstanceStore, PgOutboxStore, PgSubjectIndexStore,
-    PgWaitStateStore, ReplyMode, SubjectIndexStore, WaitStateStore, WaitingFilter,
+    AliasStore, ChannelConcurrencyStore, InboxSeenState, InstanceState, InstanceStore, OutboxEntry,
+    OutboxStore, PgAliasStore, PgChannelConcurrencyStore, PgInboxStore, PgInstanceStore,
+    PgOutboxStore, PgSubjectIndexStore, PgWaitStateStore, ReplyMode, SubjectIndexStore,
+    WaitStateStore, WaitingFilter,
 };
 use sutra_persistence::PersistenceError;
 use uuid::Uuid;
@@ -72,6 +75,7 @@ fn step(instance_id: Uuid) -> StepWrite {
         resolved_waits: vec![],
         withdrawn_call_nodes: Vec::new(),
         inbox_seen: Vec::new(),
+        instance_row: StepInstanceRow::New,
         aliases: vec![StepAlias {
             alias_name: "loanId".to_owned(),
             alias_value: "L-1".to_owned(),
@@ -83,6 +87,33 @@ fn step(instance_id: Uuid) -> StepWrite {
             outbox_entry(instance_id, "k-2"),
         ],
     }
+}
+
+/// `step` advancing a stored instance: claimed here for `owner`, which the step then releases.
+async fn claimed_step(pool: &sqlx::PgPool, step: StepWrite, owner: &str) -> StepWrite {
+    assert!(PgInstanceStore::new(pool.clone())
+        .claim(&step.deployment, step.instance_id, owner)
+        .await
+        .unwrap());
+    StepWrite {
+        instance_row: stored_row(owner, None),
+        ..step
+    }
+}
+
+fn stored_row(owner: &str, read_at: Option<time::OffsetDateTime>) -> StepInstanceRow {
+    StepInstanceRow::Stored {
+        claim_owner: owner.to_owned(),
+        read_at,
+    }
+}
+
+async fn claim_owner_of(pool: &sqlx::PgPool, instance_id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT claim_owner FROM instance_state WHERE instance_id = $1")
+        .bind(instance_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 async fn table_counts(pool: &sqlx::PgPool) -> (i64, i64, i64, i64) {
@@ -165,15 +196,10 @@ async fn a_committed_step_releases_the_instance_claim_atomically() {
 
     // Park, then claim as the resuming replica would.
     commit_step(&pool, &step(instance_id)).await.unwrap();
-    assert!(instances
-        .claim(&dep_a(), instance_id, "host-a-101-deadbeef")
-        .await
-        .unwrap());
+    let next = claimed_step(&pool, step(instance_id), "host-a-101-deadbeef").await;
 
-    // The re-park step commits with the owner attached.
-    commit_step_with_timers_releasing(&pool, &step(instance_id), &[], Some("host-a-101-deadbeef"))
-        .await
-        .unwrap();
+    // The re-park step carries its owner.
+    commit_step_with_timers(&pool, &next, &[]).await.unwrap();
 
     let owner: Option<String> = sqlx::query_scalar(
         "SELECT claim_owner FROM instance_state WHERE deployment_id=$1 AND instance_id=$2",
@@ -193,9 +219,7 @@ async fn a_committed_step_releases_the_instance_claim_atomically() {
     );
 }
 
-/// The in-step release is owner-scoped like every other claim write: a step committed by a
-/// replica that does NOT hold the claim (a park of a fresh instance, or a stale owner) leaves
-/// the standing claim untouched.
+/// A step of an owner that does not hold the claim is refused, and the standing claim stays.
 #[ignore = "docker"]
 #[tokio::test]
 async fn a_step_release_never_clears_another_replicas_claim() {
@@ -209,9 +233,17 @@ async fn a_step_release_never_clears_another_replicas_claim() {
         .await
         .unwrap());
 
-    commit_step_with_timers_releasing(&pool, &step(instance_id), &[], Some("host-a-101-deadbeef"))
+    let stale = StepWrite {
+        instance_row: stored_row("host-a-101-deadbeef", None),
+        ..step(instance_id)
+    };
+    let err = commit_step_with_timers(&pool, &stale, &[])
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        matches!(err, PersistenceError::ClaimLost { .. }),
+        "got: {err}"
+    );
 
     let owner: Option<String> = sqlx::query_scalar(
         "SELECT claim_owner FROM instance_state WHERE deployment_id=$1 AND instance_id=$2",
@@ -348,7 +380,9 @@ async fn wait_to_wait_step_resolves_prior_frontier_and_writes_next() {
         aliases: vec![],
         subjects: vec![],
         outbox: vec![],
+        instance_row: StepInstanceRow::New,
     };
+    let next = claimed_step(&pool, next, "host-a").await;
     commit_step(&pool, &next).await.unwrap();
 
     let wait_store = PgWaitStateStore::new(pool.clone());
@@ -413,7 +447,7 @@ async fn step_rejects_foreign_outbox_entries() {
 #[ignore = "docker"]
 #[tokio::test]
 async fn a_backoff_park_withdraws_the_dead_attempts_rows_and_the_redrive_resets_the_wait() {
-    use sutra_persistence::step::{commit_step_with_timers, StepTimerWait};
+    use sutra_persistence::step::StepTimerWait;
 
     let pool = fresh_pool().await;
     let instance_id = Uuid::new_v4();
@@ -439,6 +473,7 @@ async fn a_backoff_park_withdraws_the_dead_attempts_rows_and_the_redrive_resets_
         aliases: vec![],
         subjects: vec![],
         outbox: vec![call_request.clone(), other_send],
+        instance_row: StepInstanceRow::New,
     };
     commit_step_with_timers(
         &pool,
@@ -475,6 +510,7 @@ async fn a_backoff_park_withdraws_the_dead_attempts_rows_and_the_redrive_resets_
         outbox: vec![],
         ..park.clone()
     };
+    let backoff = claimed_step(&pool, backoff, "host-a").await;
     commit_step_with_timers(
         &pool,
         &backoff,
@@ -521,6 +557,7 @@ async fn a_backoff_park_withdraws_the_dead_attempts_rows_and_the_redrive_resets_
         outbox: vec![fresh_request],
         ..park.clone()
     };
+    let redrive = claimed_step(&pool, redrive, "host-a").await;
     commit_step_with_timers(
         &pool,
         &redrive,
@@ -562,8 +599,6 @@ async fn a_backoff_park_withdraws_the_dead_attempts_rows_and_the_redrive_resets_
 #[ignore = "docker"]
 #[tokio::test]
 async fn a_resume_step_retires_the_left_waits_key_and_a_later_iteration_revives_it() {
-    use sutra_persistence::step::commit_step_with_timers_releasing_retiring;
-
     let pool = fresh_pool().await;
     let instance_id = Uuid::new_v4();
     let aliases = PgAliasStore::new(pool.clone());
@@ -586,15 +621,10 @@ async fn a_resume_step_retires_the_left_waits_key_and_a_later_iteration_revives_
     );
 
     // Iteration 2: T-1 retires, T-2 is the live key.
-    commit_step_with_timers_releasing_retiring(
-        &pool,
-        &iteration("T-2", true),
-        &[],
-        None,
-        &retire("T-1"),
-    )
-    .await
-    .unwrap();
+    let next = claimed_step(&pool, iteration("T-2", true), "host-a").await;
+    commit_step_with_timers_retiring_gated(&pool, &next, &[], &retire("T-1"), &NoGate)
+        .await
+        .unwrap();
     assert_eq!(
         aliases.find_live(&dep_a(), "turn", "T-1").await.unwrap(),
         None,
@@ -606,15 +636,10 @@ async fn a_resume_step_retires_the_left_waits_key_and_a_later_iteration_revives_
     );
 
     // Iteration 3 parks on T-1 again: the retired row comes back to life.
-    commit_step_with_timers_releasing_retiring(
-        &pool,
-        &iteration("T-1", true),
-        &[],
-        None,
-        &retire("T-2"),
-    )
-    .await
-    .unwrap();
+    let next = claimed_step(&pool, iteration("T-1", true), "host-a").await;
+    commit_step_with_timers_retiring_gated(&pool, &next, &[], &retire("T-2"), &NoGate)
+        .await
+        .unwrap();
     assert_eq!(
         aliases.find_live(&dep_a(), "turn", "T-1").await.unwrap(),
         Some(instance_id),
@@ -626,15 +651,10 @@ async fn a_resume_step_retires_the_left_waits_key_and_a_later_iteration_revives_
     );
 
     // Same for a non-unique key.
-    commit_step_with_timers_releasing_retiring(
-        &pool,
-        &iteration("T-2", false),
-        &[],
-        None,
-        &retire("T-1"),
-    )
-    .await
-    .unwrap();
+    let next = claimed_step(&pool, iteration("T-2", false), "host-a").await;
+    commit_step_with_timers_retiring_gated(&pool, &next, &[], &retire("T-1"), &NoGate)
+        .await
+        .unwrap();
     assert_eq!(
         aliases.find_live(&dep_a(), "turn", "T-2").await.unwrap(),
         Some(instance_id),
@@ -655,8 +675,6 @@ async fn a_resume_step_retires_the_left_waits_key_and_a_later_iteration_revives_
 #[ignore = "docker"]
 #[tokio::test]
 async fn reviving_a_unique_key_another_instance_owns_is_a_collision() {
-    use sutra_persistence::step::commit_step_with_timers_releasing_retiring;
-
     let pool = fresh_pool().await;
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
@@ -670,19 +688,21 @@ async fn reviving_a_unique_key_another_instance_owns_is_a_collision() {
         ..step(instance_id)
     };
     commit_step(&pool, &keyed(first, "T-1")).await.unwrap();
-    commit_step_with_timers_releasing_retiring(
+    let next = claimed_step(&pool, keyed(first, "T-2"), "host-a").await;
+    commit_step_with_timers_retiring_gated(
         &pool,
-        &keyed(first, "T-2"),
+        &next,
         &[],
-        None,
         &[("turn".to_owned(), "T-1".to_owned())],
+        &NoGate,
     )
     .await
     .unwrap();
     // A different instance takes the freed key.
     commit_step(&pool, &keyed(second, "T-1")).await.unwrap();
 
-    let err = commit_step(&pool, &keyed(first, "T-1"))
+    let next = claimed_step(&pool, keyed(first, "T-1"), "host-a").await;
+    let err = commit_step(&pool, &next)
         .await
         .expect_err("the key is owned elsewhere");
     assert!(
@@ -911,4 +931,412 @@ async fn a_cancel_is_scoped_to_its_deployment() {
         InstanceCancelOutcome::NotFound
     );
     assert_eq!(cancel_footprint(&pool, instance_id).await, before);
+}
+
+// ============================ when a step may commit =========================================
+
+/// A step that would leave a trace in every table: a new wait, a send and an inbox record.
+fn later_step(instance_id: Uuid) -> StepWrite {
+    StepWrite {
+        snapshot: snapshot_bytes("bob"),
+        waits: vec![StepWait {
+            node_id: "waitDisbursement".to_owned(),
+            process_id: "loan".to_owned(),
+            correlation_key: None,
+        }],
+        resolved_waits: vec!["waitApproval".to_owned()],
+        aliases: vec![],
+        outbox: vec![outbox_entry(instance_id, "k-late")],
+        inbox_seen: vec![("relay".to_owned(), "evt-late".to_owned())],
+        ..step(instance_id)
+    }
+}
+
+async fn late_record(pool: &sqlx::PgPool) -> InboxSeenState {
+    PgInboxStore::new(pool.clone())
+        .check(&dep_a(), "relay", "evt-late")
+        .await
+        .unwrap()
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_step_after_a_cancel_writes_nothing() {
+    for retain in [true, false] {
+        let pool = fresh_pool().await;
+        let instance_id = parked_and_admitted(&pool).await;
+        let next = claimed_step(&pool, later_step(instance_id), "host-a").await;
+        commit_instance_cancel(&pool, &dep_a(), instance_id, retain)
+            .await
+            .unwrap();
+        let footprint = cancel_footprint(&pool, instance_id).await;
+        let counts = table_counts(&pool).await;
+
+        let err = commit_step(&pool, &next).await.unwrap_err();
+        let PersistenceError::InstanceEnded { status, .. } = &err else {
+            panic!("retain={retain}: got {err}");
+        };
+        assert_eq!(
+            status.as_deref(),
+            retain.then_some(STATUS_TERMINATED),
+            "retain={retain}"
+        );
+        assert_eq!(cancel_footprint(&pool, instance_id).await, footprint);
+        assert_eq!(table_counts(&pool).await, counts);
+        assert!(matches!(late_record(&pool).await, InboxSeenState::Absent));
+    }
+}
+
+/// Hold a cancel's transaction open, and end it after 100 ms: commit it, or drop it.
+async fn cancel_in_flight(
+    pool: &sqlx::PgPool,
+    instance_id: Uuid,
+    commit: bool,
+) -> tokio::task::JoinHandle<()> {
+    let mut tx = begin_deployment_tx(pool, &dep_a()).await.unwrap();
+    write_instance_cancel_in(&mut tx, &dep_a(), instance_id, true)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if commit {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+    })
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_step_that_waits_for_a_cancel_writes_nothing() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let next = claimed_step(&pool, later_step(instance_id), "host-a").await;
+    let cancel = cancel_in_flight(&pool, instance_id, true).await;
+
+    let err = commit_step(&pool, &next).await.unwrap_err();
+    cancel.await.unwrap();
+    assert!(
+        matches!(err, PersistenceError::InstanceEnded { .. }),
+        "got: {err}"
+    );
+    let (waits, _, _, row) = cancel_footprint(&pool, instance_id).await;
+    assert_eq!(waits, 0);
+    assert_eq!(status_of(&row.unwrap()), STATUS_TERMINATED);
+    assert!(matches!(late_record(&pool).await, InboxSeenState::Absent));
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_step_that_waits_for_a_cancel_that_rolls_back_commits() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let next = claimed_step(&pool, later_step(instance_id), "host-a").await;
+    let cancel = cancel_in_flight(&pool, instance_id, false).await;
+
+    commit_step(&pool, &next).await.unwrap();
+    cancel.await.unwrap();
+    let (waits, _, _, row) = cancel_footprint(&pool, instance_id).await;
+    assert_eq!(waits, 1, "the new wait");
+    assert_eq!(row.unwrap(), next.snapshot);
+    assert_eq!(table_counts(&pool).await.3, 3, "the step's send");
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_cancel_that_waits_for_a_step_ends_its_new_frontier() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let next = claimed_step(&pool, later_step(instance_id), "host-a").await;
+    let mut tx = begin_deployment_tx(&pool, &dep_a()).await.unwrap();
+    write_step_in(&mut tx, &next).await.unwrap();
+    let commit = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tx.commit().await.unwrap();
+    });
+
+    let outcome = commit_instance_cancel(&pool, &dep_a(), instance_id, true)
+        .await
+        .unwrap();
+    commit.await.unwrap();
+    assert_eq!(outcome, InstanceCancelOutcome::Cancelled { retained: true });
+    let (waits, _, _, row) = cancel_footprint(&pool, instance_id).await;
+    assert_eq!(waits, 0, "no waiting row at the step's new node");
+    let kept = InstanceSnapshot::read(&row.unwrap()).unwrap();
+    assert_eq!(
+        kept.variables(),
+        InstanceSnapshot::read(&next.snapshot).unwrap().variables()
+    );
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_step_whose_claim_was_taken_writes_nothing() {
+    for advanced in [false, true] {
+        let pool = fresh_pool().await;
+        let instance_id = parked_and_admitted(&pool).await;
+        let instances = PgInstanceStore::new(pool.clone());
+        let (_, read_at) = instances
+            .load_read_at(&dep_a(), instance_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let other = claimed_step(&pool, step(instance_id), "host-b").await;
+        if advanced {
+            let other = StepWrite {
+                aliases: vec![],
+                outbox: vec![],
+                ..other
+            };
+            commit_step(&pool, &other).await.unwrap();
+        }
+        let footprint = cancel_footprint(&pool, instance_id).await;
+        let counts = table_counts(&pool).await;
+
+        let late = StepWrite {
+            instance_row: stored_row("host-a", Some(read_at)),
+            ..later_step(instance_id)
+        };
+        let err = commit_step(&pool, &late).await.unwrap_err();
+        let PersistenceError::ClaimLost { holder, .. } = &err else {
+            panic!("advanced={advanced}: got {err}");
+        };
+        assert_eq!(holder.as_deref(), (!advanced).then_some("host-b"));
+        assert_eq!(cancel_footprint(&pool, instance_id).await, footprint);
+        assert_eq!(table_counts(&pool).await, counts);
+        assert!(matches!(late_record(&pool).await, InboxSeenState::Absent));
+    }
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_step_whose_claim_nobody_took_commits() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let instances = PgInstanceStore::new(pool.clone());
+    let (_, read_at) = instances
+        .load_read_at(&dep_a(), instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let next = claimed_step(&pool, later_step(instance_id), "host-a").await;
+    assert_eq!(
+        instances
+            .sweep_stuck(&dep_a(), std::time::Duration::ZERO)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let err = commit_step(&pool, &next).await.unwrap_err();
+    assert!(
+        matches!(err, PersistenceError::ClaimLost { .. }),
+        "with no read_at only the claim counts: {err}"
+    );
+    let next = StepWrite {
+        instance_row: stored_row("host-a", Some(read_at)),
+        ..next
+    };
+    commit_step(&pool, &next).await.unwrap();
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_stored_step_releases_its_claim() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let next = claimed_step(&pool, later_step(instance_id), "host-a").await;
+
+    let mut tx = begin_deployment_tx(&pool, &dep_a()).await.unwrap();
+    write_step_in(&mut tx, &next).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        claim_owner_of(&pool, instance_id).await.as_deref(),
+        Some("host-a")
+    );
+
+    commit_step(&pool, &next).await.unwrap();
+    assert_eq!(claim_owner_of(&pool, instance_id).await, None);
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_first_park_never_overwrites_a_row() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let again = StepWrite {
+        instance_row: StepInstanceRow::New,
+        ..later_step(instance_id)
+    };
+
+    for terminal in [false, true] {
+        if terminal {
+            commit_instance_cancel(&pool, &dep_a(), instance_id, true)
+                .await
+                .unwrap();
+        }
+        let footprint = cancel_footprint(&pool, instance_id).await;
+        let counts = table_counts(&pool).await;
+        let err = commit_step(&pool, &again).await.unwrap_err();
+        if terminal {
+            assert!(
+                matches!(err, PersistenceError::InstanceEnded { .. }),
+                "got: {err}"
+            );
+        } else {
+            assert!(
+                matches!(err, PersistenceError::ClaimLost { .. }),
+                "got: {err}"
+            );
+        }
+        assert_eq!(cancel_footprint(&pool, instance_id).await, footprint);
+        assert_eq!(table_counts(&pool).await, counts);
+    }
+}
+
+/// Keeps the transaction id a step hands its gate, and fails the commit when told to.
+struct RecordingGate {
+    xid: std::sync::Mutex<Option<String>>,
+    fail: bool,
+}
+
+impl CommitGate for RecordingGate {
+    fn step_written(&self, xid: &str) {
+        *self.xid.lock().unwrap() = Some(xid.to_owned());
+    }
+
+    fn before_commit<'a>(
+        &'a self,
+        _conn: &'a mut sqlx::PgConnection,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = sutra_persistence::Result<()>> + Send + 'a>,
+    > {
+        let fail = self.fail;
+        Box::pin(async move {
+            if fail {
+                return Err(PersistenceError::InvalidArgument("the gate".to_owned()));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_step_names_its_transaction_before_the_gate() {
+    let pool = fresh_pool().await;
+    for (fail, status) in [(true, "aborted"), (false, "committed")] {
+        let gate = RecordingGate {
+            xid: std::sync::Mutex::default(),
+            fail,
+        };
+        let step = StepWrite {
+            aliases: vec![],
+            ..step(Uuid::new_v4())
+        };
+        let outcome = commit_step_with_timers_retiring_gated(&pool, &step, &[], &[], &gate).await;
+        assert_eq!(outcome.is_err(), fail);
+        let xid = gate
+            .xid
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the id was handed over");
+        let seen: String = sqlx::query_scalar("SELECT pg_xact_status($1::xid8)::text")
+            .bind(&xid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(seen, status);
+    }
+}
+
+/// Records what it was shown, sees the cancel's own writes, and then answers as told.
+struct CancelProbe {
+    refuse: bool,
+    seen: std::sync::Mutex<Vec<(CancelledInstance, i64)>>,
+}
+
+impl CancelGate for CancelProbe {
+    fn before_commit<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        cancelled: &'a CancelledInstance,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), PersistenceError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM waiting_event WHERE instance_id = $1 AND status = 'WAITING'",
+            )
+            .bind(cancelled.instance_id)
+            .fetch_one(conn)
+            .await
+            .expect("read inside the cancel's transaction");
+            self.seen.lock().unwrap().push((cancelled.clone(), waiting));
+            if self.refuse {
+                return Err(PersistenceError::InvalidArgument("refused".to_owned()));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_cancel_gate_sees_the_previous_status_and_can_stop_it() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let before = cancel_footprint(&pool, instance_id).await;
+    let parked = InstanceSnapshot::peek(before.3.as_deref().unwrap()).unwrap();
+    let deployments = [dep_b(), dep_a()];
+    let probe = |refuse| CancelProbe {
+        refuse,
+        seen: Default::default(),
+    };
+
+    let refusing = probe(true);
+    let err = cancel_instance_gated_in(&pool, &deployments, instance_id, true, &refusing)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, PersistenceError::InvalidArgument(_)),
+        "got: {err}"
+    );
+    assert_eq!(
+        cancel_footprint(&pool, instance_id).await,
+        before,
+        "the instance is as it was"
+    );
+    let expected = CancelledInstance {
+        deployment: dep_a(),
+        instance_id,
+        process_id: "loan".to_owned(),
+        previous_status: parked.status,
+        audit_seq: parked.audit_seq,
+        retained: true,
+    };
+    assert_eq!(*refusing.seen.lock().unwrap(), vec![(expected.clone(), 0)]);
+
+    let passing = probe(false);
+    let cancelled = cancel_instance_gated_in(&pool, &deployments, instance_id, true, &passing)
+        .await
+        .unwrap();
+    assert_eq!(
+        cancelled,
+        (
+            Some(dep_a()),
+            InstanceCancelOutcome::Cancelled { retained: true }
+        )
+    );
+    assert_eq!(*passing.seen.lock().unwrap(), vec![(expected, 0)]);
+
+    // Nothing left to cancel, and no such instance: the gate is not asked.
+    for id in [instance_id, Uuid::new_v4()] {
+        cancel_instance_gated_in(&pool, &deployments, id, true, &passing)
+            .await
+            .unwrap();
+    }
+    assert_eq!(passing.seen.lock().unwrap().len(), 1);
 }

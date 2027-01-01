@@ -34,9 +34,15 @@ pub mod codes {
     /// The column's type cannot hold the declared field's value space (`VARCHAR(10)` for a
     /// `maxLength = 35` field, an integer column for a fractional decimal), or its nullability
     /// contradicts the declaration (a `NOT NULL` column with no `DEFAULT` for an optional
-    /// field, or one an `ALTER` adds that existing rows cannot satisfy).
+    /// field, or one an `ALTER` adds that existing rows cannot satisfy). A `NOT NULL` column
+    /// that has a `DEFAULT` under an optional field is `COLUMN_NOT_NULLABLE`.
     pub const CONFIG_DATASTORE_COLUMN_TYPE_MISMATCH: &str =
         "SUTRA.CONFIG.DATASTORE.COLUMN_TYPE_MISMATCH";
+    /// A projected column is `NOT NULL` with a `DEFAULT` while its declared field is optional.
+    /// A write binds every column, so an absent value is written as NULL and the default never
+    /// applies.
+    pub const CONFIG_DATASTORE_COLUMN_NOT_NULLABLE: &str =
+        "SUTRA.CONFIG.DATASTORE.COLUMN_NOT_NULLABLE";
     /// The projected table's key is not a key over the projected columns — it declares none at
     /// all, or a key column the projection never writes / may leave absent.
     pub const CONFIG_DATASTORE_KEY_MISMATCH: &str = "SUTRA.CONFIG.DATASTORE.KEY_MISMATCH";
@@ -80,7 +86,7 @@ pub mod codes {
     pub const CONFIG_CORRELATION_PROCESS_UNKNOWN: &str = "SUTRA.CONFIG.CORRELATION.PROCESS_UNKNOWN";
     /// A coverage route's `segments[p]` lists a flow id that is not a `<bpmn:sequenceFlow>` of
     /// process `p`, or the sub-path is not contiguous within `p` (reuses the intra-process
-    /// contiguity relation `sutra_bpmn::model::flows_contiguous`).
+    /// contiguity relation `sutra_bpmn::ProcessDefinition::flow_follows`).
     pub const CONFIG_CORRELATION_FLOW_UNKNOWN: &str = "SUTRA.CONFIG.CORRELATION.FLOW_UNKNOWN";
     /// A `links` hop does not resolve to a channel link: its from-node emits nothing
     /// (`<q:send>`/`<q:reply>`), its to-node consumes nothing (a start-event `<q:source>` spawn or

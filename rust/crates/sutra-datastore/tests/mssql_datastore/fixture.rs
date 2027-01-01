@@ -407,3 +407,25 @@ pub fn message_store(db: &str) -> MssqlDataStore {
     )
     .expect("store builds")
 }
+
+/// The sessions open on database `db`.
+pub async fn sessions(db: &str) -> i32 {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", container_port()))
+        .await
+        .expect("tcp connect");
+    let mut client = tiberius::Client::connect(base_config("master"), tcp.compat_write())
+        .await
+        .expect("master connect");
+    let row = client
+        .simple_query(format!(
+            "SELECT COUNT(*) FROM sys.dm_exec_sessions \
+             WHERE is_user_process = 1 AND database_id = DB_ID('{db}')"
+        ))
+        .await
+        .expect("sessions")
+        .into_row()
+        .await
+        .expect("sessions row")
+        .expect("one row");
+    row.get(0).expect("a count")
+}

@@ -735,10 +735,13 @@ async fn run_session(
                     code = codes::INBOUND_AUTH_REJECTED,
                     "amqp channel rejected a delivery — credential did not match expected"
                 );
-                DeliveryDropRecord::of(&inbound).audit(&Diagnostic::error(
-                    codes::INBOUND_AUTH_REJECTED,
-                    "the credential did not match the expected key",
-                ));
+                DeliveryDropRecord::of(&inbound).audit(
+                    &intake.transport_audit(),
+                    &Diagnostic::error(
+                        codes::INBOUND_AUTH_REJECTED,
+                        "the credential did not match the expected key",
+                    ),
+                );
                 if let Err(end) =
                     settle(config, &broker.receiver, &delivery, AckDecision::Ack).await
                 {

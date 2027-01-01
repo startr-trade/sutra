@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  An instance with two named audit points, correlated by the <q:alias> orderRef:
+    startEvent (JSON on `point-start`: { ref, holder })
+    then Accept : manual task, point `points.request.accepted`, recorded when it is passed
+    then Wait   : receive task on `point-status`: { ref }, point `points.status.received`,
+                  recorded when the wait ends, over the message that arrived
+    then Done
+  No variable is declared sensitive, so the field `message` holds the message's own text.
+-->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:q="urn:sutra:q:1.0"
+                  id="Definitions_audited_points"
+                  targetNamespace="urn:sutra:module:points:1.0.0">
+  <bpmn:process id="audited-points" name="Audited with named points" isExecutable="true">
+    <bpmn:extensionElements>
+      <q:audit events="points" capture="metadata"/>
+    </bpmn:extensionElements>
+    <bpmn:startEvent id="Start">
+      <bpmn:extensionElements>
+        <q:source channel="point-start"/>
+        <q:alias name="orderRef" expression="payload.ref" unique="true" onConflict="correlate"/>
+      </bpmn:extensionElements>
+      <bpmn:outgoing>F1</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="F1" sourceRef="Start" targetRef="Accept"/>
+    <bpmn:manualTask id="Accept" name="Accept the request">
+      <bpmn:extensionElements>
+        <q:audit point="points.request.accepted" key="payload.ref + &quot;|accepted&quot;">
+          <q:field name="orderRef" expression="payload.ref"/>
+          <q:field name="round" expression="1"/>
+          <q:field name="message" expression="event.body"/>
+        </q:audit>
+      </bpmn:extensionElements>
+      <bpmn:incoming>F1</bpmn:incoming>
+      <bpmn:outgoing>F2</bpmn:outgoing>
+    </bpmn:manualTask>
+    <bpmn:sequenceFlow id="F2" sourceRef="Accept" targetRef="Wait"/>
+    <bpmn:receiveTask id="Wait" name="Wait for a status">
+      <bpmn:extensionElements>
+        <q:source channel="point-status" name="status"/>
+        <q:audit point="points.status.received" key="status.ref + &quot;|status&quot;">
+          <q:field name="orderRef" expression="status.ref"/>
+          <q:field name="round" expression="2"/>
+          <q:field name="message" expression="event.body"/>
+        </q:audit>
+      </bpmn:extensionElements>
+      <bpmn:incoming>F2</bpmn:incoming>
+      <bpmn:outgoing>F3</bpmn:outgoing>
+    </bpmn:receiveTask>
+    <bpmn:sequenceFlow id="F3" sourceRef="Wait" targetRef="Done"/>
+    <bpmn:endEvent id="Done" name="Status received"><bpmn:incoming>F3</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+</bpmn:definitions>

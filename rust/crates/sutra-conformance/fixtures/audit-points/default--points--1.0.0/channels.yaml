@@ -1,0 +1,27 @@
+# Channels for the named-audit-points conformance tests.
+#
+#   POST /channels/audited/points          point-start    { ref, holder }   starts the process
+#   POST /channels/audited/points/status   point-status   { ref }           answers its receive task
+
+channels:
+  - name: point-start
+    transport: http
+    bind: "POST /channels/audited/points"
+    codec: json
+    cloudevents-mode: none
+    auth:
+      scheme: apikey
+      apikey:
+        value: env:AUDITED_API_KEY
+        header: X-Api-Key
+
+  - name: point-status
+    transport: http
+    bind: "POST /channels/audited/points/status"
+    codec: json
+    cloudevents-mode: none
+    auth:
+      scheme: apikey
+      apikey:
+        value: env:AUDITED_API_KEY
+        header: X-Api-Key

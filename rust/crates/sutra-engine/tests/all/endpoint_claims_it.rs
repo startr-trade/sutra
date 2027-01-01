@@ -234,6 +234,7 @@ async fn two_packages_on_one_queue_are_refused_and_the_first_keeps_consuming() {
     let port = rabbit_port();
     let queue = format!("claims-{}", std::process::id());
     declare_queue(port, &queue).await;
+    // Read through a reference in the package; every test sets the same value.
     std::env::set_var("E3_RABBIT_USER", "guest");
     std::env::set_var("E3_RABBIT_PASSWORD", "guest");
     let on_queue = format!(
@@ -680,10 +681,6 @@ async fn without_a_database_a_restart_with_a_refused_file_deploys_neither() {
 #[ignore = "docker"]
 async fn a_folder_restart_with_a_refused_file_keeps_the_holder_on_every_replica() {
     let (_pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let first = package(&http_package("first", "ping", "/shared/ping", "first"));
     let second = package(&http_package("second", "pong", "/shared/ping", "second"));
     let dir = temp_root("claims-dir");
@@ -770,10 +767,6 @@ async fn an_older_file_that_sorts_later_does_not_take_the_route_at_boot() {
 #[ignore = "docker"]
 async fn a_parked_old_version_in_a_folder_still_resumes_after_a_restart() {
     let (_pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let (sink, capture) = capture_server().await;
     let v1 = package(&versioned_hold_package("t1", "app", "1.0.0", sink));
     let v2 = package(&versioned_hold_package("t1", "app", "2.0.0", sink));
@@ -1587,10 +1580,6 @@ async fn holder_owner_of(pool: &sqlx::PgPool, identity: &str) -> Option<String> 
 #[ignore = "docker"]
 async fn a_pod_with_a_damaged_copy_of_the_holders_file_leaves_it_the_endpoint() {
     let (pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let first = package(&http_package("first", "ping", "/shared/ping", "first"));
     let second = package(&http_package("second", "pong", "/shared/ping", "second"));
 
@@ -1645,10 +1634,6 @@ async fn a_pod_with_a_damaged_copy_of_the_holders_file_leaves_it_the_endpoint() 
 #[ignore = "docker"]
 async fn a_pod_missing_the_holders_secret_leaves_it_the_endpoint() {
     let (pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let secret = "E3_HOLDER_POD_SECRET";
     std::env::set_var(secret, API_KEY);
     let root = http_package("first", "ping", "/shared/ping", "first");
@@ -1770,10 +1755,6 @@ fn timer_package(module: &str, path: &str, duration: &str, sink: SocketAddr) -> 
 #[ignore = "docker"]
 async fn a_refused_archive_that_used_to_serve_still_resumes_after_a_restart() {
     let (pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let (sink, capture) = capture_server().await;
     let served = package(&timer_package("served", "/shared/timed", "PT4S", sink));
     let rival = package(&http_package("rival", "pong", "/shared/timed", "rival"));
@@ -2241,10 +2222,6 @@ async fn a_group_shared_at_boot_keeps_running_and_a_new_claimant_is_refused() {
 #[ignore = "docker"]
 async fn a_shared_group_survives_a_folder_restart_and_the_refused_stays_refused() {
     let (_pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let (sink, _capture) = capture_server().await;
     let dir = temp_root("claims-dir");
     place_archive(&dir, "a.sutra", &grouped("one", sink));
@@ -2321,10 +2298,6 @@ async fn rows_sharing_a_group_stay_active_and_a_new_deploy_is_refused() {
 #[ignore = "docker"]
 async fn an_identity_or_label_the_record_cannot_hold_fails_only_that_archive() {
     let (_pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let long_path = format!("/{}", "x".repeat(3000));
     let long_label = "m".repeat(1100);
     let dir = temp_root("claims-dir");
@@ -2370,10 +2343,6 @@ async fn an_identity_or_label_the_record_cannot_hold_fails_only_that_archive() {
 #[ignore = "docker"]
 async fn a_second_content_of_a_version_on_a_topic_leaves_the_first_serving_after_a_restart() {
     let (_pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let (sink, _capture) = capture_server().await;
     let yaml = format!("{DAPR_ON_TOPIC}    codec: json\n");
     let first = package(&inbound_package("app", "in", &yaml, sink));
@@ -2606,10 +2575,6 @@ async fn a_stored_row_with_an_unrecognised_dedup_key_boots_serves_and_resumes() 
 #[ignore = "docker"]
 async fn a_folder_file_with_an_unrecognised_dedup_key_boots_serves_and_resumes() {
     let (_pool, url) = fresh_db().await;
-    std::env::set_var(
-        "SUTRA_DB_MIGRATIONS",
-        crate::outbox_e2e::shipped_migration_roots_env(),
-    );
     let (sink, capture) = capture_server().await;
     let older = sealed_with_unrecognised_dedup_key(
         &package(&timer_package("older", "/older/timed", "PT3S", sink)),

@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use sutra_persistence::stores::{InboxSeenState, InboxStore, PgInboxStore, PgInflightChainStore};
+use sutra_persistence::stores::{
+    InboxSeenState, InboxStore, LeaseStore, PgInboxStore, PgInflightChainStore, PgLeaseStore,
+};
 use sutra_persistence::PersistenceError;
 use uuid::Uuid;
 
@@ -66,6 +68,49 @@ async fn the_sweep_releases_a_dead_holders_dedup_rows_and_keeps_a_live_one() {
         .await
         .unwrap();
     assert_eq!(released, 1);
+    assert_eq!(markers(&pool).await, 0);
+}
+
+/// A holder that says in the database that it runs is not a dead process of the host, however
+/// alike the two holders' names are.
+#[ignore = "docker"]
+#[tokio::test]
+async fn the_sweep_keeps_the_marker_of_a_running_engine_of_the_same_host() {
+    let pool = fresh_pool().await;
+    let inbox = PgInboxStore::new(pool.clone());
+    let store = PgInflightChainStore::new(pool.clone());
+    let leases = PgLeaseStore::new(pool.clone());
+    let (first, second) = ("host-1-111-aaaa", "host-1-222-bbbb");
+    for holder in [first, second] {
+        let lease = format!("engine:{holder}");
+        leases
+            .try_acquire(&lease, holder, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .expect("the engine's own lease");
+    }
+    assert!(inbox.record_seen(&dep_a(), "in", "evt-1").await.unwrap());
+    let keys = [("in".to_string(), "evt-1".to_string())];
+    store
+        .begin(&dep_a(), Uuid::new_v4(), &keys, first)
+        .await
+        .unwrap();
+
+    let dep = dep_a();
+    let sweep = || store.sweep(&dep, "host-1", second, Duration::from_secs(900));
+    assert_eq!(sweep().await.unwrap(), 0, "the first engine runs");
+    assert!(!inbox.record_seen(&dep_a(), "in", "evt-1").await.unwrap());
+
+    sqlx::query("UPDATE lease SET expires_at = now() - interval '1 second' WHERE holder = $1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep().await.unwrap(),
+        1,
+        "the first engine's lease ran out"
+    );
     assert_eq!(markers(&pool).await, 0);
 }
 

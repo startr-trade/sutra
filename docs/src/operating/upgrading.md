@@ -6,7 +6,7 @@ engine is replaced.
 
 | Moving to | Read | In short |
 |---|---|---|
-| 0.9 | [Upgrading to 0.9](upgrading-0-9.md) | A process is audited only when it declares `<q:audit>`; audit is kept in a store of its own, with its own migrations. |
+| 0.9 | [Upgrading to 0.9](upgrading-0-9.md) | A process is audited only when it declares `<q:audit>`; audit is kept in a store of its own, with its own migrations. 0.9.4 changes how some flows run and has steps of its own. |
 | 0.8 | [Upgrading to 0.8.0](upgrading-0-8-0.md) | Backward compatible. The first engine image since 0.6.25, so it also brings what 0.7.0 added. |
 | 0.7 | [Upgrading to 0.7.0](upgrading-0-7-0.md) | Backward compatible. 0.7.0 published its CLI and crates but no engine image. |
 | a later 0.6 | [Upgrading within 0.6](upgrading-0-6.md) | Per-release checks from 0.6.7 to 0.6.25. |

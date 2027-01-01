@@ -4,9 +4,16 @@
 //! capitalised words (the name-collision defect the earlier catalog once hit). Name resolution of
 //! those paths to concrete pages happens later, in [`crate::resolve`].
 
-use syn::{ImplItem, Item, UseTree};
+use std::collections::BTreeMap;
 
-use crate::model::{Item as ModelItem, ItemKind, Method, ModDecl, TraitImpl, UseLeaf};
+use syn::punctuated::Punctuated;
+use syn::visit::Visit;
+use syn::{Expr, ImplItem, Item, UseTree};
+
+use crate::model::{
+    DeclaredRedactor, DeclaredRedactorClass, Item as ModelItem, ItemKind, Method, ModDecl,
+    TraitImpl, UseLeaf,
+};
 use crate::util::{doc_first_paragraph, tidy_tokens, vis_str};
 
 /// Everything the renderer/resolver needs from a single `*.rs` file.
@@ -18,6 +25,7 @@ pub struct Parsed {
     pub trait_impls: Vec<TraitImpl>,
     pub uses: Vec<UseLeaf>,
     pub child_mods: Vec<ModDecl>,
+    pub redactors: Vec<DeclaredRedactor>,
 }
 
 /// Parse `src` (a whole file's text). A syntactically-invalid file yields an empty [`Parsed`]
@@ -33,6 +41,8 @@ pub fn parse_file(src: &str) -> Parsed {
     };
     collect(&file.items, "", &[], &mut out);
     out.child_mods = collect_mod_decls(&file.items);
+    collect_redactors(&file.items, &mut out.redactors);
+    out.redactors.sort_by(|a, b| a.type_name.cmp(&b.type_name));
 
     out.items.sort_by_key(|i| (i.kind, i.name.to_lowercase()));
     out.methods.sort_by(|a, b| {
@@ -164,6 +174,137 @@ fn collect(items: &[Item], prefix: &str, mod_stack: &[String], out: &mut Parsed)
     }
 }
 
+/// Every `impl ContentRedactor for Type` among `items`, inline modules included.
+fn collect_redactors(items: &[Item], out: &mut Vec<DeclaredRedactor>) {
+    // The text constants of this scope, so a class that names one shows its value.
+    let constants: BTreeMap<String, String> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) => Some((c.ident.to_string(), literal(&c.expr, &BTreeMap::new())?)),
+            _ => None,
+        })
+        .collect();
+    for item in items {
+        match item {
+            Item::Mod(m) if !is_cfg_test(&m.attrs) => {
+                if let Some((_, inner)) = &m.content {
+                    collect_redactors(inner, out);
+                }
+            }
+            Item::Impl(im)
+                if im.trait_.as_ref().is_some_and(|(_, path, _)| {
+                    path.segments
+                        .last()
+                        .is_some_and(|s| s.ident == "ContentRedactor")
+                }) =>
+            {
+                let mut visitor = ClassLiterals {
+                    constants: &constants,
+                    classes: Vec::new(),
+                };
+                for member in &im.items {
+                    if let ImplItem::Fn(f) = member {
+                        if f.sig.ident == "classes" {
+                            visitor.visit_block(&f.block);
+                        }
+                    }
+                }
+                out.push(DeclaredRedactor {
+                    type_name: short_type(&tidy_tokens(&im.self_ty)),
+                    classes: visitor.classes,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Gathers the `RedactionClass { .. }` expressions of a `classes()` body.
+struct ClassLiterals<'a> {
+    constants: &'a BTreeMap<String, String>,
+    classes: Vec<DeclaredRedactorClass>,
+}
+
+impl<'ast> Visit<'ast> for ClassLiterals<'_> {
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        if node
+            .path
+            .segments
+            .last()
+            .is_none_or(|s| s.ident != "RedactionClass")
+        {
+            syn::visit::visit_expr_struct(self, node);
+            return;
+        }
+        let field = |name: &str| {
+            node.fields
+                .iter()
+                .find(|f| matches!(&f.member, syn::Member::Named(ident) if ident == name))
+                .map(|f| &f.expr)
+        };
+        let shown = |name: &str| {
+            field(name)
+                .map(|e| literal(e, self.constants).unwrap_or_else(|| tidy_tokens(e)))
+                .unwrap_or_default()
+        };
+        self.classes.push(DeclaredRedactorClass {
+            code: shown("code"),
+            description: shown("description"),
+            paths: field("paths").and_then(|e| literal_list(e, self.constants)),
+        });
+    }
+
+    /// `vec![..]` holds its elements as raw tokens.
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Ok(elements) =
+            node.parse_body_with(Punctuated::<Expr, syn::Token![,]>::parse_terminated)
+        {
+            for element in &elements {
+                self.visit_expr(element);
+            }
+        }
+    }
+}
+
+/// The text an expression is written as: a string literal, a named constant, or either behind a
+/// conversion (`.into()`, `Cow::Borrowed(..)`).
+fn literal(expr: &Expr, constants: &BTreeMap<String, String>) -> Option<String> {
+    match expr {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => Some(text.value()),
+        Expr::Reference(r) => literal(&r.expr, constants),
+        Expr::MethodCall(call)
+            if ["into", "to_string", "to_owned"]
+                .iter()
+                .any(|m| call.method == m) =>
+        {
+            literal(&call.receiver, constants)
+        }
+        Expr::Call(call) if call.args.len() == 1 => literal(&call.args[0], constants),
+        Expr::Path(path) => constants
+            .get(&path.path.segments.last()?.ident.to_string())
+            .cloned(),
+        _ => None,
+    }
+}
+
+/// The elements of a written-out list (`vec![..]`, `Vec::new()`); `None` when it is computed.
+fn literal_list(expr: &Expr, constants: &BTreeMap<String, String>) -> Option<Vec<String>> {
+    match expr {
+        Expr::Macro(m) if m.mac.path.is_ident("vec") => m
+            .mac
+            .parse_body_with(Punctuated::<Expr, syn::Token![,]>::parse_terminated)
+            .ok()?
+            .iter()
+            .map(|e| literal(e, constants))
+            .collect(),
+        Expr::Call(call) if call.args.is_empty() => Some(Vec::new()),
+        _ => None,
+    }
+}
+
 /// Harvest methods + the `impl Trait for Type` relationship from one `impl` block.
 fn collect_impl(im: &syn::ItemImpl, out: &mut Parsed) {
     let ty = tidy_tokens(&im.self_ty);
@@ -258,4 +399,63 @@ fn collect_mod_decls(items: &[Item]) -> Vec<ModDecl> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_redactors_literal_classes_are_read() {
+        let parsed = parse_file(
+            r#"
+            pub const CODE: &str = "SUTRA.REDACT.SAMPLE";
+            impl ContentRedactor for Written {
+                fn classes(&self) -> Vec<RedactionClass> {
+                    vec![
+                        RedactionClass {
+                            code: CODE.into(),
+                            description: "Named values.".into(),
+                            paths: vec!["/a".to_string(), "/b/*".into()],
+                        },
+                        RedactionClass {
+                            code: Cow::Borrowed("SUTRA.REDACT.OTHER"),
+                            description: "By content.".into(),
+                            paths: Vec::new(),
+                        },
+                    ]
+                }
+            }
+            impl sutra_redactor_spi::ContentRedactor for Computed {
+                fn classes(&self) -> Vec<RedactionClass> {
+                    let paths = self.paths();
+                    vec![RedactionClass { code: CODE.into(), description: "x".into(), paths }]
+                }
+            }
+            impl ContentRedactor for Silent {}
+            #[cfg(test)]
+            mod tests {
+                impl ContentRedactor for Stub {}
+            }
+            "#,
+        );
+        let names: Vec<&str> = parsed
+            .redactors
+            .iter()
+            .map(|r| r.type_name.as_str())
+            .collect();
+        assert_eq!(names, ["Computed", "Silent", "Written"]);
+        assert_eq!(parsed.redactors[0].classes[0].paths, None);
+        assert!(parsed.redactors[1].classes.is_empty());
+        let written = &parsed.redactors[2].classes;
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0].code, "SUTRA.REDACT.SAMPLE");
+        assert_eq!(written[0].description, "Named values.");
+        assert_eq!(
+            written[0].paths,
+            Some(vec!["/a".to_string(), "/b/*".to_string()])
+        );
+        assert_eq!(written[1].code, "SUTRA.REDACT.OTHER");
+        assert_eq!(written[1].paths, Some(Vec::new()));
+    }
 }

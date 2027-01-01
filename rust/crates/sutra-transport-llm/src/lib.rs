@@ -29,19 +29,27 @@
 //! completes it later and delivers the answer the same way.
 //!
 //! CHANNELS FOR OTHER TRANSPORTS. Every live `mode: call` channel is also published to the
-//! provider SPI's channel registry ([`sutra_llm_spi::llm_channels`], see [`handle`]), so a
-//! transport that needs a model for its own media plane (live transcription, per-segment video
-//! analysis) names an `llm` channel of its deployment and is served by the same routing.
+//! channel registry of its engine, the [`LlmChannelRegistry`] part of the engine's scope (see
+//! [`handle`]), so a transport that needs a model for its own media plane (live transcription,
+//! per-segment video analysis) names an `llm` channel of its deployment and is served by the
+//! same routing. [`sutra_llm_spi::llm_channels`] holds the set of the engine that changed its
+//! channels last.
+//!
+//! ONE ENGINE, ONE SET. The channel table, the callback channels, the job store and the object
+//! stores media references are read from belong to an engine: a process with several engines
+//! keeps them apart through each engine's scope.
 //!
 //! Providers come from the provider SPI (`sutra-llm-spi`); this crate names none. No
 //! prompt or answer text is written to spans, logs or diagnostics.
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sutra_channels::http::EngineHandle;
 use sutra_channels::{ChannelDefinition, Diagnostic, MessageSink, SinkRegistry};
+use sutra_llm_spi::LlmChannelRegistry;
+use sutra_objectstore::ObjectStores;
 use sutra_transport_spi::{
     EnvRefResolver, InlineCallerFactory, ReplySinkFactory, TransportChannels, TransportFactory,
 };
@@ -70,7 +78,7 @@ pub use handle::{channel_handles, publish_channels, RoutedChannelHandle};
 pub use inline::LlmInlineCaller;
 pub use job_store::{JobClaim, JobStoreSlot, LlmJobRow, LlmJobStore, NewLlmJob};
 pub use jobs::{JobOutcome, JobRunner, PollerHandle, DEFAULT_POLLER_TICK};
-pub use media::{resolve_media, MediaFailure};
+pub use media::{resolve_media, resolve_media_from, MediaFailure};
 pub use request::{
     echo_without_media, parse_destination, parse_request_body, CallRequest, MediaReference,
     MediaSlot,
@@ -84,13 +92,17 @@ pub use sink::{
 /// The `transport:` value and URI scheme.
 pub const TRANSPORT: &str = "llm";
 
-/// The process-wide table: written by [`spawn`] and [`LlmTransport::rewire`], read by the
-/// sink the engine builds through the [`ReplySinkFactory`].
-static TABLE: LazyLock<Arc<ChannelTable>> = LazyLock::new(|| Arc::new(ChannelTable::new()));
-/// The process-wide callback channels, served by [`LlmTransport::inbound_router`].
-static CALLBACKS: LazyLock<Arc<CallbackTable>> = LazyLock::new(|| Arc::new(CallbackTable::new()));
-/// The job store the sink records submissions in; set by [`spawn`] when a pool is given.
-static JOBS: LazyLock<Arc<JobStoreSlot>> = LazyLock::new(|| Arc::new(JobStoreSlot::new()));
+/// What one engine's `llm` channels are served from, kept in the engine's scope.
+#[derive(Default)]
+struct LlmParts {
+    /// Written by [`spawn`] and [`LlmTransport::rewire`], read by the reply sink and the
+    /// inline caller, which may take it before it is filled.
+    table: Arc<ChannelTable>,
+    /// The callback channels, served by [`LlmTransport::inbound_router`].
+    callbacks: Arc<CallbackTable>,
+    /// The job store the sink records submissions in; set by [`spawn`] when a pool is given.
+    jobs: Arc<JobStoreSlot>,
+}
 
 /// Persistence for `llm.mode: job`: the runner settling jobs and, once started, its poller.
 pub struct JobSupport {
@@ -132,6 +144,8 @@ pub struct LlmTransport {
     jobs: Option<JobSupport>,
     /// Whether each installed set is published to the process-wide channel registry.
     publish: bool,
+    /// A registry each installed set is published to as well.
+    registry: Option<Arc<LlmChannelRegistry>>,
 }
 
 /// `mode: job` channels are refused without persistence.
@@ -188,6 +202,7 @@ impl LlmTransport {
             resolver,
             jobs,
             publish: false,
+            registry: None,
         };
         let mut failures = transport.install(definitions);
         if !failures.is_empty() {
@@ -207,7 +222,18 @@ impl LlmTransport {
         if self.publish {
             sutra_llm_spi::llm_channels().swap(channel_handles(&self.table));
         }
+        if let Some(registry) = &self.registry {
+            registry.swap(channel_handles(&self.table));
+        }
         parsed.failures
+    }
+
+    /// Publish the installed set, and every set a rewire installs, to `registry`: the one of
+    /// the engine these channels belong to.
+    pub fn publishing_to(mut self, registry: Arc<LlmChannelRegistry>) -> LlmTransport {
+        registry.swap(channel_handles(&self.table));
+        self.registry = Some(registry);
+        self
     }
 
     /// Publish the installed set, and every set a rewire installs, to the process-wide channel
@@ -291,22 +317,25 @@ fn spawn(
     resolver: EnvRefResolver,
     handle: tokio::runtime::Handle,
 ) -> Result<Arc<dyn TransportChannels>, Diagnostic> {
+    let parts = engine.scope().part::<LlmParts>();
+    let registry = engine.scope().part::<LlmChannelRegistry>();
     let store = pool.map(|pool| LlmJobStore::new(pool, replica_id()));
-    JOBS.set(store.clone());
+    parts.jobs.set(store.clone());
     let jobs = store.map(|store| {
         JobSupport::new(Arc::new(JobRunner::new(
-            TABLE.clone(),
+            parts.table.clone(),
             store,
             Arc::new(engine),
         )))
     });
     let transport = LlmTransport::build_with(
-        TABLE.clone(),
-        CALLBACKS.clone(),
+        parts.table.clone(),
+        parts.callbacks.clone(),
         definitions,
         resolver,
         jobs,
     )?
+    .publishing_to(registry)
     .publishing();
     if let Some(jobs) = &transport.jobs {
         jobs.start(&handle, DEFAULT_POLLER_TICK);
@@ -318,7 +347,13 @@ fn spawn(
 fn register_sink(_registry: &mut SinkRegistry) {}
 
 fn build_sink(engine: EngineHandle) -> Arc<dyn MessageSink> {
-    Arc::new(LlmSink::new(TABLE.clone(), Arc::new(engine)).with_jobs(JOBS.clone()))
+    let parts = engine.scope().part::<LlmParts>();
+    let stores = engine.scope().find_part::<ObjectStores>();
+    Arc::new(
+        LlmSink::new(parts.table.clone(), Arc::new(engine))
+            .with_jobs(parts.jobs.clone())
+            .with_object_stores(stores),
+    )
 }
 
 inventory::submit! {
@@ -337,8 +372,9 @@ inventory::submit! {
     }
 }
 
+/// A caller of no engine, over an empty table; [`LlmInlineCaller`] answers each engine's.
 fn build_inline() -> Arc<dyn sutra_channels::InlineCaller> {
-    Arc::new(LlmInlineCaller::new(TABLE.clone()))
+    Arc::new(LlmInlineCaller::new(Arc::default()))
 }
 
 inventory::submit! {
@@ -427,6 +463,7 @@ mod endpoint_claim_tests {
             resolver: resolve_nothing,
             jobs: None,
             publish: false,
+            registry: None,
         };
         assert!(transport.prepare_rewire(&bad).is_err());
         assert!(transport.prepare_rewire(&[]).is_ok());

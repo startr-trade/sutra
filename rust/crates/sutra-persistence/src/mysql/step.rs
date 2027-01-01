@@ -31,8 +31,9 @@ fn check_outbox_ownership(step: &StepWrite) -> Result<()> {
 
 /// Commits one logical step in a single transaction — or nothing.
 ///
-/// Write order inside the transaction: resolved waits → snapshot upsert → new wait rows →
-/// alias rows → outbox enqueues. Any failure (including a unique-live alias collision,
+/// Write order inside the transaction: instance row → resolved waits → new wait rows → alias
+/// rows → outbox enqueues. A step writes only while its instance's row is there and its owner
+/// holds the claim ([`crate::step::StepInstanceRow`]). Any failure (including a unique-live alias collision,
 /// surfaced as [`PersistenceError::AliasCollision`]) rolls the whole transaction back.
 pub async fn commit_step(pool: &sqlx::MySqlPool, step: &StepWrite) -> Result<()> {
     check_outbox_ownership(step)?;
@@ -47,6 +48,17 @@ pub async fn commit_step(pool: &sqlx::MySqlPool, step: &StepWrite) -> Result<()>
 /// atomicity by dropping the transaction before commit; production callers use
 /// [`commit_step`].
 pub async fn write_step_in(conn: &mut sqlx::MySqlConnection, step: &StepWrite) -> Result<()> {
+    // The instance row first: its conditions decide whether the step may be written at all, and
+    // its lock keeps a cancel or another replica off what the step writes next.
+    MySqlInstanceStore::write_step_snapshot_in(
+        conn,
+        &step.deployment,
+        step.instance_id,
+        &step.snapshot,
+        &step.instance_row,
+    )
+    .await?;
+
     for node_id in &step.resolved_waits {
         sqlx::query(
             "UPDATE waiting_event SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP(6) \
@@ -75,16 +87,6 @@ pub async fn write_step_in(conn: &mut sqlx::MySqlConnection, step: &StepWrite) -
         .await
         .map_err(PersistenceError::db("step withdraw call outbox"))?;
     }
-
-    MySqlInstanceStore::persist_in(
-        conn,
-        &step.deployment,
-        &crate::stores::InstanceState {
-            instance_id: step.instance_id,
-            serialised: step.snapshot.clone(),
-        },
-    )
-    .await?;
 
     for wait in &step.waits {
         // A node this same step resolved and re-parks is a NEW incarnation — reset its timer

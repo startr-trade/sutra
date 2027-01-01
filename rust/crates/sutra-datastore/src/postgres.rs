@@ -86,6 +86,12 @@ struct StoreInner {
 }
 
 impl PostgresDataStore {
+    /// Close the store's connections: every clone of this handle shares the pool, which gives no
+    /// connection afterwards. Waits for the connections that are out to come back.
+    pub async fn close(&self) {
+        self.inner.pool.close().await;
+    }
+
     /// Build a store from its declaration: resolve the env-indirected connection
     /// (`sql.url[-ref]` + credentials — fails closed when no connection is declared) and
     /// hold the migrations its first use applies — [`StoreMigrations::Recorded`] package scripts
@@ -315,6 +321,12 @@ pub struct PostgresCoverageStore {
 }
 
 impl PostgresCoverageStore {
+    /// Close the store's connections: every clone of this handle shares the pool, which gives no
+    /// connection afterwards. Waits for the connections that are out to come back.
+    pub async fn close(&self) {
+        self.inner.pool.close().await;
+    }
+
     /// Build the coverage store over the declared `coverage` store's own connection. Nothing
     /// connects here (the pool is lazy) and nothing migrates until first use.
     pub fn from_definition(def: &StoreDefinition) -> Result<PostgresCoverageStore, DataStoreError> {
@@ -1245,6 +1257,28 @@ impl PostgresDataStoreTx {
         Box::pin(tx_put_if_revision_owned(self, key, value, expected_rev))
     }
 
+    /// Marks a point to go back to inside this transaction. `level` is 1 or more, and a level
+    /// is set again only after it was left.
+    pub fn savepoint<'a>(&'a mut self, level: u32) -> SendFuture<'a, Result<(), DataStoreError>> {
+        Box::pin(tx_savepoint_owned(self, level))
+    }
+
+    /// Undoes everything since savepoint `level` and forgets it. The transaction stays usable.
+    pub fn rollback_to_savepoint<'a>(
+        &'a mut self,
+        level: u32,
+    ) -> SendFuture<'a, Result<(), DataStoreError>> {
+        Box::pin(tx_rollback_to_savepoint_owned(self, level))
+    }
+
+    /// Forgets savepoint `level` and keeps what followed it.
+    pub fn release_savepoint<'a>(
+        &'a mut self,
+        level: u32,
+    ) -> SendFuture<'a, Result<(), DataStoreError>> {
+        Box::pin(tx_release_savepoint_owned(self, level))
+    }
+
     /// Commits and releases the transaction.
     pub async fn commit(mut self) -> Result<(), DataStoreError> {
         let store = self.store.clone();
@@ -1314,6 +1348,48 @@ async fn tx_put_owned(
     value: Json,
 ) -> Result<(), DataStoreError> {
     tx_put(tx, &key, &value).await
+}
+
+async fn tx_savepoint_owned(
+    tx: &mut PostgresDataStoreTx,
+    level: u32,
+) -> Result<(), DataStoreError> {
+    scope_savepoint_stmt(tx, format!("SAVEPOINT sutra_scope_{level}"), level).await
+}
+
+async fn tx_rollback_to_savepoint_owned(
+    tx: &mut PostgresDataStoreTx,
+    level: u32,
+) -> Result<(), DataStoreError> {
+    // Going back to a savepoint leaves it set, so it is released after.
+    let undo = format!("ROLLBACK TO SAVEPOINT sutra_scope_{level}");
+    scope_savepoint_stmt(tx, undo, level).await?;
+    tx_release_savepoint_owned(tx, level).await
+}
+
+async fn tx_release_savepoint_owned(
+    tx: &mut PostgresDataStoreTx,
+    level: u32,
+) -> Result<(), DataStoreError> {
+    scope_savepoint_stmt(tx, format!("RELEASE SAVEPOINT sutra_scope_{level}"), level).await
+}
+
+/// Runs one statement that sets, undoes or releases a scope savepoint. The name carries only the
+/// level the caller counts, so no outside text reaches the statement. It differs from the
+/// `sutra_put` savepoint that one put uses inside a scope.
+async fn scope_savepoint_stmt(
+    tx: &mut PostgresDataStoreTx,
+    sql: String,
+    level: u32,
+) -> Result<(), DataStoreError> {
+    let store = tx.store.clone();
+    sqlx::query(&sql)
+        .execute(&mut **tx.conn()?)
+        .await
+        .map_err(|e| {
+            DataStoreError::with_source(format!("savepoint {level} failed for '{store}'"), e)
+        })?;
+    Ok(())
 }
 
 async fn tx_delete_owned(tx: &mut PostgresDataStoreTx, key: String) -> Result<(), DataStoreError> {

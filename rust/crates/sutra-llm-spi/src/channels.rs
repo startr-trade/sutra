@@ -6,11 +6,11 @@
 //! their fallback, `require:` capability filtering, key references, the concurrency limit, the
 //! call span) and make a second place where models are configured. It names an `llm` channel
 //! of its deployment instead, and calls it through an [`LlmChannelHandle`] looked up in the
-//! process-wide [`llm_channels`] registry.
+//! [`LlmChannelRegistry`] of its engine: the part of that type in the engine's scope.
 //!
-//! The `llm` transport fills the registry from its channel table whenever its channel set
-//! changes (at spawn and on every activation flip); the caller depends on this crate only, never
-//! on the `llm` transport. The media goes from the caller's transport to the provider directly —
+//! The `llm` transport fills each engine's registry from that engine's channel table whenever
+//! its channel set changes (at spawn and on every activation flip); the caller depends on this
+//! crate only, never on the `llm` transport. The media goes from the caller's transport to the provider directly —
 //! it never passes through a process.
 
 use std::collections::HashMap;
@@ -115,7 +115,9 @@ impl LlmChannelRegistry {
 
 static REGISTRY: LazyLock<LlmChannelRegistry> = LazyLock::new(LlmChannelRegistry::new);
 
-/// The process-wide registry the `llm` transport publishes its live channels to.
+/// The process-wide registry: the set of the engine that changed its channels last, kept for
+/// code that holds no engine. A transport takes its own engine's registry from the engine's
+/// scope.
 pub fn llm_channels() -> &'static LlmChannelRegistry {
     &REGISTRY
 }

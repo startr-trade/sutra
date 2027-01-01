@@ -1,0 +1,29 @@
+# Channels of the audit-points module, 1.0.0.
+#
+#   POST /channels/documents           document-submitted  { docId, pages, note }
+#   POST /channels/documents/review    review              { docId, decision, reviewer }
+#
+# The review answers the user task of the instance with the same docId.
+
+channels:
+  - name: document-submitted
+    transport: http
+    bind: "POST /channels/documents"
+    codec: json
+    cloudevents-mode: none
+    auth:
+      scheme: apikey
+      apikey:
+        value: env:AUDIT_POINTS_API_KEY
+        header: X-Api-Key
+
+  - name: review
+    transport: http
+    bind: "POST /channels/documents/review"
+    codec: json
+    cloudevents-mode: none
+    auth:
+      scheme: apikey
+      apikey:
+        value: env:AUDIT_POINTS_API_KEY
+        header: X-Api-Key

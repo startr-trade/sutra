@@ -34,18 +34,28 @@ pub const REDACTED_PLACEHOLDER: &str = "***REDACTED***";
 /// sites (audit snapshot, inspect projection — which prefer it) agree on the name.
 pub const REDACTION_COMPANION_SUFFIX: &str = ".redacted";
 
+/// Suffix of the list written beside a `.redacted` companion: `<name>.redactions` says which
+/// places the projection masks and why. It holds paths and reason codes, never a value.
+pub const REDACTION_LIST_SUFFIX: &str = ".redactions";
+
+/// Whether `name` is a variable the engine keeps about another one (a masked projection or its
+/// list). Every surface that lists variables skips these.
+pub fn is_companion_name(name: &str) -> bool {
+    name.ends_with(REDACTION_COMPANION_SUFFIX) || name.ends_with(REDACTION_LIST_SUFFIX)
+}
+
 pub use audit_plan::{AuditPlan, ElementAuditDisposition};
 pub use audit_points::{audit_point_rule, audit_point_rules_json, is_audit_point, AuditPointRule};
 pub use audit_source::{
     audit_edit_sites, scan_audit_sources, ProcessAuditEdits, ProcessAuditSource,
 };
-pub use error::SutraError;
+pub use error::{ClearText, SutraError};
 pub use loader::BpmnModelLoader;
 pub use model::{
     AuditDestinations, BpmnDataSpelling, BpmnImport, CoveragePath, DataMapping, DeclaredVariable,
-    FieldType, Node, PredicateAlways, PredicateUnavailable, ProcessAudit, ProcessDefinition,
-    ProcessModule, SequenceFlow, ShadowedBpmnVariable, SourcePredicate, StoreAggregateFunction,
-    StoreQuery, StoreQueryAggregate, StoreQueryMode, TimerExpressionSite,
+    EndThrow, FieldType, Node, PredicateAlways, PredicateUnavailable, ProcessAudit,
+    ProcessDefinition, ProcessModule, SequenceFlow, ShadowedBpmnVariable, SourcePredicate,
+    StoreAggregateFunction, StoreQuery, StoreQueryAggregate, StoreQueryMode, TimerExpressionSite,
     DEFAULT_LOOP_ITEM_VARIABLE, LOOP_COUNTER_VARIABLE, STORE_QUERY_DEFAULT_LIMIT,
     STORE_QUERY_MAX_LIMIT,
 };

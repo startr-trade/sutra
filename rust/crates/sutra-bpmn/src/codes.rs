@@ -100,12 +100,12 @@ pub const CONFIG_BPMN_RETRY_POLICY_INVALID: &str = "SUTRA.CONFIG.BPMN.RETRY_POLI
 /// a sub-process (neither can park the durable timer the retry wait needs).
 pub const CONFIG_BPMN_RETRY_NOT_APPLICABLE: &str = "SUTRA.CONFIG.BPMN.RETRY_NOT_APPLICABLE";
 /// A wait (user task, receive task, message or timer catch, channel call, `<q:retry>` or
-/// `<q:reply continue="true">`) sits inside a sub-process, or in a process a call activity calls.
-/// Both run within one step, so the engine cannot wait there. Raised by `sutra lint`,
+/// `<q:reply continue="true">`) sits inside a sub-process, in a process a call activity calls, or
+/// on the path of a compensation handler. All run within one step, so the engine cannot wait there. Raised by `sutra lint`,
 /// `sutra package` and a new deploy; a package already deployed keeps loading.
 pub const CONFIG_BPMN_WAIT_UNSUPPORTED_SCOPE: &str = "SUTRA.CONFIG.BPMN.WAIT_UNSUPPORTED_SCOPE";
 /// A loop marker the engine cannot run: on a user task, a receive task, a catch event, a
-/// transaction, an event sub-process, or an activity directly inside an ad-hoc sub-process. Raised
+/// transaction or an event sub-process. Raised
 /// by `sutra lint`, `sutra package` and a new deploy; a package already deployed keeps loading.
 pub const CONFIG_BPMN_LOOP_NOT_APPLICABLE: &str = "SUTRA.CONFIG.BPMN.LOOP_NOT_APPLICABLE";
 
@@ -183,3 +183,8 @@ pub const RUNTIME_TIMER_EXPRESSION_INVALID: &str = "SUTRA.RUNTIME.TIMER.EXPRESSI
 pub const BPMN_AUDIT_SINK_REMOVED: &str = "SUTRA.BPMN.AUDIT.SINK_REMOVED";
 /// A process-level `<q:audit events>` is not one of `all`, `points` or `instance`.
 pub const BPMN_AUDIT_EVENTS_INVALID: &str = "SUTRA.BPMN.AUDIT.EVENTS_INVALID";
+/// A `<q:audit>` audit point is not well formed: a point or field name outside its pattern,
+/// `key` or `<q:field>` without `point`, any of the three on the process-level element, a
+/// repeated field name, a blank expression, more than 64 fields, or a second `<q:audit>` on a
+/// node where either names a point.
+pub const BPMN_AUDIT_POINT_INVALID: &str = "SUTRA.BPMN.AUDIT.POINT_INVALID";

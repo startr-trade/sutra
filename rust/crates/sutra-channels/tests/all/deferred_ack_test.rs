@@ -1,11 +1,10 @@
 //! The deferred-ack DISPATCH contract (`ack-mode: on-complete`, broker seam):
-//! `ChannelEngine::dispatch_deferred` + `DeferredAckRegistry` + the executor listener
-//! bus, end-to-end at the engine level (the broker-side half — real basic.ack/basic.nack
+//! `ChannelEngine::dispatch_deferred` + `DeferredAckRegistry`, end-to-end at the engine level (the broker-side half — real basic.ack/basic.nack
 //! against a live RabbitMQ — is `sutra-transport-rabbitmq/tests/rabbitmq_it.rs`):
 //!
 //! - a wait-state start PARKS → the delivery's settle callbacks are registered (answer
-//!   `Deferred`), and the broker ack fires only when the relay-resumed instance reaches
-//!   `INSTANCE_COMPLETED` (via the listener bus — no dispatcher involvement);
+//!   `Deferred`), and the broker ack fires only once the relay-resumed instance's last step
+//!   is committed;
 //! - a resume that FAILS fires the nack (the permanent-reject / DLQ posture);
 //! - a run-to-completion dispatch answers `Settled` and never touches the registry (the
 //!   terminal events fired inside the dispatch itself);
@@ -20,10 +19,10 @@ use std::sync::Arc;
 
 use sutra_bpmn::BpmnModelLoader;
 use sutra_channels::{
-    AliasRecord, ChannelBinding, ChannelEngine, CodecRegistry, DeferredAckListener,
-    DeferredAckRegistry, DeferredDispatch, DeferredSettle, Diagnostic, DispatchOutcome,
-    DrainingSink, InboundChain, InboundMessage, InstanceBridge, Namespace, OutboxEmission,
-    SuspendedInstance, TimerWaitRecord, ValidatorRegistry,
+    AliasRecord, ChannelBinding, ChannelEngine, CodecRegistry, DeferredAckRegistry,
+    DeferredDispatch, DeferredSettle, Diagnostic, DispatchOutcome, DrainingSink, InboundChain,
+    InboundMessage, InstanceBridge, Namespace, OutboxEmission, SuspendedInstance, TimerWaitRecord,
+    ValidatorRegistry,
 };
 use sutra_executor::{DeploymentId, TaskError, TaskRegistry, TokenExecutor};
 
@@ -109,6 +108,10 @@ const SYNC_BPMN: &str = r#"<?xml version="1.0"?>
 struct ParkingBridge {
     parked: RefCell<Option<(String, SuspendedInstance)>>,
     aliases: RefCell<Vec<AliasRecord>>,
+    /// What the next completion is refused with.
+    complete_refusal: RefCell<Option<Diagnostic>>,
+    /// What the next FAILED step is refused with.
+    failed_refusal: RefCell<Option<Diagnostic>>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -165,6 +168,9 @@ impl InstanceBridge for ParkingBridge {
         _instance_id: &str,
         _emissions: &[OutboxEmission],
     ) -> Result<(), Diagnostic> {
+        if let Some(refusal) = self.complete_refusal.borrow_mut().take() {
+            return Err(refusal);
+        }
         *self.parked.borrow_mut() = None;
         Ok(())
     }
@@ -199,13 +205,16 @@ impl InstanceBridge for ParkingBridge {
         _failure_code: &str,
         _detail: &str,
     ) -> Result<(), Diagnostic> {
-        Ok(())
+        match self.failed_refusal.borrow_mut().take() {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
     }
 }
 
-/// The production wiring shape in miniature: ONE `Arc` registry, registered BOTH on the
-/// executor's listener bus (terminal events settle entries) and on the `ChannelEngine`
-/// (the park arm registers `dispatch_deferred` callbacks). `registry = None` builds the
+/// The production wiring shape in miniature: ONE `Arc` registry on the `ChannelEngine`, whose
+/// park arm registers `dispatch_deferred` callbacks and whose dispatcher settles them after the
+/// commit that ends the instance. `registry = None` builds the
 /// bare-posture engine (no deferral capability).
 fn engine_with(
     bpmn: &str,
@@ -222,14 +231,10 @@ fn engine_with(
         Err(TaskError::Failed("synthetic task failure".to_string()))
     });
     let sink = Rc::new(DrainingSink::new());
-    let mut executor_builder = TokenExecutor::builder(tasks)
+    let executor = TokenExecutor::builder(tasks)
         .with_feel()
-        .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>);
-    if let Some(registry) = &registry {
-        executor_builder =
-            executor_builder.with_listener(Rc::new(DeferredAckListener::new(Arc::clone(registry))));
-    }
-    let executor = executor_builder.build();
+        .with_emission_sink(Rc::clone(&sink) as Rc<dyn sutra_executor::EmissionSink>)
+        .build();
     let mut builder = ChannelEngine::builder(
         executor,
         sink,
@@ -327,8 +332,8 @@ fn a_parked_deferred_dispatch_acks_only_when_the_relayed_instance_completes() {
         "nothing settles at park"
     );
 
-    // 2. The relay resumes the instance to COMPLETED — the executor's listener bus fires
-    //    the registry's ack exactly once (no dispatcher involvement).
+    // 2. The relay resumes the instance to COMPLETED — the dispatcher fires the registry's
+    //    ack exactly once, after the terminal commit.
     let outcome = drive(engine.dispatch(&inbound("relay-in", b"K-100")))
         .expect("relay resumes to completion");
     assert!(matches!(outcome, DispatchOutcome::Completed { .. }));
@@ -432,7 +437,7 @@ fn without_a_wired_registry_a_parking_deferred_dispatch_still_settles() {
 /// BEFORE the dispatch returns to its arm, the instance's terminal event fires — exactly
 /// what another shard lane can do the moment the commit is visible (claim, resume,
 /// complete). The registry is `Send + Sync`, so firing it inline is the same call the
-/// listener bus would make.
+/// dispatcher would make.
 struct TerminalDuringParkBridge {
     inner: ParkingBridge,
     registry: Arc<DeferredAckRegistry>,
@@ -680,4 +685,80 @@ fn a_failed_park_commit_withdraws_the_registration_and_surfaces_err() {
         (0, 0),
         "neither callback fired — the transport's Err disposition is the settle path"
     );
+}
+
+// ============================ settled after the commit ====================================
+
+/// Park an on-complete start over `bpmn`: the registry, the bridge, the engine and the
+/// callbacks' counters.
+#[allow(clippy::type_complexity)]
+fn parked_on_complete(
+    bpmn: &str,
+    key: &[u8],
+) -> (
+    Arc<DeferredAckRegistry>,
+    Rc<ParkingBridge>,
+    ChannelEngine,
+    Arc<AtomicU32>,
+    Arc<AtomicU32>,
+) {
+    let registry = Arc::new(DeferredAckRegistry::new(
+        16,
+        std::time::Duration::from_secs(3600),
+    ));
+    let bridge = Rc::new(ParkingBridge::default());
+    let engine = engine_with(
+        bpmn,
+        Rc::clone(&bridge) as Rc<dyn InstanceBridge>,
+        Some(Arc::clone(&registry)),
+    );
+    let (acks, nacks, settle) = settle();
+    let disposition = drive(engine.dispatch_deferred(&inbound("start-in", key), settle))
+        .expect("deferred dispatch parks");
+    assert!(matches!(disposition, DeferredDispatch::Deferred { .. }));
+    (registry, bridge, engine, acks, nacks)
+}
+
+fn settled(acks: &AtomicU32, nacks: &AtomicU32) -> (u32, u32) {
+    (acks.load(Ordering::SeqCst), nacks.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_refused_final_step_does_not_settle_the_delivery() {
+    let (registry, bridge, engine, acks, nacks) = parked_on_complete(HOLD_BPMN, b"K-600");
+    *bridge.complete_refusal.borrow_mut() = Some(Diagnostic::error(
+        "SUTRA.RUNTIME.RESUME.CLAIM_HELD",
+        "the claim was lost",
+    ));
+    drive(engine.dispatch(&inbound("relay-in", b"K-600"))).expect_err("the step is refused");
+    assert_eq!(settled(&acks, &nacks), (0, 0), "the instance goes on");
+    assert_eq!(registry.pending_count(), 1);
+
+    drive(engine.dispatch(&inbound("relay-in", b"K-600"))).expect("the redelivery completes");
+    assert_eq!(settled(&acks, &nacks), (1, 0));
+    assert_eq!(registry.pending_count(), 0);
+}
+
+#[test]
+fn a_cancelled_instance_rejects_its_delivery_not_acknowledges_it() {
+    let (registry, bridge, engine, acks, nacks) = parked_on_complete(HOLD_BPMN, b"K-700");
+    *bridge.complete_refusal.borrow_mut() = Some(Diagnostic::error(
+        "SUTRA.RUNTIME.RESUME.NOT_SUSPENDED",
+        "the instance has ended",
+    ));
+    drive(engine.dispatch(&inbound("relay-in", b"K-700"))).expect_err("the step is refused");
+    assert_eq!(settled(&acks, &nacks), (0, 1), "rejected, once");
+    assert_eq!(registry.pending_count(), 0);
+}
+
+#[test]
+fn a_failure_that_could_not_be_stored_does_not_settle_the_delivery() {
+    let (registry, bridge, engine, acks, nacks) = parked_on_complete(HOLD_FAIL_BPMN, b"K-800");
+    *bridge.failed_refusal.borrow_mut() = Some(Diagnostic::error(
+        "TEST.STORE.UNAVAILABLE",
+        "the instance store is unavailable",
+    ));
+    drive(engine.dispatch(&inbound("relay-in", b"K-800"))).expect_err("the resume fails");
+    assert_eq!(settled(&acks, &nacks), (0, 0), "nothing was stored");
+    assert_eq!(registry.pending_count(), 1);
 }

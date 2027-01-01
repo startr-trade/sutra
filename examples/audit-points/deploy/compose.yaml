@@ -1,0 +1,52 @@
+# The audit-points example: engine + PostgreSQL, without an audit store. Add one of the three
+# store files beside this one (compose.files.yaml, compose.sql.yaml, compose.observability.yaml);
+# the README shows each. The project name is explicit so this stack cannot collide with another
+# one that would default to `deploy`.
+
+name: sutra-audit-points
+
+services:
+  engine:
+    # 0.9.4 or later. Override with SUTRA_ENGINE_IMAGE to run a locally built tag.
+    image: ${SUTRA_ENGINE_IMAGE:-ghcr.io/startr-trade/sutra:0.9.4}
+    environment:
+      SUTRA_DEPLOYMENTS_DIR: /deployments
+      SUTRA_HTTP_PORT: "8080"
+      SUTRA_DATASOURCE_URL: postgres://engine-db:5432/sutra
+      SUTRA_DATASOURCE_USERNAME: ${ENGINE_DB_USER:-sutra_engine}
+      SUTRA_DATASOURCE_PASSWORD: ${ENGINE_DB_PASSWORD:-sutra-dev-only}
+      # Where each record is made durable before its step commits.
+      SUTRA_AUDIT_SPOOL_DIR: /var/lib/sutra/audit-spool
+      # Keep the text of the field named `message` (off by default).
+      SUTRA_AUDIT_MESSAGE_TEXT: ${SUTRA_AUDIT_MESSAGE_TEXT:-off}
+      # DEV ONLY: /admin/* without authentication. Never in anything real.
+      SUTRA_ADMIN_OIDC_DEV_DISABLED: "true"
+      AUDIT_POINTS_API_KEY: ${AUDIT_POINTS_API_KEY:-dev-only-audit-points-key}
+    volumes:
+      - ./deployments:/deployments:ro
+      - engine-state:/var/lib/sutra
+    ports:
+      # Dynamic host port, loopback only: `docker compose ... port engine 8080` shows it.
+      - "127.0.0.1::8080"
+    depends_on:
+      engine-db:
+        condition: service_healthy
+
+  engine-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: sutra
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_BOOTSTRAP_PASSWORD:-bootstrap-dev-only}
+      ENGINE_DB_USER: ${ENGINE_DB_USER:-sutra_engine}
+      ENGINE_DB_PASSWORD: ${ENGINE_DB_PASSWORD:-sutra-dev-only}
+    volumes:
+      - ./engine-db-init.sh:/docker-entrypoint-initdb.d/10-engine-role.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d sutra"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  engine-state:

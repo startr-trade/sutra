@@ -365,6 +365,45 @@ async fn a_constraint_failure_is_reported_not_retried_as_a_duplicate() {
     assert_eq!(row.to_string(), full.to_string());
 }
 
+// ---- savepoints: transactions inside a transaction ---------------------------
+
+#[ignore = "docker"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_savepoint_undoes_only_what_followed_it() {
+    let db = fixture::fresh_db().await;
+    let store = fixture::projected_store(&db, "accounts", "accounts", fixture::PROJECTED_DDL);
+    let full = fixture::account_record();
+    // Lacks columns the table declares `NOT NULL`, so its insert is refused.
+    let partial = json!({"accountId": "ACC-000123"});
+
+    let mut tx = store.begin().await.unwrap();
+    tx.put("a", &full).await.unwrap();
+    tx.savepoint(1).await.unwrap();
+    tx.put("b", &full).await.unwrap();
+    tx.savepoint(2).await.unwrap();
+    tx.put("refused", &partial).await.expect_err("refused");
+    tx.put("c", &full)
+        .await
+        .expect("the transaction survives the refused insert");
+    tx.rollback_to_savepoint(2).await.unwrap();
+    assert!(tx.get("b").await.unwrap().is_some());
+    assert!(tx.get("c").await.unwrap().is_none());
+    tx.release_savepoint(1).await.unwrap();
+
+    // Level 1 again, after it was left: going back to it keeps what its first use wrote.
+    tx.savepoint(1).await.unwrap();
+    tx.put("d", &full).await.unwrap();
+    tx.rollback_to_savepoint(1).await.unwrap();
+    tx.commit().await.unwrap();
+
+    for key in ["a", "b"] {
+        assert!(store.get(key).await.unwrap().is_some(), "{key} was kept");
+    }
+    for key in ["c", "d", "refused"] {
+        assert!(store.get(key).await.unwrap().is_none(), "{key} was undone");
+    }
+}
+
 /// The coverage contract on this dialect: the ENGINE's DDL
 /// applied on first use to a connection the AUTHOR chose, an idempotent seed, durable
 /// first-covers-wins carried by the write itself, deployment isolation by the bound predicate,
@@ -1140,4 +1179,29 @@ async fn delete_and_conditional_delete_on_key_value_and_typed_stores() {
         &serde_json::Value::Object(changed),
     )
     .await;
+}
+
+#[ignore = "docker"]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_data_store_gives_no_connection() {
+    let db = fixture::fresh_db().await;
+    let store = fixture::store(&db, "ledger");
+    let clone = store.clone();
+    store.put("k1", &json!(1)).await.expect("put");
+    assert!(
+        fixture::sessions(&db).await > 0,
+        "the pool holds its connection"
+    );
+
+    store.close().await;
+
+    clone
+        .get("k1")
+        .await
+        .expect_err("no clone of a closed store reads");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fixture::sessions(&db).await > 0 {
+        assert!(std::time::Instant::now() < deadline, "a session is left");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }

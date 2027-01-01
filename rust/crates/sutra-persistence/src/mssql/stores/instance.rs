@@ -10,6 +10,7 @@
 use uuid::Uuid;
 
 use crate::mssql::{req, MssqlClient, MssqlPool};
+use crate::step::StepInstanceRow;
 use crate::stores::{
     summarise_instances, InstanceFilter, InstanceState, InstanceStore, InstanceSummary,
 };
@@ -34,6 +35,22 @@ const SQL_UPSERT: &str = "UPDATE instance_state \
      IF @@ROWCOUNT = 0 \
        INSERT INTO instance_state (deployment_id, instance_id, serialised, updated_at) \
        VALUES (@P1, @P2, @P3, SYSUTCDATETIME());";
+
+/// The first park. A plain insert: a row that is there already is an error.
+const SQL_STEP_INSERT: &str = "INSERT INTO instance_state \
+     (deployment_id, instance_id, serialised, updated_at) \
+     VALUES (@P1, @P2, @P3, SYSUTCDATETIME())";
+
+/// A later step: the row is there (a cancel deletes it here) and the step's owner holds the claim,
+/// which the write releases.
+const SQL_STEP_UPDATE: &str = "UPDATE instance_state SET \
+       serialised = @P3, updated_at = SYSUTCDATETIME(), \
+       claim_owner = NULL, claimed_at = NULL, last_heartbeat_at = NULL \
+     WHERE deployment_id = @P1 AND instance_id = @P2 AND claim_owner = @P4";
+
+/// Why [`SQL_STEP_UPDATE`] matched nothing.
+const SQL_SELECT_HOLDER: &str = "SELECT claim_owner FROM instance_state \
+     WHERE deployment_id = @P1 AND instance_id = @P2";
 
 const SQL_SELECT: &str = "SELECT instance_id, serialised FROM instance_state \
      WHERE deployment_id = @P1 AND instance_id = @P2";
@@ -113,6 +130,81 @@ impl MssqlInstanceStore {
             }
             Err(e) => Err(PersistenceError::mssql("instance persist")(e)),
         }
+    }
+
+    /// Write a step's snapshot on the caller's transaction, or fail with
+    /// [`PersistenceError::InstanceEnded`] or [`PersistenceError::ClaimLost`]. Takes the row
+    /// lock, so what the step writes next cannot race a cancel or another replica.
+    pub async fn write_step_snapshot_in(
+        client: &mut MssqlClient,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+        serialised: &[u8],
+        row: &StepInstanceRow,
+    ) -> Result<()> {
+        let dep = deployment.as_str();
+        let written = match row {
+            StepInstanceRow::New => client
+                .execute(SQL_STEP_INSERT, &[&dep, &instance_id, &serialised])
+                .await
+                .map_err(PersistenceError::mssql("step instance insert"))?
+                .total(),
+            StepInstanceRow::Stored { claim_owner, .. } => client
+                .execute(
+                    SQL_STEP_UPDATE,
+                    &[&dep, &instance_id, &serialised, &claim_owner.as_str()],
+                )
+                .await
+                .map_err(PersistenceError::mssql("step instance write"))?
+                .total(),
+        };
+        if written == 0 {
+            return Err(Self::refused_step(client, deployment, instance_id).await);
+        }
+        Ok(())
+    }
+
+    /// Why a conditional write of the instance row matched nothing. Reads the row to tell.
+    pub async fn refused_step(
+        client: &mut MssqlClient,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+    ) -> PersistenceError {
+        match Self::holder_of(client, deployment, instance_id).await {
+            Err(e) => e,
+            Ok(None) => PersistenceError::InstanceEnded {
+                deployment: deployment.clone(),
+                instance_id,
+                status: None,
+            },
+            Ok(Some(holder)) => PersistenceError::ClaimLost {
+                deployment: deployment.clone(),
+                instance_id,
+                holder,
+            },
+        }
+    }
+
+    /// The claim owner of the row; `None` with no row.
+    async fn holder_of(
+        client: &mut MssqlClient,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+    ) -> Result<Option<Option<String>>> {
+        let row = client
+            .query(SQL_SELECT_HOLDER, &[&deployment.as_str(), &instance_id])
+            .await
+            .map_err(PersistenceError::mssql("refused step read"))?
+            .into_row()
+            .await
+            .map_err(PersistenceError::mssql("refused step read row"))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let holder: Option<&str> = row
+            .try_get("claim_owner")
+            .map_err(PersistenceError::mssql("refused step read owner"))?;
+        Ok(Some(holder.map(str::to_owned)))
     }
 
     /// Row-locking load on a caller-supplied transaction connection (UPDLOCK — held until

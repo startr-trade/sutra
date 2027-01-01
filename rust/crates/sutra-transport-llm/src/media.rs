@@ -11,7 +11,7 @@
 
 use sutra_channels::Diagnostic;
 use sutra_llm_spi::{codes, LlmVideo};
-use sutra_objectstore::{registry, MediaRefError, ObjectRef};
+use sutra_objectstore::{registry, MediaRefError, ObjectRef, ObjectStores};
 
 use crate::config::LlmChannel;
 use crate::request::{CallRequest, MediaSlot};
@@ -33,10 +33,20 @@ fn refused(channel: &LlmChannel, message: String) -> Diagnostic {
     Diagnostic::error(codes::MEDIA_REFUSED, message).with_attribute("channel", &channel.name)
 }
 
-/// Read every reference of `call` into its slot. A call without references is left as is.
+/// [`resolve_media_from`] the process's set of object stores.
 pub async fn resolve_media(
     call: &mut CallRequest,
     channel: &LlmChannel,
+) -> Result<(), MediaFailure> {
+    resolve_media_from(call, channel, None).await
+}
+
+/// Read every reference of `call` into its slot, from the channel's store among `stores`, the
+/// engine's set; `None` reads the process's set. A call without references is left as is.
+pub async fn resolve_media_from(
+    call: &mut CallRequest,
+    channel: &LlmChannel,
+    stores: Option<&ObjectStores>,
 ) -> Result<(), MediaFailure> {
     if call.media_refs.is_empty() {
         return Ok(());
@@ -50,7 +60,11 @@ pub async fn resolve_media(
             ),
         )));
     };
-    let Some(store) = registry::named(store_name) else {
+    let found = match stores {
+        Some(stores) => stores.named(store_name),
+        None => registry::named(store_name),
+    };
+    let Some(store) = found else {
         return Err(MediaFailure::Permanent(
             Diagnostic::error(
                 codes::CONFIG_INVALID,

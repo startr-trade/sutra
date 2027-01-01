@@ -11,7 +11,9 @@ use sutra_persistence::mysql::stores::{
     MySqlWaitStateStore,
 };
 use sutra_persistence::snapshot::InstanceSnapshot;
-use sutra_persistence::step::{InstanceCancelOutcome, StepAlias, StepWait, StepWrite};
+use sutra_persistence::step::{
+    InstanceCancelOutcome, StepAlias, StepInstanceRow, StepWait, StepWrite,
+};
 use sutra_persistence::stores::{
     AliasStore, ChannelConcurrencyStore, InstanceStore, OutboxEntry, OutboxStore, ReplyMode,
     WaitStateStore, WaitingFilter,
@@ -72,6 +74,7 @@ fn step(instance_id: Uuid) -> StepWrite {
         resolved_waits: vec![],
         withdrawn_call_nodes: Vec::new(),
         inbox_seen: Vec::new(),
+        instance_row: StepInstanceRow::New,
         aliases: vec![StepAlias {
             alias_name: "loanId".to_owned(),
             alias_value: "L-1".to_owned(),
@@ -249,7 +252,9 @@ async fn wait_to_wait_step_resolves_prior_frontier_and_writes_next() {
         aliases: vec![],
         subjects: vec![],
         outbox: vec![],
+        instance_row: StepInstanceRow::New,
     };
+    let next = claimed_step(&pool, next, "host-a").await;
     commit_step(&pool, &next).await.unwrap();
 
     let wait_store = MySqlWaitStateStore::new(pool.clone());
@@ -366,4 +371,136 @@ async fn a_dropped_cancel_leaves_every_row() {
     }
 
     assert_eq!(cancel_footprint(&pool).await, (1, 1, 1, 1));
+}
+
+// ============================ when a step may commit =========================================
+
+/// `step` advancing a stored instance: claimed here for `owner`, which the step then releases.
+async fn claimed_step(pool: &sqlx::MySqlPool, step: StepWrite, owner: &str) -> StepWrite {
+    assert!(MySqlInstanceStore::new(pool.clone())
+        .claim(&step.deployment, step.instance_id, owner)
+        .await
+        .unwrap());
+    StepWrite {
+        instance_row: StepInstanceRow::Stored {
+            claim_owner: owner.to_owned(),
+            read_at: None,
+        },
+        ..step
+    }
+}
+
+/// A step that would leave a new wait and a send behind.
+fn later_step(instance_id: Uuid) -> StepWrite {
+    StepWrite {
+        snapshot: snapshot_bytes("bob"),
+        waits: vec![StepWait {
+            node_id: "waitDisbursement".to_owned(),
+            process_id: "loan".to_owned(),
+            correlation_key: None,
+        }],
+        resolved_waits: vec!["waitApproval".to_owned()],
+        aliases: vec![],
+        outbox: vec![outbox_entry(instance_id, "k-late")],
+        ..step(instance_id)
+    }
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_step_whose_claim_is_gone_writes_nothing() {
+    for taken in [false, true] {
+        let pool = fresh_pool().await;
+        let instance_id = parked_and_admitted(&pool).await;
+        let instances = MySqlInstanceStore::new(pool.clone());
+        let next = claimed_step(&pool, later_step(instance_id), "host-a").await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            instances
+                .sweep_stuck(&dep_a(), std::time::Duration::ZERO)
+                .await
+                .unwrap(),
+            1
+        );
+        if taken {
+            assert!(instances
+                .claim(&dep_a(), instance_id, "host-b")
+                .await
+                .unwrap());
+        }
+        let counts = table_counts(&pool).await;
+
+        let err = commit_step(&pool, &next).await.unwrap_err();
+        let PersistenceError::ClaimLost { holder, .. } = &err else {
+            panic!("taken={taken}: got {err}");
+        };
+        assert_eq!(holder.as_deref(), taken.then_some("host-b"));
+        assert_eq!(table_counts(&pool).await, counts);
+    }
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_step_after_a_cancel_writes_nothing() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let next = claimed_step(&pool, later_step(instance_id), "host-a").await;
+    commit_instance_cancel(&pool, &dep_a(), instance_id)
+        .await
+        .unwrap();
+    let counts = table_counts(&pool).await;
+
+    let err = commit_step(&pool, &next).await.unwrap_err();
+    assert!(
+        matches!(err, PersistenceError::InstanceEnded { status: None, .. }),
+        "got: {err}"
+    );
+    assert_eq!(table_counts(&pool).await, counts);
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_stored_step_with_equal_bytes_commits() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let same = StepWrite {
+        waits: vec![],
+        aliases: vec![],
+        outbox: vec![],
+        ..step(instance_id)
+    };
+    for _ in 0..2 {
+        let next = claimed_step(&pool, same.clone(), "host-a").await;
+        commit_step(&pool, &next).await.unwrap();
+    }
+}
+
+#[ignore = "docker"]
+#[tokio::test]
+async fn a_stored_step_releases_its_claim() {
+    let pool = fresh_pool().await;
+    let instance_id = parked_and_admitted(&pool).await;
+    let instances = MySqlInstanceStore::new(pool.clone());
+    let next = claimed_step(&pool, later_step(instance_id), "host-a").await;
+
+    {
+        let mut tx = sutra_persistence::mysql::scope::begin_tx(&pool)
+            .await
+            .unwrap();
+        write_step_in(&mut tx, &next).await.unwrap();
+        tx.rollback().await.unwrap();
+    }
+    assert!(
+        !instances
+            .claim(&dep_a(), instance_id, "host-b")
+            .await
+            .unwrap(),
+        "a rolled back step leaves its claim standing"
+    );
+
+    commit_step(&pool, &next).await.unwrap();
+    assert!(instances
+        .claim(&dep_a(), instance_id, "host-b")
+        .await
+        .unwrap());
 }

@@ -26,10 +26,12 @@
 //! entirely (zero overhead), a bad config value falls back to defaults with a WARN, and
 //! exporter build/ship failures only log — they never propagate into intake/dispatch.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use opentelemetry::global;
 use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter};
@@ -40,6 +42,7 @@ use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::Resource;
+use sutra_channels::EngineScope;
 use sutra_executor::listener::{ExecutionListener, InstanceEvent, TaskEvent, TokenEvent};
 use sutra_executor::metric_flag_urn;
 use sutra_executor::telemetry as names;
@@ -622,6 +625,138 @@ pub use sutra_executor::telemetry::{
     link_span_to_traceparent, parse_traceparent,
 };
 
+// =====================================================================================
+// Metrics — one engine's instruments
+// =====================================================================================
+
+/// The meter one engine registers its instruments on, and what tells its figures from those of
+/// the other engines of the process.
+///
+/// The figures of the first engine of a process (number 0) carry no attribute of their own. Those
+/// of every further engine carry [`names::ATTR_ENGINE_NUMBER`].
+///
+/// An observed instrument reads state kept here. Dropping this frees that state, and the
+/// instruments registered through it report nothing any more.
+pub struct EngineMeters {
+    meter: Meter,
+    label: Option<KeyValue>,
+    readers: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
+}
+
+impl EngineMeters {
+    /// On the provider the program installed.
+    pub fn new(scope: &EngineScope) -> EngineMeters {
+        EngineMeters::on(global::meter("sutra-engine"), scope.number())
+    }
+
+    /// On a given meter, for the engine with this number.
+    pub fn on(meter: Meter, number: u32) -> EngineMeters {
+        EngineMeters {
+            meter,
+            label: (number > 0)
+                .then(|| KeyValue::new(names::ATTR_ENGINE_NUMBER, i64::from(number))),
+            readers: Mutex::default(),
+        }
+    }
+
+    /// `own`, and the engine's attribute where it has one.
+    pub fn attributes(&self, mut own: Vec<KeyValue>) -> Vec<KeyValue> {
+        own.extend(self.label.clone());
+        own
+    }
+
+    /// Keep what a callback reads for as long as this engine's meters live.
+    fn keep<T: Send + Sync + 'static>(&self, read: T) -> Weak<T> {
+        let read = Arc::new(read);
+        let weak = Arc::downgrade(&read);
+        self.readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(read);
+        weak
+    }
+
+    /// An observed gauge of one figure.
+    fn gauge<T: Send + Sync + 'static>(
+        &self,
+        name: &'static str,
+        description: &'static str,
+        state: &Weak<T>,
+        read: impl Fn(&T) -> u64 + Send + Sync + 'static,
+    ) {
+        let (state, attributes) = (Weak::clone(state), self.attributes(Vec::new()));
+        let _ = self
+            .meter
+            .u64_observable_gauge(name)
+            .with_description(description)
+            .with_callback(move |observer| {
+                if let Some(state) = state.upgrade() {
+                    observer.observe(read(&state), &attributes);
+                }
+            })
+            .build();
+    }
+
+    /// An observed counter of one figure.
+    fn counter<T: Send + Sync + 'static>(
+        &self,
+        name: &'static str,
+        description: &'static str,
+        state: &Weak<T>,
+        read: impl Fn(&T) -> u64 + Send + Sync + 'static,
+    ) {
+        let (state, attributes) = (Weak::clone(state), self.attributes(Vec::new()));
+        let _ = self
+            .meter
+            .u64_observable_counter(name)
+            .with_description(description)
+            .with_callback(move |observer| {
+                if let Some(state) = state.upgrade() {
+                    observer.observe(read(&state), &attributes);
+                }
+            })
+            .build();
+    }
+
+    /// An observed counter with one figure for each entry of a map, `attributes_of` its key.
+    fn counter_by<T: Send + Sync + 'static, K: 'static>(
+        &self,
+        name: &'static str,
+        description: &'static str,
+        state: &Weak<T>,
+        read: impl Fn(&T) -> BTreeMap<K, u64> + Send + Sync + 'static,
+        attributes_of: impl Fn(K) -> Vec<KeyValue> + Send + Sync + 'static,
+    ) {
+        let (state, label) = (Weak::clone(state), self.label.clone());
+        let _ = self
+            .meter
+            .u64_observable_counter(name)
+            .with_description(description)
+            .with_callback(move |observer| {
+                if let Some(state) = state.upgrade() {
+                    for (key, count) in read(&state) {
+                        let mut attributes = attributes_of(key);
+                        attributes.extend(label.clone());
+                        observer.observe(count, &attributes);
+                    }
+                }
+            })
+            .build();
+    }
+}
+
+/// The figures of one engine's audit path.
+pub struct AuditFigures {
+    /// The spool's metrics.
+    pub spool: Arc<sutra_channels::AuditSpoolMetrics>,
+    /// The JSONL file store's replay duplicates; `None` without that store.
+    pub replay_duplicates: Option<Arc<AtomicU64>>,
+    /// Shipped rows the audit database did not store.
+    pub rows_dropped: Arc<AtomicU64>,
+    /// Records shortened for the telemetry store.
+    pub records_truncated: Arc<AtomicU64>,
+}
+
 /// The delivery observer behind `sutra.outbox.delivery.lag`: one histogram point (milliseconds)
 /// per delivered outbox row, by destination scheme. Fail-open like every meter here: without an
 /// installed provider the histogram is a no-op.
@@ -634,36 +769,66 @@ pub fn outbox_delivery_lag_observer(
 pub fn outbox_delivery_lag_observer_on(
     meter: &Meter,
 ) -> std::sync::Arc<dyn Fn(sutra_channels::DeliveryObservation) + Send + Sync> {
-    let histogram = meter
+    outbox_delivery_lag_observer_for(&EngineMeters::on(meter.clone(), 0))
+}
+
+/// [`outbox_delivery_lag_observer`] for one engine.
+pub fn outbox_delivery_lag_observer_for(
+    meters: &EngineMeters,
+) -> std::sync::Arc<dyn Fn(sutra_channels::DeliveryObservation) + Send + Sync> {
+    let histogram = meters
+        .meter
         .u64_histogram(names::METRIC_OUTBOX_DELIVERY_LAG)
         .with_unit("ms")
         .with_description("Enqueue-to-delivery lag of each delivered outbox row.")
         .build();
+    let label = meters.label.clone();
     std::sync::Arc::new(move |observed: sutra_channels::DeliveryObservation| {
-        histogram.record(
-            observed.lag.as_millis().min(u128::from(u64::MAX)) as u64,
-            &[KeyValue::new(names::ATTR_SCHEME, observed.scheme)],
-        );
+        let scheme = KeyValue::new(names::ATTR_SCHEME, observed.scheme);
+        let lag = observed.lag.as_millis().min(u128::from(u64::MAX)) as u64;
+        match &label {
+            Some(label) => histogram.record(lag, &[scheme, label.clone()]),
+            None => histogram.record(lag, &[scheme]),
+        }
     })
 }
 
 /// The `sutra.outbox.in-flight` and `sutra.outbox.buffered` gauges over the concurrent
 /// dispatcher's live counts ([`sutra_channels::OutboxDispatcherHandle::gauge_reader`]). Registered
 /// ONCE per boot from `serve`, only when telemetry metrics are wired.
-pub fn register_outbox_meters(read: impl Fn() -> (usize, usize) + Send + Sync + 'static) {
-    let meter: Meter = global::meter("sutra-engine");
-    let read = std::sync::Arc::new(read);
-    let r = std::sync::Arc::clone(&read);
-    let _ = meter
-        .u64_observable_gauge(names::METRIC_OUTBOX_IN_FLIGHT)
-        .with_description("Outbox sends in progress.")
-        .with_callback(move |observer| observer.observe(r().0 as u64, &[]))
-        .build();
-    let _ = meter
-        .u64_observable_gauge(names::METRIC_OUTBOX_BUFFERED)
-        .with_description("Outbox rows held in memory, in flight or queued for delivery.")
-        .with_callback(move |observer| observer.observe(read().1 as u64, &[]))
-        .build();
+pub fn register_outbox_meters(
+    meters: &EngineMeters,
+    read: impl Fn() -> (usize, usize) + Send + Sync + 'static,
+) {
+    let read = meters.keep(read);
+    meters.gauge(
+        names::METRIC_OUTBOX_IN_FLIGHT,
+        "Outbox sends in progress.",
+        &read,
+        |read| read().0 as u64,
+    );
+    meters.gauge(
+        names::METRIC_OUTBOX_BUFFERED,
+        "Outbox rows held in memory, in flight or queued for delivery.",
+        &read,
+        |read| read().1 as u64,
+    );
+}
+
+/// The `sutra.instance.claims_overdue` gauge: the instances whose pass has run for longer than
+/// the claim timeout. Registered ONCE per boot from `serve`, only when telemetry metrics are
+/// wired.
+pub fn register_claim_meters(
+    meters: &EngineMeters,
+    read: impl Fn() -> usize + Send + Sync + 'static,
+) {
+    let read = meters.keep(read);
+    meters.gauge(
+        names::METRIC_INSTANCE_CLAIMS_OVERDUE,
+        "Instances held by a pass for longer than the claim timeout.",
+        &read,
+        |read| read() as u64,
+    );
 }
 
 /// The work counters of the outbox dispatcher (`sutra.outbox.claim.*`, `.handed-off`, `.sends`,
@@ -672,10 +837,10 @@ pub fn register_outbox_meters(read: impl Fn() -> (usize, usize) + Send + Sync + 
 /// ONCE per boot from `serve`, only when telemetry metrics are wired; a loop the engine did not
 /// start registers nothing.
 pub fn register_work_meters(
+    meters: &EngineMeters,
     outbox: Option<std::sync::Arc<sutra_channels::OutboxWorkCounters>>,
     timer: Option<std::sync::Arc<crate::timer::TimerWorkCounters>>,
 ) {
-    let meter: Meter = global::meter("sutra-engine");
     type Read<T> = fn(&T) -> u64;
     if let Some(outbox) = outbox {
         let counters: [(
@@ -712,13 +877,11 @@ pub fn register_work_meters(
                 |s| s.delivered,
             ),
         ];
+        let outbox = meters.keep(outbox);
         for (name, description, read) in counters {
-            let outbox = std::sync::Arc::clone(&outbox);
-            let _ = meter
-                .u64_observable_counter(name)
-                .with_description(description)
-                .with_callback(move |observer| observer.observe(read(&outbox.snapshot()), &[]))
-                .build();
+            meters.counter(name, description, &outbox, move |outbox| {
+                read(&outbox.snapshot())
+            });
         }
     }
     if let Some(timer) = timer {
@@ -748,116 +911,215 @@ pub fn register_work_meters(
                 |s| s.fired,
             ),
         ];
+        let timer = meters.keep(timer);
         for (name, description, read) in counters {
-            let timer = std::sync::Arc::clone(&timer);
-            let _ = meter
-                .u64_observable_counter(name)
-                .with_description(description)
-                .with_callback(move |observer| observer.observe(read(&timer.snapshot()), &[]))
-                .build();
+            meters.counter(name, description, &timer, move |timer| {
+                read(&timer.snapshot())
+            });
         }
     }
 }
 
 /// The `sutra.audit.transport.dropped` counter: transport audit events dropped on a full journal
-/// queue, read from the process-wide registry. Registered ONCE per boot from `serve`, only when
-/// telemetry metrics are wired; fail-open like every meter here.
-pub fn register_transport_audit_meters() {
-    let meter: Meter = global::meter("sutra-engine");
-    let _ = meter
-        .u64_observable_counter(names::METRIC_AUDIT_TRANSPORT_DROPPED)
-        .with_description(
-            "Audit events a transport wrote that were dropped because the journal's queue was \
-             full.",
-        )
-        .with_callback(|observer| {
-            observer.observe(sutra_channels::transport_audit().dropped_total(), &[]);
-        })
-        .build();
+/// queue, read from the engine's `registry` and, by the first engine of the process, from the
+/// process-wide one. Registered ONCE per
+/// boot from `serve`, only when telemetry metrics are wired; fail-open like every meter here.
+pub fn register_transport_audit_meters(
+    meters: &EngineMeters,
+    registry: std::sync::Arc<sutra_channels::TransportAuditRegistry>,
+) {
+    // The process-wide registry is counted by the first engine alone, so that it is counted once.
+    let first = meters.label.is_none();
+    let registry = meters.keep(registry);
+    meters.counter(
+        names::METRIC_AUDIT_TRANSPORT_DROPPED,
+        "Audit events a transport wrote that were dropped because the journal's queue was full.",
+        &registry,
+        move |registry| {
+            let process = if first {
+                sutra_channels::transport_audit().dropped_total()
+            } else {
+                0
+            };
+            registry.dropped_total() + process
+        },
+    );
+}
+
+/// `sutra.audit.redaction.off`: 1 while the redaction-off window is open. Called once per boot
+/// from `serve`, only when telemetry metrics are wired.
+pub fn register_redaction_meter(
+    meters: &EngineMeters,
+    window: std::sync::Arc<sutra_channels::RedactionWindow>,
+) {
+    let window = meters.keep(window);
+    meters.gauge(
+        METRIC_AUDIT_REDACTION_OFF,
+        "1 while redaction is off: logs, traces and audit records are clear.",
+        &window,
+        |window| u64::from(window.open_until().is_some()),
+    );
+}
+
+/// The name of [`register_redaction_meter`]'s gauge.
+const METRIC_AUDIT_REDACTION_OFF: &str = "sutra.audit.redaction.off";
+
+/// The hand-over of audit records, by `sink`: `sutra.audit.hand_over.rows`, `.bytes`,
+/// `.oldest_seconds` and `.open`. They show what this engine's shipping tasks noted last and ask
+/// no database. Called once per boot from `serve`, only when telemetry metrics are wired.
+pub(crate) fn register_audit_hand_over_meters(
+    meters: &EngineMeters,
+    link: crate::audit_hand_over::HandOverLink,
+) {
+    use crate::audit_hand_over as hand_over;
+    let link = meters.keep(link);
+    let gauge = |name: &'static str,
+                 description: &'static str,
+                 read: fn(&hand_over::HandOverLink, &str) -> u64| {
+        let (link, label) = (Weak::clone(&link), meters.label.clone());
+        let _ = meters
+            .meter
+            .u64_observable_gauge(name)
+            .with_description(description)
+            .with_callback(move |observer| {
+                let Some(link) = link.upgrade() else {
+                    return;
+                };
+                for sink in link.sinks() {
+                    let mut attributes = vec![KeyValue::new("sink", sink.to_string())];
+                    attributes.extend(label.clone());
+                    observer.observe(read(&link, sink), &attributes);
+                }
+            })
+            .build();
+    };
+    gauge(
+        hand_over::METRIC_AUDIT_HAND_OVER_ROWS,
+        "Rows of audit records that wait to be shipped.",
+        |link, sink| link.figures(sink).rows,
+    );
+    gauge(
+        hand_over::METRIC_AUDIT_HAND_OVER_BYTES,
+        "Bytes of audit records that wait to be shipped.",
+        |link, sink| link.figures(sink).bytes,
+    );
+    gauge(
+        hand_over::METRIC_AUDIT_HAND_OVER_OLDEST,
+        "Age in seconds of the oldest waiting row.",
+        |link, sink| link.figures(sink).oldest.map_or(0, hand_over::age_seconds),
+    );
+    gauge(
+        hand_over::METRIC_AUDIT_HAND_OVER_OPEN,
+        "1 while passes hand their records over, 0 while they take the spool.",
+        |link, sink| u64::from(link.switch.is_open(sink)),
+    );
 }
 
 /// Register the audit spool's observable instruments: `sutra.audit.spool.healthy`,
 /// `sutra.audit.spool.unshipped_bytes`, `sutra.audit.spool.corrupt`,
+/// `sutra.audit.attempts_undecided{reason}`, `sutra.audit.rows_dropped`,
+/// `sutra.audit.records_truncated`,
 /// `sutra.audit.undeliverable{sink,deployment.id}`, `sutra.audit.ship.failures{sink}`,
 /// `sutra.audit.ship.lag{sink}` and, with a JSONL store, `sutra.audit.replay_duplicates_dropped`.
 /// Called once per boot from `serve`, only when telemetry metrics are wired.
 pub fn register_audit_spool_meters(
-    metrics: std::sync::Arc<sutra_channels::AuditSpoolMetrics>,
+    meters: &EngineMeters,
+    figures: AuditFigures,
     healthy: sutra_channels::AuditSpoolSender,
-    replay_duplicates: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) {
-    use std::sync::Arc;
     use sutra_channels::audit_spool as spool;
-    let meter: Meter = global::meter("sutra-engine");
-    let _ = meter
-        .u64_observable_gauge(spool::METRIC_AUDIT_SPOOL_HEALTHY)
-        .with_description("1 while the audit spool can sync; 0 while step commits fail on it.")
-        .with_callback(move |observer| observer.observe(u64::from(healthy.healthy()), &[]))
-        .build();
-    let m = Arc::clone(&metrics);
-    let _ = meter
-        .u64_observable_gauge(spool::METRIC_AUDIT_SPOOL_UNSHIPPED_BYTES)
-        .with_description("Bytes of audit spool segments not yet shipped by every store.")
-        .with_callback(move |observer| observer.observe(m.unshipped_bytes(), &[]))
-        .build();
-    let m = Arc::clone(&metrics);
-    let _ = meter
-        .u64_observable_counter(spool::METRIC_AUDIT_ATTEMPTS_ABORTED)
-        .with_description(
-            "Audit records of attempts whose step did not commit, dropped by the shippers.",
-        )
-        .with_callback(move |observer| observer.observe(m.attempts_aborted(), &[]))
-        .build();
-    let m = Arc::clone(&metrics);
-    let _ = meter
-        .u64_observable_counter(spool::METRIC_AUDIT_SPOOL_CORRUPT)
-        .with_description("Audit spool records that did not parse (their segment is quarantined).")
-        .with_callback(move |observer| observer.observe(m.corrupt(), &[]))
-        .build();
-    let m = Arc::clone(&metrics);
-    let _ = meter
-        .u64_observable_counter(spool::METRIC_AUDIT_UNDELIVERABLE)
-        .with_description(
-            "Audit events whose store is not configured on this engine (not written).",
-        )
-        .with_callback(move |observer| {
-            for ((sink, deployment), count) in m.undeliverable() {
-                observer.observe(
-                    count,
-                    &[
-                        KeyValue::new("sink", sink),
-                        KeyValue::new("deployment.id", deployment),
-                    ],
-                );
-            }
-        })
-        .build();
-    let m = Arc::clone(&metrics);
-    let _ = meter
-        .u64_observable_counter(spool::METRIC_AUDIT_SHIP_FAILURES)
-        .with_description("Failed attempts to ship a batch of audit records into a store.")
-        .with_callback(move |observer| {
-            for (sink, count) in m.ship_failures() {
-                observer.observe(count, &[KeyValue::new("sink", sink)]);
-            }
-        })
-        .build();
-    let m = Arc::clone(&metrics);
-    let _ = meter
+    let healthy = meters.keep(healthy);
+    meters.gauge(
+        spool::METRIC_AUDIT_SPOOL_HEALTHY,
+        "1 while the audit spool can sync; 0 while step commits fail on it.",
+        &healthy,
+        |healthy| u64::from(healthy.healthy()),
+    );
+    let AuditFigures {
+        spool: metrics,
+        replay_duplicates,
+        rows_dropped,
+        records_truncated,
+    } = figures;
+    let metrics = meters.keep(metrics);
+    meters.gauge(
+        spool::METRIC_AUDIT_SPOOL_UNSHIPPED_BYTES,
+        "Bytes of audit spool segments not yet shipped by every store.",
+        &metrics,
+        |m| m.unshipped_bytes(),
+    );
+    meters.counter(
+        spool::METRIC_AUDIT_ATTEMPTS_ABORTED,
+        "Audit records of attempts whose step did not commit, dropped by the shippers.",
+        &metrics,
+        |m| m.attempts_aborted(),
+    );
+    meters.counter_by(
+        spool::METRIC_AUDIT_ATTEMPTS_UNDECIDED,
+        "Attempts whose records were kept although nobody can say whether the step committed.",
+        &metrics,
+        |m| m.attempts_undecided(),
+        |reason| vec![KeyValue::new("reason", reason)],
+    );
+    meters.counter(
+        crate::audit_sinks::METRIC_AUDIT_ROWS_DROPPED,
+        "Shipped audit rows the audit database did not store.",
+        &meters.keep(rows_dropped),
+        |dropped| dropped.load(Ordering::Relaxed),
+    );
+    meters.counter(
+        crate::audit_otel::METRIC_AUDIT_RECORDS_TRUNCATED,
+        "Audit records shortened for the telemetry store.",
+        &meters.keep(records_truncated),
+        |truncated| truncated.load(Ordering::Relaxed),
+    );
+    meters.counter(
+        spool::METRIC_AUDIT_SPOOL_CORRUPT,
+        "Audit spool records that did not parse (each is skipped).",
+        &metrics,
+        |m| m.corrupt(),
+    );
+    meters.counter_by(
+        spool::METRIC_AUDIT_UNDELIVERABLE,
+        "Audit events whose store is not configured on this engine (not written).",
+        &metrics,
+        |m| m.undeliverable(),
+        |(sink, deployment)| {
+            vec![
+                KeyValue::new("sink", sink),
+                KeyValue::new("deployment.id", deployment),
+            ]
+        },
+    );
+    meters.counter_by(
+        spool::METRIC_AUDIT_SHIP_FAILURES,
+        "Failed attempts to ship a batch of audit records into a store.",
+        &metrics,
+        |m| m.ship_failures(),
+        |sink| vec![KeyValue::new("sink", sink)],
+    );
+    let (lag, label) = (Weak::clone(&metrics), meters.label.clone());
+    let _ = meters
+        .meter
         .u64_observable_gauge(spool::METRIC_AUDIT_SHIP_LAG)
         .with_description("Audit records durable in the spool and not yet shipped, per store.")
         .with_callback(move |observer| {
-            for (sink, lag) in m.ship_lag() {
-                observer.observe(lag, &[KeyValue::new("sink", sink)]);
+            if let Some(metrics) = lag.upgrade() {
+                for (sink, waiting) in metrics.ship_lag() {
+                    let mut attributes = vec![KeyValue::new("sink", sink)];
+                    attributes.extend(label.clone());
+                    observer.observe(waiting, &attributes);
+                }
             }
         })
         .build();
     if let Some(dropped) = replay_duplicates {
-        let _ = meter
-            .u64_observable_counter(spool::METRIC_AUDIT_REPLAY_DUPLICATES_DROPPED)
-            .with_description("Re-emitted audit events the JSONL file store dropped as duplicates.")
-            .with_callback(move |observer| observer.observe(dropped.load(Ordering::Relaxed), &[]))
-            .build();
+        meters.counter(
+            spool::METRIC_AUDIT_REPLAY_DUPLICATES_DROPPED,
+            "Re-emitted audit events the JSONL file store dropped as duplicates.",
+            &meters.keep(dropped),
+            |dropped| dropped.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -873,18 +1135,30 @@ pub fn register_audit_spool_meters(
 /// callbacks always read the live lanes. Fail-open like every meter here: without an
 /// installed provider the instruments are no-ops. The instrument handles are dropped
 /// deliberately — a registered observable callback is owned by the SDK pipeline.
-pub fn register_shard_router_meters(metrics: std::sync::Arc<sutra_channels::ShardRouterMetrics>) {
-    use std::sync::Arc;
-    let meter: Meter = global::meter("sutra-engine");
-    let shard_attr = |index: usize| [KeyValue::new(names::ATTR_SHARD, index as i64)];
+pub fn register_shard_router_meters(
+    meters: &EngineMeters,
+    metrics: std::sync::Arc<sutra_channels::ShardRouterMetrics>,
+) {
+    let meter = &meters.meter;
+    let metrics = meters.keep(metrics);
+    let label = meters.label.clone();
+    let shard_attr = move |index: usize| {
+        let mut attributes = vec![KeyValue::new(names::ATTR_SHARD, index as i64)];
+        attributes.extend(label.clone());
+        attributes
+    };
 
-    let m = Arc::clone(&metrics);
+    let (m, attributes_of) = (Weak::clone(&metrics), shard_attr.clone());
     let _ = meter
         .i64_observable_gauge(names::METRIC_ENGINE_SHARD_QUEUE_DEPTH)
         .with_description("Per-shard engine mailbox depth (enqueued, not yet dequeued).")
         .with_callback(move |observer| {
+            let Some(m) = m.upgrade() else { return };
             for (index, lane) in m.lanes().iter().enumerate() {
-                observer.observe(lane.queue_depth.load(Ordering::Relaxed), &shard_attr(index));
+                observer.observe(
+                    lane.queue_depth.load(Ordering::Relaxed),
+                    &attributes_of(index),
+                );
             }
         })
         .build();
@@ -918,21 +1192,22 @@ pub fn register_shard_router_meters(metrics: std::sync::Arc<sutra_channels::Shar
         },
     ];
     for counter in counters {
-        let m = Arc::clone(&metrics);
+        let (m, attributes_of) = (Weak::clone(&metrics), shard_attr.clone());
         let read = counter.read;
         let _ = meter
             .u64_observable_counter(counter.name)
             .with_description(counter.description)
             .with_callback(move |observer| {
+                let Some(m) = m.upgrade() else { return };
                 for (index, lane) in m.lanes().iter().enumerate() {
-                    observer.observe(read(lane), &shard_attr(index));
+                    observer.observe(read(lane), &attributes_of(index));
                 }
             })
             .build();
     }
 
     // Claim bounces: ONE meter, split by the `path` dimension — the §4 mis-route alarm.
-    let m = Arc::clone(&metrics);
+    let m = Weak::clone(&metrics);
     let _ = meter
         .u64_observable_counter(names::METRIC_ENGINE_SHARD_CLAIM_BOUNCES)
         .with_description(
@@ -940,21 +1215,16 @@ pub fn register_shard_router_meters(metrics: std::sync::Arc<sutra_channels::Shar
              correct N>1 rollout outside genuine cross-replica contention.",
         )
         .with_callback(move |observer| {
+            let Some(m) = m.upgrade() else { return };
             for (index, lane) in m.lanes().iter().enumerate() {
-                observer.observe(
-                    lane.claim_bounce_relay.load(Ordering::Relaxed),
-                    &[
-                        KeyValue::new(names::ATTR_SHARD, index as i64),
-                        KeyValue::new(names::ATTR_CLAIM_BOUNCE_PATH, "relay"),
-                    ],
-                );
-                observer.observe(
-                    lane.claim_bounce_timer.load(Ordering::Relaxed),
-                    &[
-                        KeyValue::new(names::ATTR_SHARD, index as i64),
-                        KeyValue::new(names::ATTR_CLAIM_BOUNCE_PATH, "timer"),
-                    ],
-                );
+                for (path, bounces) in [
+                    ("relay", &lane.claim_bounce_relay),
+                    ("timer", &lane.claim_bounce_timer),
+                ] {
+                    let mut attributes = shard_attr(index);
+                    attributes.push(KeyValue::new(names::ATTR_CLAIM_BOUNCE_PATH, path));
+                    observer.observe(bounces.load(Ordering::Relaxed), &attributes);
+                }
             }
         })
         .build();
@@ -971,6 +1241,8 @@ pub fn register_shard_router_meters(metrics: std::sync::Arc<sutra_channels::Shar
 /// `node.type`/`node.id`; task meters add `task.name`.
 pub struct OtelMetricsListener {
     labels: Vec<String>,
+    /// The engine's attribute, where it has one ([`Self::with_engine`]).
+    engine: Option<KeyValue>,
     instance_started: Counter<u64>,
     instance_completed: Counter<u64>,
     instance_suspended: Counter<u64>,
@@ -1080,9 +1352,13 @@ impl OtelMetricsListener {
     /// Instruments resolve through the GLOBAL meter provider — [`init`] must have run
     /// (otherwise they are no-ops, which is exactly the fail-open posture).
     pub fn new(labels: Vec<String>) -> OtelMetricsListener {
-        let meter: Meter = global::meter("sutra-engine");
+        OtelMetricsListener::on(&global::meter("sutra-engine"), labels)
+    }
+
+    fn on(meter: &Meter, labels: Vec<String>) -> OtelMetricsListener {
         OtelMetricsListener {
             labels,
+            engine: None,
             instance_started: meter.u64_counter(names::METRIC_INSTANCE_STARTED).build(),
             instance_completed: meter.u64_counter(names::METRIC_INSTANCE_COMPLETED).build(),
             instance_suspended: meter.u64_counter(names::METRIC_INSTANCE_SUSPENDED).build(),
@@ -1104,6 +1380,13 @@ impl OtelMetricsListener {
         }
     }
 
+    /// Report for one engine: every figure carries its attribute where it has one. Call it
+    /// before [`Self::with_coverage`], so that the coverage gauge carries it too.
+    pub fn with_engine(mut self, meters: &EngineMeters) -> Self {
+        self.engine = meters.label.clone();
+        self
+    }
+
     /// Wire the event-driven `sutra.coverage.percent` gauge. The instrument is a
     /// SYNCHRONOUS gauge (`meter.f64_gauge`): the listener `.record()`s it on the actor
     /// thread on each new mark and once at activation — there is no observable callback, so
@@ -1121,13 +1404,14 @@ impl OtelMetricsListener {
         let mut coverage = HashMap::new();
         for meta in metas {
             let key = (meta.deployment_id.clone(), meta.process_id.clone());
-            let attrs = coverage_attrs(
+            let mut attrs = coverage_attrs(
                 &meta.deployment_id,
                 &meta.process_id,
                 meta.tenant,
                 meta.module,
                 meta.version,
             );
+            attrs.extend(self.engine.clone());
             coverage.insert(
                 key,
                 CoverageState {
@@ -1198,28 +1482,33 @@ impl OtelMetricsListener {
                 attrs.push(KeyValue::new(label.clone(), value.clone()));
             }
         }
+        attrs.extend(self.engine.clone());
         attrs
     }
 
     fn token_attrs(&self, event: &TokenEvent) -> Vec<KeyValue> {
-        vec![
+        let mut attrs = vec![
             KeyValue::new(
                 names::ATTR_DEPLOYMENT_ID,
                 event.deployment.value().to_string(),
             ),
             KeyValue::new(names::ATTR_NODE_TYPE, event.node_type.clone()),
             KeyValue::new(names::ATTR_NODE_ID, event.node_id.clone()),
-        ]
+        ];
+        attrs.extend(self.engine.clone());
+        attrs
     }
 
     fn task_attrs(&self, event: &TaskEvent) -> Vec<KeyValue> {
-        vec![
+        let mut attrs = vec![
             KeyValue::new(
                 names::ATTR_DEPLOYMENT_ID,
                 event.deployment.value().to_string(),
             ),
             KeyValue::new(names::ATTR_TASK_NAME, event.task_name.clone()),
-        ]
+        ];
+        attrs.extend(self.engine.clone());
+        attrs
     }
 }
 
@@ -1811,10 +2100,30 @@ mod tests {
             module_version: "1.0.0".to_string(),
             audit_sink: None,
             correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
         };
         listener.on_instance_started(&event);
         listener.on_instance_completed(&event);
         listener.on_path_covered(&event, "happy");
+    }
+
+    /// Metric attributes hold identity and allowlisted labels, never content: a redaction-off
+    /// window has nothing to unmask in them.
+    #[test]
+    fn a_window_leaves_metric_attributes_alone() {
+        let listener = OtelMetricsListener::new(default_metric_labels());
+        let masked = instance_event("dep-0000000000000000000000c1", "p");
+        let mut windowed = masked.clone();
+        windowed.clear = Some(Box::new(sutra_executor::listener::ClearAudit {
+            correlation: BTreeMap::from([("tenant".to_string(), "K-1".to_string())]),
+            payload_json: Some("{\"tenant\":\"K-1\"}".to_string()),
+            failure: None,
+        }));
+        assert_eq!(
+            listener.instance_attrs(&masked),
+            listener.instance_attrs(&windowed)
+        );
     }
 
     // ---- coverage-percent gauge (event-driven) --------------------------------------
@@ -1847,6 +2156,8 @@ mod tests {
             module_version: "1.0.0".to_string(),
             audit_sink: None,
             correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
         }
     }
 
@@ -2081,6 +2392,8 @@ mod tests {
             module_version: "1.0.0".to_string(),
             audit_sink: None,
             correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
         };
         let token = TokenEvent {
             deployment: dep.clone(),
@@ -2091,6 +2404,10 @@ mod tests {
             audit_sink: None,
             payload_json: None,
             correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
+            point: None,
+            trace_id: None,
         };
         let task = TaskEvent {
             deployment: dep,
@@ -2124,5 +2441,290 @@ mod tests {
         assert!(all
             .iter()
             .any(|kv| kv.key.as_str() == names::ATTR_TASK_NAME));
+    }
+
+    // ---- the figures of several engines in one process ------------------------------
+
+    use opentelemetry_sdk::metrics::InMemoryMetricExporter;
+
+    /// A provider of the test's own, and where its points arrive.
+    fn collecting() -> (SdkMeterProvider, InMemoryMetricExporter) {
+        let exporter = InMemoryMetricExporter::default();
+        let reader = PeriodicReader::builder(exporter.clone()).build();
+        let provider = SdkMeterProvider::builder().with_reader(reader).build();
+        (provider, exporter)
+    }
+
+    fn meters_of(provider: &SdkMeterProvider, number: u32) -> EngineMeters {
+        use opentelemetry::metrics::MeterProvider as _;
+        EngineMeters::on(provider.meter("sutra-engine"), number)
+    }
+
+    /// `(instrument, value, attributes)`; a histogram's value is its number of records.
+    type Point = (String, f64, Vec<(String, String)>);
+
+    /// One collection.
+    fn collect(provider: &SdkMeterProvider, exporter: &InMemoryMetricExporter) -> Vec<Point> {
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+
+        fn text<'a>(attributes: impl Iterator<Item = &'a KeyValue>) -> Vec<(String, String)> {
+            let mut text: Vec<(String, String)> = attributes
+                .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                .collect();
+            text.sort();
+            text
+        }
+        macro_rules! points_of {
+            ($data:expr, $name:expr, $out:ident) => {
+                match $data {
+                    MetricData::Gauge(gauge) => {
+                        for p in gauge.data_points() {
+                            $out.push(($name, p.value() as f64, text(p.attributes())));
+                        }
+                    }
+                    MetricData::Sum(sum) => {
+                        for p in sum.data_points() {
+                            $out.push(($name, p.value() as f64, text(p.attributes())));
+                        }
+                    }
+                    MetricData::Histogram(histogram) => {
+                        for p in histogram.data_points() {
+                            $out.push(($name, p.count() as f64, text(p.attributes())));
+                        }
+                    }
+                    MetricData::ExponentialHistogram(_) => panic!("no such instrument here"),
+                }
+            };
+        }
+
+        exporter.reset();
+        provider.force_flush().expect("flush");
+        let mut out: Vec<Point> = Vec::new();
+        for resource in exporter.get_finished_metrics().expect("finished metrics") {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let name = metric.name().to_string();
+                    match metric.data() {
+                        AggregatedMetrics::U64(data) => points_of!(data, name.clone(), out),
+                        AggregatedMetrics::I64(data) => points_of!(data, name.clone(), out),
+                        AggregatedMetrics::F64(data) => points_of!(data, name.clone(), out),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn two_engines_report_their_own_figures() {
+        let (provider, exporter) = collecting();
+        let first = meters_of(&provider, 0);
+        let second = meters_of(&provider, 1);
+        register_claim_meters(&first, || 3);
+        register_claim_meters(&second, || 5);
+
+        let mut points: Vec<(u64, Vec<(String, String)>)> = collect(&provider, &exporter)
+            .into_iter()
+            .map(|(_, value, attributes)| (value as u64, attributes))
+            .collect();
+        points.sort();
+        let second = vec![("engine.number".to_string(), "1".to_string())];
+        assert_eq!(points, vec![(3, Vec::new()), (5, second)]);
+    }
+
+    #[test]
+    fn a_stopped_engine_reports_no_more() {
+        let (provider, exporter) = collecting();
+        let stopped = meters_of(&provider, 1);
+        let dropped = Arc::new(AtomicU64::new(7));
+        let state = stopped.keep(Arc::clone(&dropped));
+        stopped.counter(
+            crate::audit_sinks::METRIC_AUDIT_ROWS_DROPPED,
+            "rows",
+            &state,
+            |dropped| dropped.load(Ordering::Relaxed),
+        );
+        assert_eq!(collect(&provider, &exporter).len(), 1);
+
+        drop(stopped);
+        assert!(state.upgrade().is_none(), "the engine's state is freed");
+        assert_eq!(Arc::strong_count(&dropped), 1);
+        assert_eq!(collect(&provider, &exporter), Vec::new());
+    }
+
+    /// A store that takes nothing, so that the shipper counts failures and a lag.
+    struct Unreachable;
+
+    impl sutra_channels::AuditSink for Unreachable {
+        fn name(&self) -> &str {
+            "jsonl"
+        }
+
+        fn ship<'a>(
+            &'a self,
+            _spool_id: &'a str,
+            _records: &'a [sutra_channels::SpoolRecord],
+        ) -> sutra_channels::BoxFuture<'a, Result<(), sutra_channels::Diagnostic>> {
+            Box::pin(async {
+                Err(sutra_channels::Diagnostic::error(
+                    sutra_channels::AUDIT_SINK_WRITE_FAILED,
+                    "unreachable",
+                ))
+            })
+        }
+    }
+
+    /// A spool whose metrics have an entry in every map, with its shipper still trying.
+    async fn a_failing_spool(
+        dir: &std::path::Path,
+    ) -> (sutra_channels::AuditSpool, sutra_channels::ShipperHandle) {
+        let spool = sutra_channels::AuditSpool::open(sutra_channels::AuditSpoolConfig {
+            dir: dir.to_path_buf(),
+            sync_linger: std::time::Duration::ZERO,
+            sinks: ["jsonl".to_string()].into_iter().collect(),
+            ..Default::default()
+        })
+        .expect("spool opens");
+        let sender = spool.sender();
+        for sink in ["jsonl", "sql"] {
+            sender.append(sutra_channels::AuditEvent {
+                deployment_id: "dep-000000000000000000000001".into(),
+                instance_id: "i-1".into(),
+                at: "2026-07-19T12:00:00Z".into(),
+                event_type: "NODE_ENTERED".into(),
+                sink: sink.into(),
+                ..Default::default()
+            });
+        }
+        sender.barrier().await.expect("synced");
+        spool.metrics().count_undecided("behind");
+        let shipper = sutra_channels::spawn_audit_shipper(
+            &tokio::runtime::Handle::current(),
+            &spool,
+            Arc::new(Unreachable),
+            Default::default(),
+        );
+        let metrics = spool.metrics();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while metrics.ship_failures().is_empty() || metrics.ship_lag().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the shipper fails");
+        (spool, shipper)
+    }
+
+    /// Everything an engine registers, driven so that each instrument has a point.
+    fn everything(
+        meter: Meter,
+        meters: &EngineMeters,
+        spool: &sutra_channels::AuditSpool,
+    ) -> OtelMetricsListener {
+        use sutra_executor::DeploymentId;
+
+        register_outbox_meters(meters, || (1, 2));
+        register_claim_meters(meters, || 3);
+        register_work_meters(meters, Some(Arc::default()), Some(Arc::default()));
+        register_transport_audit_meters(meters, Arc::default());
+        register_redaction_meter(meters, Arc::default());
+        let figures = AuditFigures {
+            spool: spool.metrics(),
+            replay_duplicates: Some(Arc::default()),
+            rows_dropped: Arc::default(),
+            records_truncated: Arc::default(),
+        };
+        register_audit_spool_meters(meters, figures, spool.sender());
+        register_audit_hand_over_meters(meters, crate::audit_hand_over::HandOverLink::idle("sql"));
+        register_shard_router_meters(meters, Arc::new(sutra_channels::ShardRouterMetrics::new(1)));
+        outbox_delivery_lag_observer_for(meters)(sutra_channels::DeliveryObservation {
+            scheme: "file".into(),
+            lag: std::time::Duration::from_millis(1),
+            attempt: 0,
+        });
+
+        let dep = "dep-0000000000000000000000a1";
+        let listener = OtelMetricsListener::on(&meter, default_metric_labels())
+            .with_engine(meters)
+            .with_coverage(
+                &meter,
+                vec![coverage_meta(
+                    dep,
+                    "pay",
+                    &["path-a"],
+                    Some("acme"),
+                    None,
+                    None,
+                )],
+            );
+        let instance = instance_event(dep, "pay");
+        listener.apply_initial_coverage(&InitialCoverage::new());
+        listener.on_instance_started(&instance);
+        listener.on_instance_completed(&instance);
+        listener.on_instance_suspended(&instance);
+        listener.on_instance_resumed(&instance);
+        listener.on_path_covered(&instance, "path-a");
+        let token = TokenEvent {
+            deployment: DeploymentId::of(dep).expect("valid deployment id"),
+            labels: BTreeMap::new(),
+            instance_id: "i-1".to_string(),
+            node_id: "serviceTask_1".to_string(),
+            node_type: "serviceTask".to_string(),
+            audit_sink: None,
+            payload_json: None,
+            correlation: Default::default(),
+            masked: Default::default(),
+            clear: None,
+            point: None,
+            trace_id: None,
+        };
+        listener.on_token_entered(&token);
+        listener.on_token_left(&token);
+        let task = TaskEvent {
+            deployment: DeploymentId::of(dep).expect("valid deployment id"),
+            labels: BTreeMap::new(),
+            instance_id: "i-1".to_string(),
+            task_name: "channel.send".to_string(),
+            duration_nanos: 1_000,
+        };
+        listener.on_task_invoked(&task);
+        listener.on_task_completed(&task);
+        listener.on_task_failed(
+            &task,
+            &sutra_bpmn::SutraError::new("SUTRA.TEST.FAILED", "failed"),
+        );
+        listener
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_engine_has_no_label() {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let dir = std::env::temp_dir().join(format!("sutra-meters-{}", uuid::Uuid::new_v4()));
+        let (spool, shipper) = a_failing_spool(&dir).await;
+        let mut instruments = Vec::new();
+        for number in [0, 1] {
+            let (provider, exporter) = collecting();
+            let meters = meters_of(&provider, number);
+            let _listener = everything(provider.meter("sutra-engine"), &meters, &spool);
+            let points = collect(&provider, &exporter);
+            for (name, _, attributes) in &points {
+                let label = attributes.iter().find(|(key, _)| key == "engine.number");
+                assert_eq!(
+                    label.map(|(_, value)| value.as_str()),
+                    (number > 0).then_some("1"),
+                    "{name} of engine {number}"
+                );
+            }
+            let names: BTreeSet<String> = points.into_iter().map(|(name, ..)| name).collect();
+            instruments.push(names);
+        }
+        assert_eq!(instruments[0], instruments[1]);
+        // The outbox, work, transport, window, spool, hand-over, shard, lag and listener
+        // instruments.
+        assert_eq!(instruments[0].len(), 49, "{:?}", instruments[0]);
+        shipper.shutdown(std::time::Duration::ZERO).await;
+        spool.shutdown().expect("spool closes");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

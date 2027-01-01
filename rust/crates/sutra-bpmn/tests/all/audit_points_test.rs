@@ -57,6 +57,7 @@ fn every_variant() -> Vec<(Node, bool)> {
         ),
         (
             Node::EndEvent {
+                throws: None,
                 id: n(),
                 name: None,
             },

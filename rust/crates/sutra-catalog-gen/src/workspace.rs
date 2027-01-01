@@ -183,6 +183,7 @@ fn build_crate(
             trait_impls: p.trait_impls,
             uses: p.uses,
             child_mods: p.child_mods,
+            redactors: p.redactors,
         });
     }
 

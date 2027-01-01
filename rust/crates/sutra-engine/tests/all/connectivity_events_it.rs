@@ -234,16 +234,14 @@ fn instant(text: &serde_json::Value) -> time::OffsetDateTime {
 #[ignore = "docker"]
 async fn the_package_receives_the_outage_start_and_end_of_its_amqp_channels() {
     // `RUST_LOG` shows the engine's side of a failure.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_test_writer()
-        .try_init();
+    crate::log_capture::install();
     let broker = tokio::task::spawn_blocking(Broker::start).await.unwrap();
     let (_pool, url) = fresh_db().await;
     let (sink, capture) = capture_server().await;
     std::env::set_var("CONNECTIVITY_IT_USER", "artemis");
     std::env::set_var("CONNECTIVITY_IT_PASSWORD", "artemis");
     std::env::set_var("CONNECTIVITY_IT_CAPTURE", sink.to_string());
+    // The transport reads these two itself; every broker of this kind in the binary has this user.
     std::env::set_var("SUTRA_SINK_AMQP_USERNAME", "artemis");
     std::env::set_var("SUTRA_SINK_AMQP_PASSWORD", "artemis");
 

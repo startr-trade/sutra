@@ -33,6 +33,8 @@ axum = { version = "0.8", default-features = false }
 [dev-dependencies]
 # The media-reference tests seal objects the way a recording transport does.
 sutra-crypto = { path = "../sutra-crypto" }
+# The two-engine tests build real engine handles, each over an empty channel engine.
+sutra-executor = { path = "../sutra-executor" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 # The docker-gated job-table tests: a postgres container migrated with the engine SQL.

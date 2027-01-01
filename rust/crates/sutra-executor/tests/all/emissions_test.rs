@@ -550,3 +550,147 @@ async fn reply_carries_author_declared_headers_feel_resolved() {
         "a reply leg carries author headers too (it is itself a coverage hop)"
     );
 }
+
+// ---- end events that throw ----------------------------------------------------------------------
+
+/// `S -> E`, where `E` ends with `definition`, the given `q:` elements and a reply.
+fn throwing_end(definition: &str, send: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:q="urn:sutra:q:1.0">
+          <bpmn:signal id="sig" name="settled"/>
+          <bpmn:process id="p1">
+            <bpmn:startEvent id="S"/>
+            <bpmn:endEvent id="E">
+              <bpmn:extensionElements>
+                {send}
+                <q:reply mode="native" destination="https://example.com/cb"/>
+              </bpmn:extensionElements>
+              {definition}
+            </bpmn:endEvent>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="E"/>
+          </bpmn:process>
+        </bpmn:definitions>"#
+    )
+}
+
+/// The destinations of what the run of `bpmn` emitted, sorted.
+async fn emitted_to(bpmn: &str) -> Vec<String> {
+    let sink = Rc::new(CollectingSink::new());
+    let executor = TokenExecutor::builder(TaskRegistry::new())
+        .with_emission_sink(Rc::clone(&sink) as Rc<dyn EmissionSink>)
+        .build();
+    executor
+        .execute_sync(&proc(bpmn, "p1"), vars(&[("payload.body", string("ok"))]))
+        .await
+        .expect("the run completes");
+    let mut out: Vec<String> = sink
+        .emissions()
+        .iter()
+        .map(|e| e.destination.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+const SENDS: &str = r#"<q:send destination="https://example.com/thrown"/>"#;
+const BOTH: [&str; 2] = ["https://example.com/cb", "https://example.com/thrown"];
+
+#[tokio::test]
+async fn a_message_end_event_sends() {
+    let definition = "<bpmn:messageEventDefinition/>";
+    assert_eq!(emitted_to(&throwing_end(definition, SENDS)).await, BOTH);
+    // A stored package with nothing to send ends there all the same.
+    assert_eq!(
+        emitted_to(&throwing_end(definition, "")).await,
+        ["https://example.com/cb"]
+    );
+}
+
+#[tokio::test]
+async fn a_signal_end_event_sends() {
+    let definition = r#"<bpmn:signalEventDefinition signalRef="sig"/>"#;
+    assert_eq!(emitted_to(&throwing_end(definition, SENDS)).await, BOTH);
+}
+
+#[tokio::test]
+async fn an_end_event_whose_token_was_taken_sends_no_reply() {
+    let raising = |interrupting: bool| {
+        format!(
+            r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:q="urn:sutra:q:1.0">
+          <bpmn:escalation id="esc" escalationCode="ESC"/>
+          <bpmn:process id="p1">
+            <bpmn:startEvent id="S"/>
+            <bpmn:manualTask id="Guarded"/>
+            <bpmn:boundaryEvent id="B" attachedToRef="Guarded" cancelActivity="{interrupting}">
+              <bpmn:escalationEventDefinition escalationRef="esc"/>
+            </bpmn:boundaryEvent>
+            <bpmn:endEvent id="E">
+              <bpmn:extensionElements>
+                <q:reply mode="native" destination="https://example.com/cb"/>
+              </bpmn:extensionElements>
+              <bpmn:escalationEventDefinition escalationRef="esc"/>
+            </bpmn:endEvent>
+            <bpmn:endEvent id="Caught"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Guarded"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="Guarded" targetRef="E"/>
+            <bpmn:sequenceFlow id="f3" sourceRef="B" targetRef="Caught"/>
+          </bpmn:process>
+        </bpmn:definitions>"#
+        )
+    };
+    assert!(emitted_to(&raising(true)).await.is_empty());
+    assert_eq!(
+        emitted_to(&raising(false)).await,
+        ["https://example.com/cb"]
+    );
+}
+
+#[tokio::test]
+async fn no_header_without_a_cycle() {
+    let bpmn = r#"<?xml version="1.0"?>
+        <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:q="urn:sutra:q:1.0">
+          <bpmn:process id="p1">
+            <bpmn:startEvent id="S"/>
+            <bpmn:sendTask id="Send">
+              <bpmn:extensionElements>
+                <q:send destination="local://acme/pay/v1/in" contentType="text/plain"/>
+              </bpmn:extensionElements>
+            </bpmn:sendTask>
+            <bpmn:endEvent id="E"/>
+            <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="Send"/>
+            <bpmn:sequenceFlow id="f2" sourceRef="Send" targetRef="E"/>
+          </bpmn:process>
+        </bpmn:definitions>"#;
+    let process = proc(bpmn, "p1");
+    let dep = DeploymentId::unresolved();
+    let store = Rc::new(sutra_executor::InMemoryCoverageStore::new());
+    let sink = Rc::new(CollectingSink::new());
+    let executor =
+        TokenExecutor::builder(TaskRegistry::new())
+            .with_emission_sink(Rc::clone(&sink) as Rc<dyn EmissionSink>)
+            .with_coverage_metric_store(
+                Rc::clone(&store) as Rc<dyn sutra_executor::CoverageMetricStore>
+            )
+            .build();
+    let send = || executor.execute_sync(&process, vars(&[("payload.body", string("x"))]));
+
+    send().await.unwrap();
+    store.activate_cycle(dep.value(), "Q4 2026");
+    send().await.unwrap();
+
+    let emissions = sink.emissions();
+    let named: Vec<Option<&str>> = emissions
+        .iter()
+        .map(|e| {
+            e.headers
+                .get(sutra_executor::COVERAGE_CYCLE_HEADER)
+                .map(String::as_str)
+        })
+        .collect();
+    assert_eq!(named, [None, Some("Q4%202026")]);
+}

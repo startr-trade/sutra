@@ -4,7 +4,8 @@
 //!   The newest file of a spool id is the open one. A file rotates before a batch write once it
 //!   is `rotate-bytes` big or `rotate-interval` old.
 //! - A line is [`AuditEvent::to_jsonl`] (the `sutra audit-replay --from-jsonl` contract) plus
-//!   `"diagnosticJson"` and `"spoolRef":"<spoolId>:<n>"`.
+//!   `"diagnosticJson"` and `"spoolRef"`, the record's reference (`<spoolId>:<n>`, or the one it
+//!   brought along).
 //! - A batch is written, then `sync_data`'d. [`AuditSink::recover`] reads the newest file's last
 //!   line, so a crash between a write and the shipper's checkpoint ships nothing twice.
 //! - A record shipped twice (a crash between the write and the checkpoint) is dropped within
@@ -13,7 +14,9 @@
 //!   lost commit re-emits the same seqs under a NEW attempt: both attempts' lines are written
 //!   (the files are append-only), and readers keep, per `(deploymentId, instanceId,
 //!   attemptBase)`, only the latest attempt (`attemptAt`, then `attemptId`), as `sutra
-//!   audit-replay` does. A transport event carries `seq` 0 and no attempt and is never deduped.
+//!   audit-replay` does. A transport event carries `seq` 0 and no attempt: it is dropped by its
+//!   reference instead, since it is repeated when the last line of the file, which `recover`
+//!   goes by, is not one of the spool's.
 //! - With `retention` set, a timer deletes closed files older than it every
 //!   `retention-sweep-interval`. The open file is never deleted.
 
@@ -109,23 +112,169 @@ impl DedupCache {
     }
 }
 
-fn dedup_key(event: &AuditEvent) -> Option<DedupKey> {
-    (event.seq != 0).then(|| {
-        (
-            event.deployment_id.clone(),
-            event.instance_id.clone(),
-            event.seq,
-            event
-                .attempt
-                .as_ref()
-                .map(|a| a.id.clone())
-                .unwrap_or_default(),
-        )
-    })
+/// The key a repeat of `event` is known by: its attempt and number, or, for an event that has
+/// neither (a transport event), its reference.
+fn dedup_key(event: &AuditEvent, reference: &str) -> Option<DedupKey> {
+    let last = match &event.attempt {
+        Some(a) if event.seq != 0 => a.id.clone(),
+        None if event.seq != 0 => String::new(),
+        None => reference.to_string(),
+        Some(_) => return None,
+    };
+    Some((
+        event.deployment_id.clone(),
+        event.instance_id.clone(),
+        event.seq,
+        last,
+    ))
 }
 
-/// One file-store line: the replay contract plus `diagnosticJson` and `spoolRef`.
-pub fn file_line(event: &AuditEvent, spool_id: &str, n: u64) -> String {
+/// Which marked lines [`JsonlFileStore::erase_clear`] empties.
+#[derive(Debug, Clone, Default)]
+pub struct ClearFilter {
+    /// The earliest `at` of a line, included; `None` leaves the end open.
+    pub from: Option<time::OffsetDateTime>,
+    /// The latest `at` of a line, included.
+    pub to: Option<time::OffsetDateTime>,
+    /// Only this deployment's lines.
+    pub deployment_id: Option<String>,
+    /// Only the lines of these instances.
+    pub instances: Option<HashSet<String>>,
+    /// Count, and change nothing.
+    pub dry_run: bool,
+}
+
+/// What [`JsonlFileStore::erase_clear`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClearErased {
+    /// The lines whose values were removed (or would be, on a dry run).
+    pub records: u64,
+    /// The files written anew.
+    pub files_rewritten: u64,
+    /// Files holding such lines that were left as they are: one another spool may have open, or
+    /// the deprecated single file.
+    pub skipped: Vec<PathBuf>,
+}
+
+impl ClearFilter {
+    /// Whether `line` is a marked one, not yet emptied, that the filter takes.
+    fn takes(&self, line: &serde_json::Value) -> bool {
+        if line["redactionOff"] != true || line["clearErased"] == true {
+            return false;
+        }
+        let at = || {
+            time::OffsetDateTime::parse(
+                line["at"].as_str()?,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .ok()
+        };
+        // A line whose time cannot be read is taken: better emptied than left.
+        let in_range = at().is_none_or(|at| {
+            self.from.is_none_or(|from| at >= from) && self.to.is_none_or(|to| at <= to)
+        });
+        in_range
+            && self
+                .deployment_id
+                .as_deref()
+                .is_none_or(|d| line["deploymentId"] == d)
+            && self.instances.as_ref().is_none_or(|ids| {
+                line["instanceId"]
+                    .as_str()
+                    .is_some_and(|id| ids.contains(id))
+            })
+    }
+}
+
+/// A marked line without its values: the payload, the correlation keys, the key and fields of a
+/// named audit point, the text of a failure
+/// (cut to its code) and the keys of an uncorrelated message go; what was masked stays listed.
+fn emptied_line(mut line: serde_json::Value) -> String {
+    let code = line["diagnosticCode"].as_str().unwrap_or("").to_string();
+    let event_type = line["eventType"].as_str().unwrap_or("").to_string();
+    if let Some(object) = line.as_object_mut() {
+        object.remove("payload");
+        object.remove("correlation");
+        // The values of a named audit point.
+        object.remove("key");
+        if let Some(fields) = object.get_mut("fields") {
+            *fields = serde_json::json!({});
+        }
+        let detail = object
+            .get("diagnosticJson")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if let Some(detail) = detail {
+            let kept = if event_type == "INSTANCE_FAILED" {
+                Some(serde_json::json!({ "error": format!("[{code}]") }).to_string())
+            } else if event_type == crate::uncorrelated::UNCORRELATED_EVENT_TYPE {
+                serde_json::from_str::<serde_json::Value>(&detail)
+                    .ok()
+                    .and_then(|mut detail| {
+                        detail.as_object_mut()?.remove("keys");
+                        Some(detail.to_string())
+                    })
+            } else {
+                Some(detail)
+            };
+            object.insert(
+                "diagnosticJson".to_string(),
+                kept.map_or(serde_json::Value::Null, serde_json::Value::String),
+            );
+        }
+        object.insert("clearErased".to_string(), serde_json::Value::Bool(true));
+    }
+    line.to_string()
+}
+
+/// `body` with the lines `filter` takes emptied, every other byte as it was, and how many there
+/// were.
+fn without_clear_values(body: &[u8], filter: &ClearFilter) -> (Vec<u8>, u64) {
+    let mut out = Vec::with_capacity(body.len());
+    let mut emptied = 0;
+    for line in body.split_inclusive(|b| *b == b'\n') {
+        let taken = serde_json::from_slice::<serde_json::Value>(line)
+            .ok()
+            .filter(|value| filter.takes(value));
+        match taken {
+            Some(value) => {
+                emptied += 1;
+                out.extend_from_slice(emptied_line(value).as_bytes());
+                out.push(b'\n');
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    (out, emptied)
+}
+
+/// The temporary file a rewrite of `path` goes through.
+fn rewrite_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+/// Replace the file at `path` with `body`, keeping its modification time, which retention goes
+/// by. After a crash the file is either old or new.
+fn replace_file(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let modified = std::fs::metadata(path)?.modified()?;
+    let temporary = rewrite_path(path);
+    let mut file = private_file_options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)?;
+    file.write_all(body)?;
+    file.sync_all()?;
+    file.set_modified(modified)?;
+    std::fs::rename(&temporary, path)?;
+    sync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+/// One file-store line: the replay contract plus `diagnosticJson` and `spoolRef`, which is
+/// `reference` (see [`SpoolRecord::reference`]).
+pub fn file_line(event: &AuditEvent, reference: &str) -> String {
     let mut line = event.to_jsonl();
     // `to_jsonl` is always one JSON object: extend it before its closing brace.
     line.pop();
@@ -133,7 +282,7 @@ pub fn file_line(event: &AuditEvent, spool_id: &str, n: u64) -> String {
         Some(d) => serde_json::Value::String(d.clone()).to_string(),
         None => "null".to_string(),
     };
-    let spool_ref = serde_json::Value::String(format!("{spool_id}:{n}")).to_string();
+    let spool_ref = serde_json::Value::String(reference.to_string()).to_string();
     line.push_str(&format!(
         ",\"diagnosticJson\":{diagnostic},\"spoolRef\":{spool_ref}}}\n"
     ));
@@ -229,6 +378,22 @@ fn spool_files(dir: &Path, spool_id: &str) -> std::io::Result<Vec<(PathBuf, Syst
     Ok(files)
 }
 
+/// Remove what a rewrite that did not finish left of this spool id's files.
+fn remove_rewrite_leftovers(dir: &Path, spool_id: &str) -> std::io::Result<()> {
+    let prefix = format!("audit-{spool_id}-");
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let leftover = name
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".jsonl.tmp"));
+        if leftover {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Cut a torn final line (no newline, or not JSON) off the file at `path`, as often as needed;
 /// return the last complete line, if any.
 fn truncate_torn_tail(path: &Path) -> std::io::Result<Option<String>> {
@@ -281,6 +446,7 @@ impl JsonlFileStore {
     /// within the window, and start the retention timer when `retention` is set.
     pub fn open(cfg: AuditFilesConfig, spool_id: &str) -> std::io::Result<JsonlFileStore> {
         create_private_dir(&cfg.dir)?;
+        remove_rewrite_leftovers(&cfg.dir, spool_id)?;
         let files = spool_files(&cfg.dir, spool_id)?;
         let mut dedup = DedupCache::new(cfg.dedup_window);
         let now = SystemTime::now();
@@ -295,14 +461,20 @@ impl JsonlFileStore {
                     continue;
                 };
                 let seq = v["seq"].as_u64().unwrap_or(0) as u32;
-                if seq == 0 {
-                    continue;
-                }
+                // Without a number: by the reference, as `dedup_key` does.
+                let last = match (seq, v["attemptId"].as_str()) {
+                    (0, Some(_)) => continue,
+                    (0, None) => match v["spoolRef"].as_str() {
+                        Some(reference) => reference,
+                        None => continue,
+                    },
+                    (_, attempt) => attempt.unwrap_or_default(),
+                };
                 let key = (
                     v["deploymentId"].as_str().unwrap_or_default().to_string(),
                     v["instanceId"].as_str().unwrap_or_default().to_string(),
                     seq,
-                    v["attemptId"].as_str().unwrap_or_default().to_string(),
+                    last.to_string(),
                 );
                 dedup.admit(key, modified);
             }
@@ -380,6 +552,77 @@ impl JsonlFileStore {
         Arc::clone(&self.inner.duplicates_dropped)
     }
 
+    /// Empty the lines written while redaction was off that `filter` takes. The open file is
+    /// closed first; the next batch starts a new one. Writes wait while this runs.
+    pub fn erase_clear(&self, filter: &ClearFilter) -> std::io::Result<ClearErased> {
+        let inner = &self.inner;
+        let mut state = lock(&inner.state);
+        let mut done = ClearErased::default();
+        if let Some(path) = &inner.legacy {
+            // It is open for as long as the store is.
+            let (_, records) = without_clear_values(&std::fs::read(path)?, filter);
+            if records > 0 {
+                done.skipped.push(path.clone());
+            }
+            return Ok(done);
+        }
+        if !filter.dry_run {
+            if let Some(open) = state.open.take() {
+                open.file.sync_all()?;
+            }
+        }
+        // Grouped by spool id: the newest file of another id may be open in its owner.
+        let mut by_spool: std::collections::BTreeMap<String, Vec<(SystemTime, PathBuf)>> =
+            Default::default();
+        for entry in std::fs::read_dir(&inner.cfg.dir)? {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some((spool, stamp)) = name
+                .strip_prefix("audit-")
+                .and_then(|r| r.strip_suffix(".jsonl"))
+                .and_then(|rest| rest.rsplit_once('-'))
+            else {
+                continue;
+            };
+            if let Some(at) = parse_stamp(stamp) {
+                by_spool
+                    .entry(spool.to_string())
+                    .or_default()
+                    .push((at, path.clone()));
+            }
+        }
+        for (spool, mut files) in by_spool {
+            files.sort();
+            let newest_of_another = (spool != inner.spool_id)
+                .then(|| files.last().map(|(_, path)| path.clone()))
+                .flatten();
+            for (_, path) in files {
+                let body = match std::fs::read(&path) {
+                    Ok(body) => body,
+                    // Retention took it.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                let (rewritten, records) = without_clear_values(&body, filter);
+                if records == 0 {
+                    continue;
+                }
+                if newest_of_another.as_ref() == Some(&path) {
+                    done.skipped.push(path);
+                    continue;
+                }
+                done.records += records;
+                if !filter.dry_run {
+                    replace_file(&path, &rewritten)?;
+                    done.files_rewritten += 1;
+                }
+            }
+        }
+        Ok(done)
+    }
+
     /// The file being appended to, if one is open.
     pub fn open_file(&self) -> Option<PathBuf> {
         lock(&self.inner.state)
@@ -401,13 +644,14 @@ impl JsonlFileStore {
         let mut text = String::new();
         let mut dropped = 0u64;
         for record in records {
-            if let Some(key) = dedup_key(&record.event) {
+            let reference = record.reference(&inner.spool_id);
+            if let Some(key) = dedup_key(&record.event, &reference) {
                 if !state.dedup.admit(key, now) {
                     dropped += 1;
                     continue;
                 }
             }
-            text.push_str(&file_line(&record.event, &inner.spool_id, record.n));
+            text.push_str(&file_line(&record.event, &reference));
         }
         if dropped > 0 {
             inner

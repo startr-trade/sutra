@@ -48,12 +48,14 @@ pub mod codes;
 pub mod config;
 pub mod diag;
 pub mod endpoint_claims;
+pub mod held_claims;
 pub mod inline;
 pub mod intake;
 pub mod owner_scopes;
 pub mod policy;
 pub mod receipt;
 pub mod redaction;
+pub mod redaction_window;
 pub mod registry;
 pub mod reply_head;
 pub mod shard_metrics;
@@ -68,6 +70,8 @@ pub mod audit;
 #[cfg(feature = "transport")]
 pub mod audit_attempts;
 #[cfg(feature = "transport")]
+mod audit_chain;
+#[cfg(feature = "transport")]
 pub mod audit_files;
 #[cfg(feature = "transport")]
 pub mod audit_shipper;
@@ -77,6 +81,8 @@ pub mod audit_spool;
 pub mod connectivity;
 #[cfg(feature = "transport")]
 pub mod dispatch;
+#[cfg(feature = "transport")]
+pub mod engine_scope;
 #[cfg(feature = "transport")]
 pub mod external_task;
 #[cfg(feature = "transport")]
@@ -102,21 +108,27 @@ pub use sutra_executor::telemetry;
 // downstream crates (the vendor transports) that only depend on `sutra-channels` can name it.
 pub use sutra_executor::DeploymentId;
 
-pub use ack::{DeferredAckListener, DeferredAckRegistry};
+pub use ack::DeferredAckRegistry;
 #[cfg(feature = "transport")]
 pub use audit::{
-    AuditAttempt, AuditEvent, AuditListener, AuditSink, SpoolRecord, AUDIT_BATCH_MAX,
-    AUDIT_CAPTURE_HEADER, AUDIT_CAPTURE_MEDIA, AUDIT_SINK_WRITE_FAILED,
+    AuditAttempt, AuditEvent, AuditListener, AuditPoint, AuditSink, SpoolRecord, AUDIT_BATCH_MAX,
+    AUDIT_BATCH_MAX_BYTES, AUDIT_CAPTURE_HEADER, AUDIT_CAPTURE_MEDIA, AUDIT_SINK_WRITE_FAILED,
 };
 #[cfg(feature = "transport")]
-pub use audit_attempts::{AuditAttemptTracker, OpenAttempt};
+pub use audit_attempts::{
+    AttemptRecords, AuditAttemptTracker, HandOverSwitch, HeldRecords, OpenAttempt,
+    HAND_OVER_MAX_ATTEMPT_BYTES,
+};
 #[cfg(feature = "transport")]
-pub use audit_files::{AuditFilesConfig, JsonlFileStore};
+pub use audit_files::{AuditFilesConfig, ClearErased, ClearFilter, JsonlFileStore};
 #[cfg(feature = "transport")]
-pub use audit_shipper::{spawn_audit_shipper, ShipperConfig, ShipperHandle, ShipperProgress};
+pub use audit_shipper::{
+    spawn_audit_shipper, spawn_audit_shipper_held, ShipperConfig, ShipperHandle, ShipperProgress,
+};
 #[cfg(feature = "transport")]
 pub use audit_spool::{
-    AuditSpool, AuditSpoolConfig, AuditSpoolMetrics, AuditSpoolSender, SpoolError, SpoolReader,
+    AuditSpool, AuditSpoolConfig, AuditSpoolMetrics, AuditSpoolSender, SpoolDropped, SpoolErased,
+    SpoolError, SpoolReader,
 };
 #[cfg(feature = "transport")]
 pub use bridge::replica_id;
@@ -146,18 +158,21 @@ pub use endpoint_claims::{
     EndpointClaim, EndpointCollision, EndpointSharing, UNLABELED_PACKAGE_LABEL,
 };
 #[cfg(feature = "transport")]
+pub use engine_scope::EngineScope;
+#[cfg(feature = "transport")]
 pub use external_task::{
     parse_pull_destination, CompletedTask, ExternalTask, ExternalTaskLimits, ExternalTaskNotifier,
     ExternalTaskRows, ExternalTaskService, FailedTask, FetchRequest, ParkRequest, PullDeliverySink,
     TaskLockView,
 };
+pub use held_claims::{ClaimHold, ClaimKey, DueClaims, HeldClaim, HeldClaims, HoldState};
 #[cfg(feature = "transport")]
 pub use http::{
     channel_router, channel_router_dynamic, clamp_http_max_body_bytes, http_max_body_bytes,
     http_routes_of, http_routes_of_resolved, install_http_max_body_bytes, shard_index_of,
     spawn_engine, spawn_engine_sharded, ChannelRouteTable, EngineHandle, EngineShard, HttpRouteSet,
-    CHANNEL_MAX_BODY_BYTES_KEY, DEFAULT_HTTP_MAX_BODY_BYTES, MAX_HTTP_MAX_BODY_BYTES,
-    MIN_HTTP_MAX_BODY_BYTES,
+    IntakeGauge, IntakeGuard, IntakeKey, CHANNEL_MAX_BODY_BYTES_KEY, DEFAULT_HTTP_MAX_BODY_BYTES,
+    MAX_HTTP_MAX_BODY_BYTES, MIN_HTTP_MAX_BODY_BYTES,
 };
 #[cfg(feature = "transport")]
 pub use http_sink::{shared_client_tls_config, HttpSink};
@@ -181,6 +196,8 @@ pub use policy::{
     InMemoryConcurrencyStore, PayloadCapPolicy, QuotaCheckResult, StaticTenantConfigSource,
     SystemClock, TenantConfig, TenantConfigSource, TenantQuotaEnforcer, TenantQuotas,
 };
+#[cfg(feature = "transport")]
+pub use redaction_window::{RedactionWindow, REDACTION_WINDOW_MAX};
 pub use registry::{message_types_can_overlap, wait_subscriptions};
 pub use registry::{
     ChannelRegistry, CodecRegistry, DrainingSink, FormatRegistry, HandlerMatch, HandlerResolution,
@@ -202,11 +219,12 @@ pub use stores::{
     InMemoryIncidentSink, InboundIncident, InboxStore, IncidentSink, OutboxSink, PendingDedup,
 };
 pub use transport_audit::{
-    is_transport_event_type, transport_audit, transport_audit_payload, transport_event_type,
-    CapturingTransportAuditJournal, NoopTransportAuditJournal, TransportAuditContext,
-    TransportAuditEvent, TransportAuditJournal, TransportAuditOutcome, TransportAuditRegistry,
-    TransportAuditScope, AUDIT_JOURNAL_DEPLOYMENT_HEADER, AUDIT_JOURNAL_HEADER,
-    AUDIT_JOURNAL_HEADERS, AUDIT_JOURNAL_INSTANCE_HEADER,
+    is_transport_event_type, transport_audit, transport_audit_masked, transport_audit_payload,
+    transport_audit_payload_clear, transport_event_type, CapturingTransportAuditJournal,
+    NoopTransportAuditJournal, TransportAuditContext, TransportAuditEvent, TransportAuditJournal,
+    TransportAuditOutcome, TransportAuditRegistry, TransportAuditScope,
+    AUDIT_JOURNAL_DEPLOYMENT_HEADER, AUDIT_JOURNAL_HEADER, AUDIT_JOURNAL_HEADERS,
+    AUDIT_JOURNAL_INSTANCE_HEADER,
 };
 pub use validators::{
     ContentValidator, DmnContentValidator, SrlContentValidator, ValidatorRegistry, ValidatorTier,
@@ -214,7 +232,9 @@ pub use validators::{
 // The redactor SPI lives in its own thin crate (`sutra-redactor-spi`) — the per-standard
 // `sutra-redactor-<std>` crates depend only on it, not on all of `sutra-channels`. Re-exported
 // here so the intake call site can name the types without a direct dependency line everywhere.
-pub use redaction::{mask_projection, REDACTED_MARKER};
+pub use redaction::{
+    mask_projection, mask_projection_listed, MaskedSpan, RedactorRun, REDACTED_MARKER,
+};
 pub use sutra_redactor_spi::{
     run_redactor, ContentRedactor, RedactionLocator, RedactionOutcome, RedactorRegistry,
 };

@@ -7,8 +7,9 @@ use std::rc::Rc;
 use crate::common::*;
 use sutra_bpmn::qbindings::MessageDecodeBinding;
 use sutra_executor::{
-    DataStore, DeploymentId, InMemoryDataStore, MessageDecodeFailure, MessageDecodeFailureKind,
-    MessageDecodeOutcome, MessageDecodeSeam, TaskRegistry, TokenExecutor, Variables,
+    DataStore, DeploymentId, InMemoryDataStore, MaskedProjection, MessageDecodeFailure,
+    MessageDecodeFailureKind, MessageDecodeOutcome, MessageDecodeSeam, TaskRegistry, TokenExecutor,
+    Variables,
 };
 
 /// Binds `{text, contentType}` for the text it is given, or fails as told. Records what it saw.
@@ -35,11 +36,15 @@ impl MessageDecodeSeam for StubSeam {
             return Err(MessageDecodeFailure {
                 kind,
                 detail: "E.CODE@/path".to_string(),
+                codes: String::new(),
             });
         }
         Ok(MessageDecodeOutcome {
             value: fmap(&[("text", string(text))]),
-            masked: self.mask.then(|| string("[REDACTED]")),
+            masked: self.mask.then(|| MaskedProjection {
+                projection: string("[REDACTED]"),
+                spans: Vec::new(),
+            }),
         })
     }
 }
@@ -155,6 +160,32 @@ async fn decode_passes_the_content_type_expression_and_binds_the_companion() {
         result.output("message.redacted"),
         Some(&string("[REDACTED]"))
     );
+}
+
+#[tokio::test]
+async fn a_decode_without_redactors_drops_the_old_masked_form() {
+    let process = proc(&flow("", DECODE_BODY, ""), "p");
+    let result = executor(
+        Some(Rc::new(StubSeam::default())),
+        Rc::new(InMemoryDataStore::new("notes")),
+    )
+    .execute_sync(
+        &process,
+        vars(&[
+            ("body", string("new")),
+            ("message", string("old")),
+            ("message.redacted", string("old masked")),
+            ("message.redactions", string("old list")),
+        ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.output("message"),
+        Some(&fmap(&[("text", string("new"))]))
+    );
+    assert_eq!(result.output("message.redacted"), None);
+    assert_eq!(result.output("message.redactions"), None);
 }
 
 #[tokio::test]

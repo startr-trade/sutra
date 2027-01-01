@@ -14,11 +14,11 @@
 //!   (claim → load → peek → resume → delete-or-repersist) — terminal/re-park each ONE
 //!   transaction.
 //!
-//! Instance OWNERSHIP lives here too: this bridge claims an instance under the process's
-//! [`replica_id`] before either resume path rehydrates it, and hands the claim back inside
-//! the step transaction (`commit_repark`) or as part of the terminal write
-//! (`commit_complete`). A fresh `commit_park` neither claims nor releases — an instance
-//! nothing can name yet needs no owner. Two replicas can therefore no longer rehydrate and
+//! Instance OWNERSHIP lives here too: this bridge claims an instance under its engine's
+//! replica id ([`PersistenceBridge::with_replica_id`]) before either resume path rehydrates it,
+//! and hands the claim back inside the step transaction (`commit_repark`) or as part of the
+//! terminal write (`commit_complete`). A fresh `commit_park` neither claims nor releases — an
+//! instance nothing can name yet needs no owner. Two replicas can therefore no longer rehydrate and
 //! advance the same instance; a claim stranded by a crash is cleared by
 //! [`crate::sweeper::StuckInstanceScanner`].
 //!
@@ -43,10 +43,16 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 use sutra_crypto::{Aes256GcmCipher, CipherError, KeyProvider};
+use sutra_executor::{CarriedState, CoverageCycle, GatewayState};
+
+/// The two forms of the stored compliance cycle (`sutra.coverageCycle`).
+const STORED_NO_CYCLE: &str = "none";
+const STORED_CYCLE_PREFIX: &str = "label:";
 use time::OffsetDateTime;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use sutra_channels::audit_attempts::PreparedStep;
 use sutra_channels::bridge::{
     replica_id, AliasRecord, InstanceBridge, InstanceClaimOutcome, OutboxEmission,
     SuspendedInstance, TimerWaitRecord,
@@ -55,14 +61,17 @@ use sutra_channels::codes as channel_codes;
 use sutra_channels::diag::Diagnostic;
 use sutra_channels::stores::InboxStore as ChannelInboxStore;
 use sutra_channels::stores::{InboundIncident, IncidentSink};
+use sutra_channels::{ClaimHold, ClaimKey, HeldClaims};
 use sutra_persistence::scope::begin_deployment_tx;
 use sutra_persistence::snapshot::{InstanceSnapshot, RawSnapshot, SnapshotCrypto};
 
 use crate::snapshot_values;
+use crate::step_outcome::{earlier_attempt, EarlierAttempt, StepAttempts};
 use sutra_persistence::step::{
-    commit_step_with_timers_releasing_retiring_gated, CommitGate as _, StepAlias, StepSubject,
-    StepTimerWait, StepWait, StepWrite,
+    commit_step_with_timers_retiring_gated, CommitGate as _, StepAlias, StepInstanceRow,
+    StepSubject, StepTimerWait, StepWait, StepWrite,
 };
+use sutra_persistence::stores::PgAuditHandOverStore;
 use sutra_persistence::stores::{
     DeadLetterRow, InboxSeenState, InboxStore, InstanceStore, OutboxEntry, PgDeadLetterStore,
     PgInboxStore, PgInflightChainStore, PgInstanceStore, PgOutboxStore,
@@ -112,6 +121,45 @@ where
     }
 }
 
+/// How long the gate waits for the spool's answer while its transaction is open, capped by the
+/// spool's `sync-timeout`.
+pub(crate) const IN_STEP_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The pause before a step runs again after its gate's own statement failed.
+const GATE_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Why a step commit did not happen.
+#[derive(Debug)]
+pub(crate) enum StepCommitError {
+    /// The audit spool did not take the step's events.
+    Audit(Diagnostic),
+    Persistence(PersistenceError),
+}
+
+/// What stopped a step at its gate. Its transaction has rolled back.
+#[derive(Debug)]
+enum GateFailure {
+    Spool(Diagnostic),
+    /// The statement that reads the step's transaction failed.
+    Mark(PersistenceError),
+    /// The insert of the records the step hands over was refused.
+    HandOver(PersistenceError),
+}
+
+/// Which rule a repeated step attempt follows ([`PersistenceBridge::commit_step_riding_out_outage`]).
+enum StepRow<'a> {
+    /// The first park of an instance: a missing row does not refuse its insert.
+    First {
+        deployment: &'a PersistDeploymentId,
+        instance: Uuid,
+    },
+    /// A later step: the conditions of its write refuse it once an attempt has landed.
+    Later,
+    /// A step that only writes sends: nothing refuses it once an attempt has landed, so it is
+    /// asked about before it is repeated.
+    Sends,
+}
+
 /// Persistence-backed [`InstanceBridge`] + channel [`InboxStore`].
 ///
 /// `Sync` deliberately (no interior single-thread state): the [`IncidentSink`] seam's
@@ -128,12 +176,17 @@ pub struct PersistenceBridge {
     /// The tenant label by deployment id: the key anchor of an instance whose snapshot carries
     /// none ([`Self::with_deployment_key_anchors`]).
     deployment_key_anchors: HashMap<String, String>,
-    /// This lane's instance-ownership identity: `sutra_channels::bridge::replica_id`
-    /// (`<host>-<pid>-<8 hex>`, resolved once per process), shard-suffixed to
-    /// `…-s<shard>` by [`Self::with_shard_owner`] on the engine path. Every claim is
-    /// taken under it and every release is scoped to it, so this bridge can only ever
-    /// hand back claims it holds.
+    /// This engine's replica id, under which the in-flight markers of its chains are written:
+    /// the process's ([`replica_id`]) unless [`Self::with_replica_id`] gave the engine's own.
+    replica_id: String,
+    /// The lane this bridge serves, once [`Self::with_shard_owner`] named it.
+    shard: Option<u32>,
+    /// This lane's instance-ownership identity: the replica id (`<host>-<pid>-<8 hex>`),
+    /// shard-suffixed to `…-s<shard>` on the engine path. Every claim is taken under it and
+    /// every release is scoped to it, so this bridge can only ever hand back claims it holds.
     claim_owner: String,
+    /// The claims of the instances being worked on, with the `updated_at` each pass read.
+    held: Arc<HeldClaims>,
     /// How long a FINISHED instance's row is kept (`sutra.instance.retention`, default `P7D`).
     /// Read by [`InstanceBridge::commit_complete`] as a single boolean decision: non-zero ⇒
     /// retain-and-re-stamp; `PT0S` ⇒ the pre-P1-2 immediate delete. The window itself is enforced
@@ -151,7 +204,11 @@ pub struct PersistenceBridge {
     /// The durable audit spool. When set, every step commit first waits for the spool's group
     /// sync ([`Self::audit_barrier`]), so a committed step's audit events are on disk; a spool
     /// that cannot sync fails the commit, and the delivery is retried, instead of losing audit.
+    /// A step whose records are all handed over in its own transaction waits for nothing.
     audit: Option<sutra_channels::AuditSpoolSender>,
+    /// The hand-over of records through the engine database; `None` sends every pass to the
+    /// spool.
+    hand_over: Option<crate::audit_hand_over::HandOverLink>,
     /// Fault injection (tests and the `test-hooks` feature only, never a shipped build): when
     /// set, the next step commit stops right after its audit sync, as a process killed between
     /// the spool sync and the database commit would.
@@ -161,23 +218,83 @@ pub struct PersistenceBridge {
     /// process killed right after its `COMMIT` would.
     #[cfg(any(test, feature = "test-hooks"))]
     crash_after_commit: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Fault injection: when set, the next commit that lands is answered with a connection error,
+    /// as a connection lost before the server's answer arrived would.
+    #[cfg(test)]
+    lost_commit_answer: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The lane's audit attempt tracker (shared with its audit listener): every step commit
     /// prepares and settles the attempts open on the lane.
     attempts: Option<sutra_channels::AuditAttemptTracker>,
     /// Where attempts go whose commit returned an error: the resolver decides them from their
     /// transaction's status.
     attempt_resolver: Option<crate::audit_recovery::ResolverTx>,
+    /// The engine database as the audit path sees it: it says how a step is marked with where it
+    /// ran. `None` (tests, tools) marks a step with its transaction id alone.
+    step_database: Option<Arc<crate::step_database::StepDatabase>>,
 }
 
 /// The audit side of one step commit, run inside the step transaction right before `COMMIT`:
-/// record the transaction id for the lane's open attempts (`PREPARED` markers), then wait for
-/// the spool's sync. A failure is kept so the caller reports it with its own code.
+/// record the transaction and where it runs for the lane's open attempts (`PREPARED` markers),
+/// then ask the spool once for its sync. A failure is kept so that
+/// [`PersistenceBridge::commit_with_audit`] can run the step again or report it with its own code.
 struct AuditGate<'a> {
     bridge: &'a PersistenceBridge,
-    failure: std::sync::Mutex<Option<Diagnostic>>,
+    failure: std::sync::Mutex<Option<GateFailure>>,
+    /// The transactions this step's attempts wrote the instance row in.
+    written: StepAttempts,
+    /// The transaction of the run in progress, as the instance row's write and as the gate read it.
+    run: std::sync::Mutex<(Option<String>, Option<String>)>,
+    /// Transactions the gate stopped: they sent no `COMMIT`.
+    rolled_back: std::sync::Mutex<Vec<String>>,
+    /// When the step first waited for the spool.
+    waiting_since: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl AuditGate<'_> {
+    /// The transactions a `COMMIT` may have been sent for.
+    fn written_ids(&self) -> Vec<String> {
+        let rolled_back = locked(&self.rolled_back);
+        let mut ids = self.written.ids();
+        ids.retain(|id| !rolled_back.contains(id));
+        ids
+    }
+
+    fn begin_waiting(&self, since: std::time::Instant) -> std::time::Instant {
+        *locked(&self.waiting_since).get_or_insert(since)
+    }
+
+    /// The gate stopped this run: its transaction rolled back, so nobody asks how it ended.
+    fn forget_run(&self) {
+        let (written, read) = std::mem::take(&mut *locked(&self.run));
+        for xid in written.into_iter().chain(read) {
+            if let Some(tracker) = &self.bridge.attempts {
+                tracker.rolled_back(&xid);
+            }
+            locked(&self.rolled_back).push(xid);
+        }
+    }
+
+    /// Fail this run for `failure`; the error stops the commit.
+    fn stop(&self, failure: GateFailure) -> PersistenceError {
+        let message = match &failure {
+            GateFailure::Spool(d) => d.message.clone(),
+            GateFailure::Mark(e) | GateFailure::HandOver(e) => e.to_string(),
+        };
+        *locked(&self.failure) = Some(failure);
+        PersistenceError::InvalidArgument(message)
+    }
 }
 
 impl sutra_persistence::step::CommitGate for AuditGate<'_> {
+    fn step_written(&self, xid: &str) {
+        self.written.push(xid);
+        locked(&self.run).0 = Some(xid.to_string());
+    }
+
     fn before_commit<'a>(
         &'a self,
         conn: &'a mut sqlx::PgConnection,
@@ -185,24 +302,79 @@ impl sutra_persistence::step::CommitGate for AuditGate<'_> {
         Box<dyn std::future::Future<Output = sutra_persistence::Result<()>> + Send + 'a>,
     > {
         Box::pin(async move {
+            *locked(&self.failure) = None;
             if let (Some(spool), Some(tracker)) = (&self.bridge.audit, &self.bridge.attempts) {
-                if tracker.has_open() {
-                    let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
-                        .fetch_one(&mut *conn)
-                        .await
-                        .map_err(PersistenceError::db("audit attempt transaction id"))?;
-                    tracker.prepare(spool, &xid);
+                let held = tracker.held();
+                if !held.is_empty() {
+                    let inserted = match crate::audit_hand_over::hand_over_rows(&held) {
+                        Ok(rows) => PgAuditHandOverStore::insert_in(conn, &rows).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = inserted {
+                        // A lost connection follows the commit's own rules.
+                        if e.is_transient() {
+                            return Err(e);
+                        }
+                        return Err(self.stop(GateFailure::HandOver(e)));
+                    }
                 }
+                if !tracker.has_spooled() {
+                    // Nothing of this step is in the spool: no statement and no wait.
+                    return self
+                        .bridge
+                        .after_audit_sync()
+                        .map_err(|d| self.stop(GateFailure::Spool(d)));
+                }
+                let database = self.bridge.step_database.as_deref();
+                let step = match read_step(database, conn).await {
+                    Ok(step) => step,
+                    Err(e) => {
+                        if let Some(database) = database {
+                            database.mark_failed();
+                        }
+                        let e = PersistenceError::db("audit step mark")(e);
+                        // A lost connection follows the commit's own rules.
+                        if e.is_transient() {
+                            return Err(e);
+                        }
+                        return Err(self.stop(GateFailure::Mark(e)));
+                    }
+                };
+                if let Some(database) = database {
+                    database.note_prepared(&step);
+                }
+                locked(&self.run).1 = Some(step.xid.clone());
+                tracker.prepare_step(spool, &step);
             }
-            match self.bridge.audit_barrier().await {
+            let started = std::time::Instant::now();
+            match self.bridge.in_step_barrier().await {
                 Ok(()) => Ok(()),
                 Err(d) => {
-                    let message = d.message.clone();
-                    *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
-                    Err(PersistenceError::InvalidArgument(message))
+                    self.begin_waiting(started);
+                    Err(self.stop(GateFailure::Spool(d)))
                 }
             }
         })
+    }
+}
+
+/// The transaction open on `conn`, and where it runs.
+pub(crate) async fn read_step(
+    database: Option<&crate::step_database::StepDatabase>,
+    conn: &mut sqlx::PgConnection,
+) -> Result<PreparedStep, sqlx::Error> {
+    match database {
+        Some(database) => database.query().read(conn).await,
+        None => {
+            let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+                .fetch_one(conn)
+                .await?;
+            Ok(PreparedStep {
+                xid,
+                mark: Default::default(),
+                since: Some(std::time::Instant::now()),
+            })
+        }
     }
 }
 
@@ -222,14 +394,14 @@ pub(crate) async fn audit_barrier(
     let Some(spool) = spool else {
         return Ok(());
     };
-    spool.barrier().await.map_err(|e| {
-        Diagnostic::error(
-            AUDIT_SPOOL_SYNC_FAILED,
-            format!(
-                "the step's audit events could not be made durable, so it does not commit: {e}"
-            ),
-        )
-    })
+    spool.barrier().await.map_err(sync_failed)
+}
+
+fn sync_failed(e: sutra_channels::audit_spool::SpoolError) -> Diagnostic {
+    Diagnostic::error(
+        AUDIT_SPOOL_SYNC_FAILED,
+        format!("the step's audit events could not be made durable, so it does not commit: {e}"),
+    )
 }
 
 /// Rows a step commits that the in-process dispatcher can take straight from the commit:
@@ -255,17 +427,24 @@ impl PersistenceBridge {
             pool,
             key_provider,
             deployment_key_anchors: HashMap::new(),
+            replica_id: replica_id().to_string(),
+            shard: None,
             claim_owner: replica_id().to_string(),
+            held: Arc::default(),
             retention: DEFAULT_INSTANCE_RETENTION,
             outbox_signal: None,
             pending_seen: std::sync::Mutex::new(Vec::new()),
             audit: None,
+            hand_over: None,
             #[cfg(any(test, feature = "test-hooks"))]
             crash_after_audit_sync: None,
             #[cfg(any(test, feature = "test-hooks"))]
             crash_after_commit: None,
+            #[cfg(test)]
+            lost_commit_answer: None,
             attempts: None,
             attempt_resolver: None,
+            step_database: None,
         }
     }
 
@@ -303,6 +482,23 @@ impl PersistenceBridge {
     /// The audit barrier every step commit passes first (see [`audit_barrier`]).
     async fn audit_barrier(&self) -> Result<(), Diagnostic> {
         audit_barrier(self.audit.as_ref()).await?;
+        self.after_audit_sync()
+    }
+
+    /// The barrier inside a step's transaction: one answer from the spool, so that a disk that
+    /// hangs holds the transaction for [`IN_STEP_SYNC_WAIT`] and no longer.
+    async fn in_step_barrier(&self) -> Result<(), Diagnostic> {
+        if let Some(spool) = &self.audit {
+            spool
+                .barrier_once(IN_STEP_SYNC_WAIT.min(spool.sync_timeout()))
+                .await
+                .map_err(sync_failed)?;
+        }
+        self.after_audit_sync()
+    }
+
+    /// The kill point between the spool's sync and the commit (test builds only).
+    fn after_audit_sync(&self) -> Result<(), Diagnostic> {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(crash) = &self.crash_after_audit_sync {
             if crash.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -327,66 +523,301 @@ impl PersistenceBridge {
         self
     }
 
+    /// Wire the hand-over of audit records through the engine database.
+    #[must_use]
+    pub(crate) fn with_hand_over(
+        mut self,
+        hand_over: Option<crate::audit_hand_over::HandOverLink>,
+    ) -> PersistenceBridge {
+        self.hand_over = hand_over;
+        self
+    }
+
+    /// Wire the engine database as the audit path sees it: every step is marked with where it
+    /// ran.
+    #[must_use]
+    pub(crate) fn with_step_database(
+        mut self,
+        database: Option<Arc<crate::step_database::StepDatabase>>,
+    ) -> PersistenceBridge {
+        self.step_database = database;
+        self
+    }
+
     fn audit_gate(&self) -> AuditGate<'_> {
         AuditGate {
             bridge: self,
-            failure: std::sync::Mutex::new(None),
+            failure: Default::default(),
+            written: StepAttempts::default(),
+            run: Default::default(),
+            rolled_back: Default::default(),
+            waiting_since: Default::default(),
         }
     }
 
-    /// After a step commit: settle the lane's open attempts. A commit that succeeded marks
-    /// them `COMMITTED`; one whose audit sync failed (so `COMMIT` was never sent) `ABORTED`;
-    /// any other error leaves the outcome unknown, for the resolver. Returns the gate's own
-    /// failure, which the caller reports instead of the generic persistence error.
-    fn settle_attempts<T>(
-        &self,
-        gate: AuditGate<'_>,
-        outcome: &Result<T, PersistenceError>,
-    ) -> Option<Diagnostic> {
-        let failure = gate.failure.into_inner().unwrap_or_else(|e| e.into_inner());
-        #[cfg(any(test, feature = "test-hooks"))]
-        {
-            if failure
-                .as_ref()
-                .is_some_and(|d| d.code == TEST_CRASH_AFTER_AUDIT_SYNC)
-            {
-                return failure;
-            }
-            if outcome.is_ok() {
-                if let Some(crash) = &self.crash_after_commit {
-                    if crash.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                        return failure;
-                    }
-                }
-            }
+    /// Before a step's transaction: while the spool cannot take its events, wait for it, up to
+    /// `sync-timeout` counted from the step's first wait. A step with nothing in the spool does
+    /// not wait.
+    async fn wait_for_spool(&self, gate: &AuditGate<'_>) -> Result<(), Diagnostic> {
+        let Some(spool) = &self.audit else {
+            return Ok(());
+        };
+        if spool.ready_for_step() || self.attempts.as_ref().is_some_and(|t| !t.has_spooled()) {
+            return Ok(());
         }
-        if let (Some(spool), Some(tracker)) = (&self.audit, &self.attempts) {
-            match (outcome, &failure) {
-                (Ok(_), _) => {
-                    tracker.settle(spool, true);
+        let since = gate.begin_waiting(std::time::Instant::now());
+        let left = spool.sync_timeout().saturating_sub(since.elapsed());
+        match tokio::time::timeout(left, spool.barrier()).await {
+            Ok(synced) => synced.map_err(sync_failed),
+            Err(_) => Err(sync_failed(sutra_channels::audit_spool::SpoolError::Io(
+                std::io::ErrorKind::TimedOut.into(),
+            ))),
+        }
+    }
+
+    /// Run a step's commit with the audit rules: wait for a sick spool before it, never inside
+    /// it; run it again after the gate stopped it, while time is left; settle the lane's
+    /// attempts. `attempt` is the step's own commit with its rules for a lost answer.
+    async fn commit_with_audit<T, F, Fut>(
+        &self,
+        what: &str,
+        gate: &AuditGate<'_>,
+        attempt: F,
+    ) -> Result<T, StepCommitError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T, PersistenceError>>,
+    {
+        let mut gate_failed = false;
+        let outcome = loop {
+            if let Err(d) = self.wait_for_spool(gate).await {
+                gate_failed = true;
+                break Err(StepCommitError::Audit(d));
+            }
+            if let Some(database) = &self.step_database {
+                database.probe_if_needed().await;
+            }
+            *locked(&gate.run) = Default::default();
+            *locked(&gate.failure) = None;
+            let result = attempt().await;
+            let failure = locked(&gate.failure).take();
+            match (result, failure) {
+                (Ok(done), _) => break Ok(done),
+                (Err(e), None) => break Err(StepCommitError::Persistence(e)),
+                // The table refused the records: they take the spool and the step runs again
+                // at once. This happens at most once a step, because nothing is held after it,
+                // and it neither starts nor ends the wait for the spool.
+                (Err(_), Some(GateFailure::HandOver(e))) => {
+                    gate_failed = true;
+                    gate.forget_run();
+                    self.spill_refused(&e);
+                    continue;
                 }
-                (Err(_), Some(_)) => {
-                    tracker.settle(spool, false);
-                }
-                (Err(_), None) => {
-                    let unknown = tracker.take_unknown();
-                    if !unknown.is_empty() {
-                        match &self.attempt_resolver {
-                            Some(resolver) => {
-                                let _ = resolver.send(unknown);
-                            }
-                            // No resolver (tests): audit is never dropped on doubt.
-                            None => {
-                                for attempt in unknown {
-                                    spool.append(attempt.marker(true));
-                                }
-                            }
+                (Err(_), Some(failure)) => {
+                    gate_failed = true;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if let GateFailure::Spool(d) = &failure {
+                        if d.code == TEST_CRASH_AFTER_AUDIT_SYNC {
+                            break Err(StepCommitError::Audit(d.clone()));
                         }
                     }
+                    gate.forget_run();
+                    let since = gate.begin_waiting(std::time::Instant::now());
+                    let timeout = self.audit.as_ref().map(|s| s.sync_timeout());
+                    if timeout.is_some_and(|timeout| since.elapsed() < timeout) {
+                        warn!(
+                            ?failure,
+                            "{what} stopped before its commit; running it again"
+                        );
+                        tokio::time::sleep(GATE_RETRY_PAUSE).await;
+                        continue;
+                    }
+                    break Err(match failure {
+                        GateFailure::Spool(d) => StepCommitError::Audit(d),
+                        GateFailure::Mark(e) | GateFailure::HandOver(e) => {
+                            StepCommitError::Persistence(e)
+                        }
+                    });
+                }
+            }
+        };
+        self.settle_attempts(&outcome, gate_failed);
+        outcome
+    }
+
+    /// The held records could not be inserted: close the switch of their stores and append them
+    /// to the spool.
+    fn spill_refused(&self, error: &PersistenceError) {
+        let (Some(spool), Some(tracker)) = (&self.audit, &self.attempts) else {
+            return;
+        };
+        let stores: Vec<String> = tracker.held().into_iter().map(|held| held.sink).collect();
+        if let Some(hand_over) = &self.hand_over {
+            hand_over.refused(&stores, error);
+        }
+        tracker.spill_all(spool);
+    }
+
+    fn claim_key(&self, deployment: &sutra_executor::DeploymentId, instance_id: &str) -> ClaimKey {
+        ClaimKey {
+            owner: self.claim_owner.clone(),
+            deployment: deployment.clone(),
+            instance_id: instance_id.to_string(),
+        }
+    }
+
+    /// [`commit_riding_out_outage`] for a step: a repeated attempt never writes over what an
+    /// earlier one, or anyone after it, has written. `landed` is the answer when an earlier
+    /// attempt turns out to have committed.
+    ///
+    /// A later step is written first and asked about only when it is refused: its conditions are
+    /// certain, and a transaction id can be given out again after a crash. A first park is asked
+    /// about before it is repeated, because a missing row does not refuse an insert, and so is a
+    /// step of sends, whose rows may have been delivered and deleted meanwhile.
+    async fn commit_step_riding_out_outage<T, F, Fut>(
+        &self,
+        what: &str,
+        row: StepRow<'_>,
+        gate: &AuditGate<'_>,
+        landed: T,
+        attempt: F,
+    ) -> Result<T, PersistenceError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T, PersistenceError>>,
+    {
+        let deadline = std::time::Instant::now() + SETTLE_RETRY_BUDGET;
+        let mut pause = std::time::Duration::from_millis(50);
+        loop {
+            let error = match attempt().await {
+                Ok(written) => return Ok(written),
+                Err(error) => error,
+            };
+            if error.is_transient() && std::time::Instant::now() + pause < deadline {
+                if let StepRow::First {
+                    deployment,
+                    instance,
+                } = row
+                {
+                    match earlier_attempt(&self.pool, &gate.written_ids(), deadline).await {
+                        Some(EarlierAttempt::NotCommitted) => {}
+                        Some(EarlierAttempt::Committed) => {
+                            // Every first park writes a wait row, and only a migration moves it.
+                            return match self.has_wait_row(deployment, instance).await {
+                                Ok(true) => Ok(landed),
+                                _ => Err(error),
+                            };
+                        }
+                        None => return Err(error),
+                    }
+                }
+                if matches!(row, StepRow::Sends) {
+                    match earlier_attempt(&self.pool, &gate.written_ids(), deadline).await {
+                        Some(EarlierAttempt::NotCommitted) => {}
+                        Some(EarlierAttempt::Committed) => return Ok(landed),
+                        None => return Err(error),
+                    }
+                }
+                warn!(error = %error, "{what} could not reach the database; retrying");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(std::time::Duration::from_secs(2));
+                continue;
+            }
+            let refused = matches!(
+                error,
+                PersistenceError::InstanceEnded { .. }
+                    | PersistenceError::ClaimLost { .. }
+                    | PersistenceError::InboxDuplicate { .. }
+            );
+            // A refused attempt writes no row, so every id belongs to an earlier one.
+            let earlier = gate.written_ids();
+            if refused
+                && matches!(row, StepRow::Later)
+                && !earlier.is_empty()
+                && earlier_attempt(&self.pool, &earlier, deadline).await
+                    == Some(EarlierAttempt::Committed)
+            {
+                return Ok(landed);
+            }
+            return Err(error);
+        }
+    }
+
+    /// Whether the instance has a row in `waiting_event`, whatever its status.
+    async fn has_wait_row(
+        &self,
+        deployment: &PersistDeploymentId,
+        instance: Uuid,
+    ) -> Result<bool, PersistenceError> {
+        let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM waiting_event \
+             WHERE deployment_id = $1 AND instance_id = $2)",
+        )
+        .bind(deployment.as_str())
+        .bind(instance)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PersistenceError::db("first park wait row read"))?;
+        tx.commit()
+            .await
+            .map_err(PersistenceError::db("first park wait row read commit"))?;
+        Ok(found)
+    }
+
+    /// After a step commit: settle the lane's open attempts. A commit that succeeded has taken
+    /// the held ones with it and marks the others `COMMITTED`. Where the gate stopped the last run (so `COMMIT` was never sent for it), an
+    /// attempt with no other transaction is `ABORTED`. What is left has an outcome nobody here
+    /// knows, and goes to the resolver.
+    fn settle_attempts<T>(&self, outcome: &Result<T, StepCommitError>, gate_failed: bool) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            if matches!(outcome, Err(StepCommitError::Audit(d)) if d.code == TEST_CRASH_AFTER_AUDIT_SYNC)
+            {
+                return;
+            }
+        }
+        // Before anything else: what the transaction took must not be appended to the spool
+        // too, by a lane that finishes its request later.
+        if let (true, Some(tracker)) = (outcome.is_ok(), &self.attempts) {
+            let stores = tracker.handed_over();
+            if let Some(hand_over) = &self.hand_over {
+                stores.iter().for_each(|store| hand_over.wake(store));
+            }
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if outcome.is_ok() {
+            if let Some(crash) = &self.crash_after_commit {
+                if crash.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return;
                 }
             }
         }
-        failure
+        let (Some(spool), Some(tracker)) = (&self.audit, &self.attempts) else {
+            return;
+        };
+        if outcome.is_ok() {
+            tracker.settle(spool, true);
+            return;
+        }
+        if gate_failed {
+            tracker.abort_unprepared(spool);
+        }
+        let unknown = tracker.take_unknown();
+        if unknown.is_empty() {
+            return;
+        }
+        match &self.attempt_resolver {
+            Some(resolver) => {
+                let _ = resolver.send(unknown);
+            }
+            // No resolver (tests): audit is never dropped on doubt.
+            None => {
+                for attempt in unknown {
+                    spool.append(attempt.undecided_marker("no-database"));
+                }
+            }
+        }
     }
 
     /// Arm the `test-hooks` kill point right after a commit: while `crash` is true, the next
@@ -411,6 +842,31 @@ impl PersistenceBridge {
     ) -> PersistenceBridge {
         self.crash_after_audit_sync = Some(crash);
         self
+    }
+
+    /// Arm the lost-answer test hook: while `lose` is true, the next commit that lands is
+    /// answered with a connection error (and clears it).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_lost_commit_answer(
+        mut self,
+        lose: Arc<std::sync::atomic::AtomicBool>,
+    ) -> PersistenceBridge {
+        self.lost_commit_answer = Some(lose);
+        self
+    }
+
+    /// The answer to a commit as the caller receives it.
+    fn answered<T>(&self, committed: Result<T, PersistenceError>) -> Result<T, PersistenceError> {
+        #[cfg(test)]
+        if let (Ok(_), Some(lose)) = (&committed, &self.lost_commit_answer) {
+            if lose.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(PersistenceError::db("test hook: lost commit answer")(
+                    sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()),
+                ));
+            }
+        }
+        committed
     }
 
     /// Wire the runtime's outbox signal (wake on enqueue + the local hand-off).
@@ -479,6 +935,14 @@ impl PersistenceBridge {
         }
     }
 
+    /// Share the registry of held claims with the claim keeper and the other lanes' bridges. A
+    /// bridge has one of its own until then.
+    #[must_use]
+    pub fn with_held_claims(mut self, held: Arc<HeldClaims>) -> PersistenceBridge {
+        self.held = held;
+        self
+    }
+
     /// Set the terminal-instance retention window (`sutra.instance.retention`). `PT0S` restores
     /// the pre-P1-2 behaviour: a finished instance's row is DELETED in the terminal transaction
     /// and there is no history to query.
@@ -499,11 +963,29 @@ impl PersistenceBridge {
     /// leaves room for the suffix), and a mis-routed resume degrades to the visible
     /// `CLAIM_HELD` bounce cross-replica contention already takes. The engine assembly
     /// applies this unconditionally — at `shard-count = 1` the owner is `…-s0`, changed
-    /// in form only (per-process-unique either way).
+    /// in form only (unique to the engine either way).
     #[must_use]
     pub fn with_shard_owner(mut self, shard_index: u32) -> PersistenceBridge {
-        self.claim_owner = format!("{}-s{shard_index}", replica_id());
+        self.shard = Some(shard_index);
+        self.name_claim_owner();
         self
+    }
+
+    /// Claim and mark under `replica_id`, the id of the engine this bridge belongs to, and not
+    /// under the process's: several engines of one process must not share a claim.
+    #[must_use]
+    pub fn with_replica_id(mut self, replica_id: &str) -> PersistenceBridge {
+        self.replica_id = replica_id.to_string();
+        self.name_claim_owner();
+        self
+    }
+
+    /// Make the claim owner from the replica id and the lane.
+    fn name_claim_owner(&mut self) {
+        self.claim_owner = match self.shard {
+            Some(shard) => format!("{}-s{shard}", self.replica_id),
+            None => self.replica_id.clone(),
+        };
     }
 
     /// The replica identity this bridge claims instances under (diagnostics / tests).
@@ -540,7 +1022,19 @@ impl PersistenceBridge {
         .with_sensitive(snapshot.sensitive.clone())
         .with_coverage(snapshot.coverage.clone())
         .with_retry_attempts(snapshot.retry_attempts.clone())
-        .with_retry_backoff(snapshot.retry_backoff.clone());
+        .with_retry_backoff(snapshot.retry_backoff.clone())
+        .with_gateways(
+            snapshot
+                .carried
+                .gateways
+                .as_ref()
+                .map(GatewayState::to_json),
+        )
+        .with_coverage_cycle(match &snapshot.carried.cycle {
+            CoverageCycle::Unknown => None,
+            CoverageCycle::None => Some(STORED_NO_CYCLE.to_string()),
+            CoverageCycle::Label(label) => Some(format!("{STORED_CYCLE_PREFIX}{label}")),
+        });
 
         let Some(provider) = &self.key_provider else {
             return Ok(snap.write());
@@ -607,6 +1101,32 @@ impl PersistenceBridge {
             })
             .unwrap_or_default()
             .to_owned();
+        let gateways = decoded.gateways().and_then(|text| {
+            let state = GatewayState::from_json(text);
+            if state.is_none() {
+                tracing::warn!(
+                    instance.id = %instance_id,
+                    "the stored gateway state cannot be read; the resume works it out from the \
+                     completed nodes"
+                );
+            }
+            state
+        });
+        let cycle = match decoded.coverage_cycle() {
+            None => CoverageCycle::Unknown,
+            Some(STORED_NO_CYCLE) => CoverageCycle::None,
+            Some(text) => match text.strip_prefix(STORED_CYCLE_PREFIX) {
+                Some(label) => CoverageCycle::Label(label.to_string()),
+                None => {
+                    tracing::warn!(
+                        instance.id = %instance_id,
+                        "the stored compliance cycle cannot be read; the instance's marks go to \
+                         the cycle that is active when it ends"
+                    );
+                    CoverageCycle::Unknown
+                }
+            },
+        };
         Ok(SuspendedInstance {
             process_id: decoded.process_id().to_string(),
             deployment_id: decoded.deployment_id().to_string(),
@@ -624,6 +1144,7 @@ impl PersistenceBridge {
             coverage: decoded.coverage().clone(),
             retry_attempts: decoded.retry_attempts().clone(),
             retry_backoff: decoded.retry_backoff().clone(),
+            carried: CarriedState { gateways, cycle },
             audit_seq: decoded.audit_seq(),
             key_id,
             // Recomputed fresh at each re-park (persisted_variables) — not needed on load.
@@ -731,20 +1252,24 @@ fn parse_instance(instance_id: &str) -> Result<Uuid, Diagnostic> {
     })
 }
 
+/// The diagnostic of a step commit that did not happen: the spool's own, or the database's.
+fn step_diag(context: &str, e: StepCommitError) -> Diagnostic {
+    match e {
+        StepCommitError::Audit(d) => d,
+        StepCommitError::Persistence(e) => persistence_diag(context, &e),
+    }
+}
+
 fn persistence_diag(context: &str, e: &PersistenceError) -> Diagnostic {
     // The one persistence error with channel-level semantics: a unique-live alias
     // collision inside the park step ⇒ the whole step rolled back ⇒ the canonical
     // ALIAS_CONFLICT_REJECT the transport maps to a client error.
-    if let PersistenceError::AliasCollision {
-        alias_name,
-        alias_value,
-        ..
-    } = e
-    {
+    // The value is left out: it can be a protected field, and nothing here knows the process.
+    if let PersistenceError::AliasCollision { alias_name, .. } = e {
         return Diagnostic::error(
             channel_codes::INBOUND_ALIAS_CONFLICT_REJECT,
             format!(
-                "<q:alias {alias_name}> = '{alias_value}' already bound to a live instance \
+                "the value of <q:alias {alias_name}> is already bound to a live instance \
                  (unique-live index); the step was rolled back and the arrival rejected"
             ),
         );
@@ -759,6 +1284,39 @@ fn persistence_diag(context: &str, e: &PersistenceError) -> Diagnostic {
                 "event '{event_id}' on channel '{channel}' was processed by a concurrent delivery \
                  of the same event; this delivery's step was rolled back"
             ),
+        );
+    }
+    if let PersistenceError::InstanceEnded {
+        instance_id,
+        status,
+        ..
+    } = e
+    {
+        let diagnostic = Diagnostic::error(
+            channel_codes::RUNTIME_RESUME_NOT_SUSPENDED,
+            format!(
+                "Instance {instance_id} has ended ({}); nothing of this step was written.",
+                status.as_deref().unwrap_or("it has no row")
+            ),
+        )
+        .with_attribute("instanceId", instance_id.to_string());
+        return match status {
+            Some(status) => diagnostic.with_attribute("instanceStatus", status),
+            None => diagnostic,
+        };
+    }
+    if let PersistenceError::ClaimLost { instance_id, .. } = e {
+        return Diagnostic::error(
+            channel_codes::RUNTIME_RESUME_CLAIM_HELD,
+            format!(
+                "Instance {instance_id} was taken over while this pass ran; the pass's result was \
+                 discarded and nothing of it was written. The delivery is retry-safe and requeued."
+            ),
+        )
+        .with_attribute("instanceId", instance_id.to_string())
+        .with_attribute(
+            sutra_channels::ACK_DISPOSITION_ATTR,
+            sutra_channels::ACK_DISPOSITION_REQUEUE,
         );
     }
     let diagnostic =
@@ -903,6 +1461,7 @@ impl InstanceBridge for PersistenceBridge {
             // timeout/poison), but derived uniformly: the marked set IS the withdrawal set.
             withdrawn_call_nodes: snapshot.retry_backoff.keys().cloned().collect(),
             inbox_seen: self.pending_for(&dep),
+            instance_row: StepInstanceRow::New,
         };
         let timers = step_timer_waits(timer_waits, &snapshot.process_id)?;
         let reserved = self.reserve_local(&mut step.outbox);
@@ -914,24 +1473,24 @@ impl InstanceBridge for PersistenceBridge {
         // only becomes meaningful from the first RESUME onwards, which is where the claim
         // is taken and `commit_repark` hands it back.
         let gate = self.audit_gate();
-        let committed = commit_riding_out_outage("park step commit", || {
-            commit_step_with_timers_releasing_retiring_gated(
-                &self.pool,
-                &step,
-                &timers,
-                None,
-                &[],
-                &gate,
+        let once = || async {
+            self.answered(
+                commit_step_with_timers_retiring_gated(&self.pool, &step, &timers, &[], &gate)
+                    .await,
             )
-        })
-        .await;
-        let gate_failure = self.settle_attempts(gate, &committed);
+        };
+        let committed = self
+            .commit_with_audit("park step commit", &gate, || {
+                let row = StepRow::First {
+                    deployment: &dep,
+                    instance,
+                };
+                self.commit_step_riding_out_outage("park step commit", row, &gate, (), &once)
+            })
+            .await;
         self.after_enqueue(deployment, &step.outbox, reserved, committed.is_ok())
             .await;
-        if let (Err(_), Some(d)) = (&committed, gate_failure) {
-            return Err(d);
-        }
-        committed.map_err(|e| persistence_diag("park step commit failed", &e))?;
+        committed.map_err(|e| step_diag("park step commit failed", e))?;
         info!(
             instance_id,
             deployment = deployment.value(),
@@ -952,12 +1511,14 @@ impl InstanceBridge for PersistenceBridge {
         let instance = parse_instance(instance_id)?;
         let row = self
             .instances
-            .load(&dep, instance)
+            .load_read_at(&dep, instance)
             .await
             .map_err(|e| persistence_diag("instance load failed", &e))?;
-        let Some(row) = row else {
+        let Some((row, updated_at)) = row else {
             return Ok(None);
         };
+        self.held
+            .note_read(&self.claim_key(deployment, instance_id), updated_at);
         self.rehydrate(&row.serialised, instance_id).map(Some)
     }
 
@@ -1008,49 +1569,61 @@ impl InstanceBridge for PersistenceBridge {
         // live wait behind and still never loses a send.
         // Taken once: every attempt below writes the same dedup keys.
         let pending = self.pending_for(&dep);
+        let read_at = self.held.read_at(&self.claim_key(deployment, instance_id));
         let gate = self.audit_gate();
         let attempt = || async {
             let mut tx = begin_deployment_tx(&self.pool, &dep).await?;
             sutra_persistence::step::record_inbox_seen_in(&mut tx, &dep, &pending, Some(instance))
                 .await?;
-            let retained = if retain {
+            // The instance row first: the step is written only while the instance is live and
+            // this bridge's claim on it stands.
+            let xid = if retain {
                 // Row-locking read, then the SAME key-patch shape `commit_failed` uses: the
                 // stored bytes are re-stamped COMPLETED and written straight back. No decode,
                 // no re-encode — `sutra.enc.*` and `sutra.keyId` ride through verbatim, so
                 // finishing an instance can neither need the tenant DEK nor downgrade an
-                // at-rest value to plaintext. The lock is what stops a concurrent replica's
-                // re-park from overwriting the terminal verdict with a fresh SUSPENDED
-                // snapshot.
-                match PgInstanceStore::load_for_update(&mut tx, &dep, instance).await? {
-                    Some(row) => {
-                        let serialised = InstanceSnapshot::mark_terminal(
-                            &row.serialised,
-                            sutra_persistence::snapshot::STATUS_COMPLETED,
-                        )
-                        .map_err(PersistenceError::InvalidArgument)?;
-                        PgInstanceStore::mark_terminal_in(&mut tx, &dep, instance, &serialised)
-                            .await?
-                            == 1
-                    }
-                    // Raced with an admin cancel / GDPR erasure — there is no row left to
-                    // retain. The rest of the terminal step still commits.
-                    None => false,
-                }
+                // at-rest value to plaintext.
+                let (row, xid) = PgInstanceStore::load_live_for_update(
+                    &mut tx,
+                    &dep,
+                    instance,
+                    &self.claim_owner,
+                    read_at,
+                )
+                .await?;
+                let serialised = InstanceSnapshot::mark_terminal(
+                    &row.serialised,
+                    sutra_persistence::snapshot::STATUS_COMPLETED,
+                )
+                .map_err(PersistenceError::InvalidArgument)?;
+                PgInstanceStore::mark_terminal_in(&mut tx, &dep, instance, &serialised).await?;
+                xid
             } else {
                 // `sutra.instance.retention=PT0S` — the pre-P1-2 behaviour, kept as an
                 // explicit operator choice and implemented as the IMMEDIATE delete it used to
                 // be, not as a retention of zero swept up later. An operator who asks for no
                 // history must get no history, not a window in which it exists.
-                sqlx::query(
-                    "DELETE FROM instance_state WHERE deployment_id = $1 AND instance_id = $2",
+                let deleted: Option<String> = sqlx::query_scalar(
+                    "DELETE FROM instance_state WHERE deployment_id = $1 AND instance_id = $2 \
+                     AND terminal_at IS NULL AND (claim_owner = $3 \
+                       OR (claim_owner IS NULL AND updated_at = $4)) \
+                     RETURNING pg_current_xact_id()::text",
                 )
                 .bind(dep.as_str())
                 .bind(instance)
-                .execute(&mut *tx)
+                .bind(&self.claim_owner)
+                .bind(read_at)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(PersistenceError::db("terminal instance delete"))?;
-                false
+                match deleted {
+                    Some(xid) => xid,
+                    None => {
+                        return Err(PgInstanceStore::refused_step(&mut tx, &dep, instance).await)
+                    }
+                }
             };
+            gate.step_written(&xid);
             sqlx::query(
                 "UPDATE waiting_event SET status = 'RESOLVED', resolved_at = \
                      CURRENT_TIMESTAMP WHERE deployment_id = $1 AND instance_id = $2 AND \
@@ -1085,16 +1658,23 @@ impl InstanceBridge for PersistenceBridge {
             tx.commit()
                 .await
                 .map_err(PersistenceError::db("terminal step commit"))?;
-            Ok::<bool, PersistenceError>(retained)
+            Ok::<bool, PersistenceError>(retain)
         };
-        let retained = commit_riding_out_outage("terminal step commit", attempt).await;
-        let gate_failure = self.settle_attempts(gate, &retained);
+        let once = || async { self.answered(attempt().await) };
+        let retained = self
+            .commit_with_audit("terminal step commit", &gate, || {
+                self.commit_step_riding_out_outage(
+                    "terminal step commit",
+                    StepRow::Later,
+                    &gate,
+                    retain,
+                    &once,
+                )
+            })
+            .await;
         self.after_enqueue(deployment, &entries, reserved, retained.is_ok())
             .await;
-        if let (Err(_), Some(d)) = (&retained, gate_failure) {
-            return Err(d);
-        }
-        let retained = retained.map_err(|e| persistence_diag("terminal step failed", &e))?;
+        let retained = retained.map_err(|e| step_diag("terminal step failed", e))?;
         info!(
             instance_id,
             deployment = deployment.value(),
@@ -1174,6 +1754,10 @@ impl InstanceBridge for PersistenceBridge {
             // marker BEFORE the fresh emission enqueues.
             withdrawn_call_nodes: snapshot.retry_backoff.keys().cloned().collect(),
             inbox_seen: self.pending_for(&dep),
+            instance_row: StepInstanceRow::Stored {
+                claim_owner: self.claim_owner.clone(),
+                read_at: self.held.read_at(&self.claim_key(deployment, instance_id)),
+            },
         };
         let timers = step_timer_waits(timer_waits, &snapshot.process_id)?;
         // Re-park = the wait→wait shape of a RESUMED step: the claim taken before rehydrate
@@ -1187,24 +1771,26 @@ impl InstanceBridge for PersistenceBridge {
             .collect();
         let reserved = self.reserve_local(&mut step.outbox);
         let gate = self.audit_gate();
-        let committed = commit_riding_out_outage("re-park step commit", || {
-            commit_step_with_timers_releasing_retiring_gated(
-                &self.pool,
-                &step,
-                &timers,
-                Some(&self.claim_owner),
-                &retired,
-                &gate,
+        let once = || async {
+            self.answered(
+                commit_step_with_timers_retiring_gated(&self.pool, &step, &timers, &retired, &gate)
+                    .await,
             )
-        })
-        .await;
-        let gate_failure = self.settle_attempts(gate, &committed);
+        };
+        let committed = self
+            .commit_with_audit("re-park step commit", &gate, || {
+                self.commit_step_riding_out_outage(
+                    "re-park step commit",
+                    StepRow::Later,
+                    &gate,
+                    (),
+                    &once,
+                )
+            })
+            .await;
         self.after_enqueue(deployment, &step.outbox, reserved, committed.is_ok())
             .await;
-        if let (Err(_), Some(d)) = (&committed, gate_failure) {
-            return Err(d);
-        }
-        committed.map_err(|e| persistence_diag("re-park step commit failed", &e))?;
+        committed.map_err(|e| step_diag("re-park step commit failed", e))?;
         info!(
             instance_id,
             deployment = deployment.value(),
@@ -1216,6 +1802,25 @@ impl InstanceBridge for PersistenceBridge {
             "instance re-parked at a new frontier"
         );
         Ok(())
+    }
+
+    fn ready_for_pass(&self) -> Result<(), Diagnostic> {
+        match &self.audit {
+            // A pass that can hand its records over does not need the spool.
+            Some(spool)
+                if !spool.ready_for_step()
+                    && !self
+                        .hand_over
+                        .as_ref()
+                        .is_some_and(|hand_over| hand_over.switch.any_open()) =>
+            {
+                Err(Diagnostic::error(
+                    AUDIT_SPOOL_SYNC_FAILED,
+                    "the audit spool cannot take a step's events, so the pass does not begin",
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn claim_instance(
@@ -1240,6 +1845,18 @@ impl InstanceBridge for PersistenceBridge {
             // them apart (the store's CAS cannot distinguish "no match" from "no row").
             InstanceClaimOutcome::HeldByOther
         })
+    }
+
+    fn hold_claim(
+        &self,
+        deployment: &sutra_executor::DeploymentId,
+        instance_id: &str,
+        node: &str,
+    ) -> Option<ClaimHold> {
+        Some(
+            self.held
+                .hold(self.claim_key(deployment, instance_id), node),
+        )
     }
 
     async fn release_instance(
@@ -1273,17 +1890,29 @@ impl InstanceBridge for PersistenceBridge {
         // UPSERT it back, and resolve every outstanding wait row so no timer refires and no relay
         // finds a live wait. Aliases stay LIVE on purpose (see the trait doc): the failed instance
         // keeps its business key so a relay correlates to it and gets INSTANCE_FAILED.
+        let read_at = self.held.read_at(&self.claim_key(deployment, instance_id));
         let gate = self.audit_gate();
-        let marked = async {
+        let attempt = || async {
             let mut tx = begin_deployment_tx(&self.pool, &dep).await?;
-            // Row-locking read: the marker must not race a concurrent replica re-parking the
-            // same instance (which would overwrite FAILED with a fresh SUSPENDED snapshot).
-            let Some(row) = PgInstanceStore::load_for_update(&mut tx, &dep, instance).await? else {
-                // Raced with a delete/cancel — there is no instance left to mark.
-                return Ok(false);
-            };
-            let serialised = InstanceSnapshot::mark_failed(&row.serialised, failure_code, detail)
-                .map_err(PersistenceError::InvalidArgument)?;
+            // Row-locking read under the step's condition: an instance that has ended, or that
+            // another replica has taken over, is not marked.
+            let (row, _) = PgInstanceStore::load_live_for_update(
+                &mut tx,
+                &dep,
+                instance,
+                &self.claim_owner,
+                read_at,
+            )
+            .await?;
+            // The failed pass's last audit number stays with the instance, so that a later
+            // pass does not use it again.
+            let audit_seq = self
+                .attempts
+                .as_ref()
+                .and_then(|t| t.high_water(deployment.value(), instance_id));
+            let serialised =
+                InstanceSnapshot::mark_failed_at(&row.serialised, failure_code, detail, audit_seq)
+                    .map_err(PersistenceError::InvalidArgument)?;
             PgInstanceStore::persist_in(
                 &mut tx,
                 &dep,
@@ -1308,30 +1937,32 @@ impl InstanceBridge for PersistenceBridge {
             tx.commit()
                 .await
                 .map_err(PersistenceError::db("failed step commit"))?;
-            Ok::<bool, PersistenceError>(true)
-        }
-        .await;
-        let gate_failure = self.settle_attempts(gate, &marked);
-        if let (Err(_), Some(d)) = (&marked, gate_failure) {
-            return Err(d);
-        }
-        let marked = marked.map_err(|e| persistence_diag("failed-state commit failed", &e))?;
-        if marked {
-            warn!(
+            Ok::<(), PersistenceError>(())
+        };
+        let marked = self
+            .commit_with_audit("failed step commit", &gate, || async {
+                self.answered(attempt().await)
+            })
+            .await;
+        match marked {
+            Ok(()) => warn!(
                 instance_id,
                 deployment = deployment.value(),
                 failure_code,
                 "instance marked FAILED (snapshot re-stamped + waits resolved in one step); it is \
                  no longer resumable — aliases stay bound until an operator cancels it"
-            );
-        } else {
-            warn!(
+            ),
+            Err(StepCommitError::Persistence(PersistenceError::InstanceEnded {
+                status, ..
+            })) => warn!(
                 instance_id,
                 deployment = deployment.value(),
                 failure_code,
+                status = status.as_deref().unwrap_or("no row"),
                 "instance vanished before its FAILED state could be recorded (cancelled or \
                  completed concurrently) — nothing marked"
-            );
+            ),
+            Err(e) => return Err(step_diag("failed-state commit failed", e)),
         }
         Ok(())
     }
@@ -1349,7 +1980,7 @@ impl InstanceBridge for PersistenceBridge {
         // chain wrote, and only that can ever be released.
         let keys = self.pending_for(&dep);
         PgInflightChainStore::new(self.pool.clone())
-            .begin_recording(&dep, instance, &keys, sutra_channels::replica_id())
+            .begin_recording(&dep, instance, &keys, &self.replica_id)
             .await
             .map_err(|e| persistence_diag("in-flight chain marker write failed", &e))?;
         Ok(keys)
@@ -1366,6 +1997,31 @@ impl InstanceBridge for PersistenceBridge {
             // The sweep releases it once its holder is gone or it ages out.
             warn!(instance_id, error = %e, "in-flight chain marker delete failed");
         }
+    }
+
+    async fn timer_waits(
+        &self,
+        deployment: &sutra_executor::DeploymentId,
+        instance_id: &str,
+        node_id: &str,
+        due_at: &str,
+    ) -> Result<bool, Diagnostic> {
+        let dep = persist_dep(deployment)?;
+        let instance = parse_instance(instance_id)?;
+        let due = OffsetDateTime::parse(due_at, &time::format_description::well_known::Rfc3339)
+            .map_err(|e| {
+                Diagnostic::error(
+                    channel_codes::RUNTIME_UNEXPECTED,
+                    format!(
+                        "timer fire for node '{node_id}' carries unparseable due-at \
+                             '{due_at}': {e}"
+                    ),
+                )
+            })?;
+        sutra_persistence::stores::PgWaitStateStore::new(self.pool.clone())
+            .timer_waits(&dep, instance, node_id, due)
+            .await
+            .map_err(|e| persistence_diag("waiting_event timerWaits failed", &e))
     }
 
     async fn poisoned_call_emission_exists(
@@ -1390,26 +2046,34 @@ impl InstanceBridge for PersistenceBridge {
     ) -> Result<(), Diagnostic> {
         if emissions.is_empty() {
             // Nothing to write: the step is done once its audit is durable (no transaction,
-            // so no transaction id; audit is never dropped on doubt).
-            let gate = self.audit_gate();
+            // so no transaction id; audit is never dropped on doubt). Without a transaction
+            // nothing is handed over.
             if let (Some(spool), Some(tracker)) = (&self.audit, &self.attempts) {
-                if tracker.has_open() {
-                    tracker.prepare(spool, crate::audit_recovery::NO_TRANSACTION);
-                }
+                tracker.spill_all(spool);
             }
-            let synced: Result<(), PersistenceError> = match self.audit_barrier().await {
-                Ok(()) => Ok(()),
-                Err(d) => {
-                    let message = d.message.clone();
-                    *gate.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
-                    Err(PersistenceError::InvalidArgument(message))
+            let gate = self.audit_gate();
+            let attempt = || async {
+                if let (Some(spool), Some(tracker)) = (&self.audit, &self.attempts) {
+                    if tracker.has_open() {
+                        let step = PreparedStep {
+                            xid: crate::audit_recovery::NO_TRANSACTION.to_string(),
+                            mark: Default::default(),
+                            since: Some(std::time::Instant::now()),
+                        };
+                        locked(&gate.run).1 = Some(step.xid.clone());
+                        tracker.prepare_step(spool, &step);
+                    }
                 }
+                let started = std::time::Instant::now();
+                self.audit_barrier().await.map_err(|d| {
+                    gate.begin_waiting(started);
+                    gate.stop(GateFailure::Spool(d))
+                })
             };
-            return match (self.settle_attempts(gate, &synced), synced) {
-                (_, Ok(())) => Ok(()),
-                (Some(d), Err(_)) => Err(d),
-                (None, Err(e)) => Err(persistence_diag("audit sync failed", &e)),
-            };
+            return self
+                .commit_with_audit("sync-path audit", &gate, attempt)
+                .await
+                .map_err(|e| step_diag("audit sync failed", e));
         }
         let dep = persist_dep(deployment)?;
         let mut entries = outbox_entries(&dep, emissions)?;
@@ -1429,8 +2093,15 @@ impl InstanceBridge for PersistenceBridge {
             )
             .await?;
             let mut instances = Vec::new();
-            for entry in &entries {
-                PgOutboxStore::enqueue_in(&mut tx, entry).await?;
+            for (position, entry) in entries.iter().enumerate() {
+                if position == 0 {
+                    // The transaction's id comes with its first row: a `COMMIT` that gets no
+                    // answer is asked about by it.
+                    let xid = PgOutboxStore::enqueue_answering_in(&mut tx, entry).await?;
+                    gate.step_written(&xid);
+                } else {
+                    PgOutboxStore::enqueue_in(&mut tx, entry).await?;
+                }
                 if !instances.contains(&entry.instance_id) {
                     instances.push(entry.instance_id);
                 }
@@ -1444,14 +2115,21 @@ impl InstanceBridge for PersistenceBridge {
                 .await
                 .map_err(PersistenceError::db("sync-path outbox commit"))
         };
-        let committed = commit_riding_out_outage("sync-path outbox commit", attempt).await;
-        let gate_failure = self.settle_attempts(gate, &committed);
+        let once = || async { self.answered(attempt().await) };
+        let committed = self
+            .commit_with_audit("sync-path outbox commit", &gate, || {
+                self.commit_step_riding_out_outage(
+                    "sync-path outbox commit",
+                    StepRow::Sends,
+                    &gate,
+                    (),
+                    &once,
+                )
+            })
+            .await;
         self.after_enqueue(deployment, &entries, reserved, committed.is_ok())
             .await;
-        if let (Err(_), Some(d)) = (&committed, gate_failure) {
-            return Err(d);
-        }
-        committed.map_err(|e| persistence_diag("sync-path outbox commit failed", &e))?;
+        committed.map_err(|e| step_diag("sync-path outbox commit failed", e))?;
         info!(
             deployment = deployment.value(),
             emissions = emissions.len(),
@@ -1691,6 +2369,34 @@ mod dedup_tests {
         );
     }
 
+    /// An alias collision names the alias and not its value: the value can be a protected field.
+    #[test]
+    fn an_alias_collision_does_not_quote_the_value() {
+        let diagnostic = persistence_diag(
+            "park step commit failed",
+            &PersistenceError::AliasCollision {
+                deployment: PersistDeploymentId::new("dep-0000000000000000000000d1")
+                    .expect("valid"),
+                alias_name: "conv".to_string(),
+                alias_value: "KEY-4471-RAW".to_string(),
+            },
+        );
+        assert_eq!(
+            diagnostic.code,
+            channel_codes::INBOUND_ALIAS_CONFLICT_REJECT
+        );
+        assert!(
+            diagnostic.message.contains("conv"),
+            "{}",
+            diagnostic.message
+        );
+        assert!(
+            !diagnostic.message.contains("KEY-4471-RAW"),
+            "{}",
+            diagnostic.message
+        );
+    }
+
     #[tokio::test]
     async fn a_forget_the_store_cannot_answer_says_so() {
         let bridge = bridge_with_no_database();
@@ -1868,6 +2574,7 @@ mod audit_durability_tests {
             payload_json: "{}".into(),
             correlation: Default::default(),
             attempt: None,
+            ..Default::default()
         }
     }
 
@@ -1912,6 +2619,78 @@ mod audit_durability_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A pass does not begin while its step could not commit, and begins again afterwards.
+    #[tokio::test]
+    async fn a_pass_is_refused_while_the_spool_cannot_sync() {
+        let cfg = AuditSpoolConfig {
+            sync_timeout: Duration::from_millis(300),
+            ..spool_config("bridge-ready")
+        };
+        let dir = cfg.dir.clone();
+        let faults = Arc::new(SpoolFaultInjector::default());
+        let spool = AuditSpool::open_with_faults(cfg, Some(Arc::clone(&faults))).unwrap();
+        let bridge = bridge_with_no_database(&spool);
+        bridge.ready_for_pass().expect("a healthy spool");
+        faults.fail_next_syncs(u64::MAX);
+        spool.sender().append(event());
+        spool
+            .sender()
+            .barrier_once(Duration::from_secs(5))
+            .await
+            .expect_err("the sync fails");
+        let refused = bridge.ready_for_pass().unwrap_err();
+        assert_eq!(refused.code, AUDIT_SPOOL_SYNC_FAILED);
+        faults.fail_next_syncs(0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bridge.ready_for_pass().is_err() {
+            assert!(Instant::now() < deadline, "the spool recovers");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(bridge);
+        spool.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A retry stopped by the gate leaves the earlier transaction, whose answer was lost, to be
+    /// asked about: its step may have landed.
+    #[tokio::test]
+    async fn a_gate_failure_keeps_the_audit_of_an_earlier_transaction() {
+        let cfg = spool_config("bridge-earlier");
+        let dir = cfg.dir.clone();
+        let spool = AuditSpool::open(cfg).unwrap();
+        let tracker = sutra_channels::AuditAttemptTracker::new();
+        let (resolver, mut unknown) = tokio::sync::mpsc::unbounded_channel();
+        let bridge =
+            bridge_with_no_database(&spool).with_audit_attempts(tracker.clone(), Some(resolver));
+        let attempt = sutra_channels::AuditAttempt {
+            id: "a-1".into(),
+            base: 0,
+            at: "2026-11-24T00:00:00Z".into(),
+        };
+        tracker.register("dep-0000000000000000000000d1", "i-1", &attempt);
+        // The try that landed.
+        tracker.prepare_step(
+            &spool.sender(),
+            &sutra_channels::audit_attempts::PreparedStep {
+                xid: "7".into(),
+                mark: Default::default(),
+                since: None,
+            },
+        );
+        // The retry, stopped at its gate.
+        let outcome: Result<(), StepCommitError> = Err(StepCommitError::Audit(Diagnostic::error(
+            AUDIT_SPOOL_SYNC_FAILED,
+            "the spool did not sync",
+        )));
+        bridge.settle_attempts(&outcome, true);
+        let handed = unknown.try_recv().expect("handed to the resolver");
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].prepared[0].xid, "7");
+        drop(bridge);
+        spool.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A spool that cannot sync fails the commit (the delivery is then retried); the event
     /// stays queued and is written once the spool can sync again.
     #[tokio::test]
@@ -1945,7 +2724,7 @@ mod audit_durability_tests {
         bridge.commit_emissions(&deployment(), &[]).await.unwrap();
         let held = spool
             .reader(0)
-            .next_batch(10, spool.durable_through())
+            .next_batch(10, spool.durable_through(), usize::MAX)
             .unwrap();
         assert_eq!(held.len(), 1, "the audit event was never lost");
         drop(bridge);
@@ -2080,6 +2859,7 @@ mod audit_durability_docker {
                 payload_json: "{}".into(),
                 correlation: Default::default(),
                 attempt: Some(attempt.clone()),
+                ..Default::default()
             })
             .collect()
     }
@@ -2136,20 +2916,25 @@ mod audit_durability_docker {
         let spool = AuditSpool::open(spool_config(spool_dir)).expect("spool opens");
         let (committed, crashed) = runtime.block_on(async {
             let audit_pool = pool(audit_url).await;
+            let engine_pool = pool(engine_url).await;
             let shipper = sutra_channels::spawn_audit_shipper(
                 &tokio::runtime::Handle::current(),
                 &spool,
-                Arc::new(crate::audit_sinks::SqlAuditStore::new(audit_pool)),
+                Arc::new(crate::audit_sinks::SqlAuditStore::new(
+                    crate::audit_owner::AuditIdentity::new(engine_pool.clone(), audit_pool),
+                )),
                 ShipperConfig::default(),
             );
-            let engine_pool = pool(engine_url).await;
             // Recovery of what a previous run left unmarked, and the resolver, as at start.
             let resolver = crate::audit_recovery::spawn(
                 &tokio::runtime::Handle::current(),
                 &spool,
-                Some(engine_pool.clone()),
+                Some(crate::step_database::StepDatabase::unobserved(
+                    engine_pool.clone(),
+                )),
             )
-            .expect("audit recovery");
+            .expect("audit recovery")
+            .0;
             let crash = Arc::new(AtomicBool::new(false));
             let crash_committed = Arc::new(AtomicBool::new(false));
             let tracker = sutra_channels::AuditAttemptTracker::new();
@@ -2351,7 +3136,7 @@ mod audit_durability_docker {
         let spool = AuditSpool::open(spool_config(dir)).expect("spool reopens");
         let records = spool
             .reader(0)
-            .next_batch(100_000, spool.durable_through())
+            .next_batch(100_000, spool.durable_through(), usize::MAX)
             .expect("spool reads");
         spool.shutdown().expect("spool closes");
         records
@@ -2447,8 +3232,585 @@ mod audit_durability_docker {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// With a SQL audit store, step commits write no audit to the engine's own
-    /// database; the audit database gets every row.
+    /// The failure step records the last audit number the failed pass used, so that a resumed
+    /// pass does not use a number again.
+    #[ignore = "docker"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_step_stores_its_audit_number() {
+        let dir = std::env::temp_dir().join(format!("sutra-failed-it-{}", uuid::Uuid::new_v4()));
+        let spool = AuditSpool::open(spool_config(&dir)).expect("spool opens");
+        let engine_pool = pool(&fresh_database(MigrationFamily::Engine).await).await;
+        let tracker = sutra_channels::AuditAttemptTracker::new();
+        let bridge = PersistenceBridge::new(engine_pool)
+            .with_audit_spool(spool.sender())
+            .with_audit_attempts(tracker.clone(), None);
+        let dep = sutra_executor::DeploymentId::of(DEP).expect("deployment id");
+        let id = instance(700);
+        park(&bridge, &dep, &id).await;
+        let attempt = sutra_channels::AuditAttempt {
+            id: "failing-1".into(),
+            base: 0,
+            at: "2026-11-24T00:00:00Z".into(),
+        };
+        tracker.register(DEP, &id, &attempt);
+        tracker.observe(&attempt.id, 5, "INSTANCE_FAILED");
+        bridge.claim_instance(&dep, &id).await.expect("claim");
+        bridge.load(&dep, &id).await.expect("load").expect("parked");
+        bridge
+            .commit_failed(&dep, &id, "SUTRA.TEST.BROKEN", "broken")
+            .await
+            .expect("failed step");
+        let stored = bridge.load(&dep, &id).await.expect("load").expect("kept");
+        assert_eq!(stored.audit_seq, 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A step lands and its caller gets an error, because the answer was lost and the step is not
+    /// one that asks: the resolver asks, and the audit of the step is kept.
+    #[ignore = "docker"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_that_landed_and_answered_an_error_keeps_its_audit() {
+        let dir = std::env::temp_dir().join(format!("sutra-lost-it-{}", uuid::Uuid::new_v4()));
+        let spool = AuditSpool::open(spool_config(&dir)).expect("spool opens");
+        let engine_pool = pool(&fresh_database(MigrationFamily::Engine).await).await;
+        let resolver = resolver(&spool, &engine_pool);
+        let tracker = sutra_channels::AuditAttemptTracker::new();
+        let lose = Arc::new(AtomicBool::new(false));
+        let bridge = PersistenceBridge::new(engine_pool.clone())
+            .with_audit_spool(spool.sender())
+            .with_audit_attempts(tracker.clone(), Some(resolver))
+            .with_lost_commit_answer(Arc::clone(&lose));
+        let dep = sutra_executor::DeploymentId::of(DEP).expect("deployment id");
+        let id = instance(701);
+        let attempt = sutra_channels::AuditAttempt {
+            id: "lost-1".into(),
+            base: 0,
+            at: "2026-11-24T00:00:00Z".into(),
+        };
+        park(&bridge, &dep, &id).await;
+        tracker.register(DEP, &id, &attempt);
+        tracker.observe(&attempt.id, 5, "INSTANCE_FAILED");
+        bridge.claim_instance(&dep, &id).await.expect("claim");
+        bridge.load(&dep, &id).await.expect("load").expect("parked");
+        lose.store(true, Ordering::SeqCst);
+        bridge
+            .commit_failed(&dep, &id, "SUTRA.TEST.BROKEN", "broken")
+            .await
+            .expect_err("the answer was lost");
+        assert!(!lose.load(Ordering::SeqCst), "the answer was lost");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            spool.sender().barrier().await.expect("sync");
+            let records = spool
+                .reader(0)
+                .next_batch(100, spool.durable_through(), usize::MAX)
+                .expect("spool");
+            let marker = records.iter().find(|r| {
+                sutra_channels::audit_attempts::is_marker(&r.event)
+                    && r.event.event_type != sutra_channels::audit_attempts::MARKER_PREPARED
+            });
+            if let Some(marker) = marker {
+                assert_eq!(
+                    marker.event.event_type,
+                    sutra_channels::audit_attempts::MARKER_COMMITTED
+                );
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the attempt settles");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The gate notes where each step it prepares stands: a server seen below it later has lost
+    /// it.
+    #[ignore = "docker"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gate_notes_each_step_it_prepares() {
+        let dir = std::env::temp_dir().join(format!("sutra-noted-it-{}", uuid::Uuid::new_v4()));
+        let spool = AuditSpool::open(spool_config(&dir)).expect("spool opens");
+        let url = fresh_database(MigrationFamily::Engine).await;
+        let database = crate::step_database::StepDatabase::observed();
+        let engine_pool = database
+            .observe(PgPoolOptions::new().max_connections(2))
+            .connect(&url)
+            .await
+            .expect("pool");
+        database.bind(engine_pool.clone());
+        let tracker = sutra_channels::AuditAttemptTracker::new();
+        let bridge = PersistenceBridge::new(engine_pool)
+            .with_audit_spool(spool.sender())
+            .with_audit_attempts(tracker.clone(), None)
+            .with_step_database(Some(Arc::clone(&database)));
+        let dep = sutra_executor::DeploymentId::of(DEP).expect("deployment id");
+        let id = instance(702);
+        let attempt = sutra_channels::AuditAttempt {
+            id: "noted-1".into(),
+            base: 0,
+            at: "2026-11-24T00:00:00Z".into(),
+        };
+        tracker.register(DEP, &id, &attempt);
+        let before = std::time::Instant::now();
+        park(&bridge, &dep, &id).await;
+        spool.sender().barrier().await.expect("sync");
+        let marker = spool
+            .reader(0)
+            .next_batch(100, spool.durable_through(), usize::MAX)
+            .expect("spool")
+            .into_iter()
+            .find(|r| r.event.event_type == sutra_channels::audit_attempts::MARKER_PREPARED)
+            .expect("the step was prepared");
+        let mark: serde_json::Value =
+            serde_json::from_str(marker.event.diagnostic_json.as_deref().expect("mark"))
+                .expect("json");
+        for member in ["system", "timeline", "position"] {
+            assert!(mark[member].is_string(), "{member}: {mark}");
+        }
+        let step = PreparedStep {
+            xid: mark["xid"].as_str().expect("xid").to_string(),
+            mark: Default::default(),
+            since: Some(before),
+        };
+        assert!(!database.fell_behind(&step));
+        database.record_sighting(step.xid.parse().expect("number"));
+        assert!(database.fell_behind(&step));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A right withdrawn while the engine runs breaks the gate's statement once: the step runs
+    /// again with what the server still answers, and commits.
+    #[ignore = "docker"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_commits_at_its_second_run_when_a_right_is_withdrawn() {
+        let dir = std::env::temp_dir().join(format!("sutra-right-it-{}", uuid::Uuid::new_v4()));
+        let spool = AuditSpool::open(spool_config(&dir)).expect("spool opens");
+        let url = fresh_database(MigrationFamily::Engine).await;
+        let owner = pool(&url).await;
+        let role = format!("plain_{}", std::process::id());
+        for sql in [
+            format!("CREATE ROLE {role} LOGIN PASSWORD 'app'"),
+            format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role}"
+            ),
+        ] {
+            sqlx::query(&sql).execute(&owner).await.expect("role");
+        }
+        let engine_pool = pool(&url.replace("postgres:postgres@", &format!("{role}:app@"))).await;
+        let database = crate::step_database::StepDatabase::observed();
+        database.bind(engine_pool.clone());
+        let tracker = sutra_channels::AuditAttemptTracker::new();
+        let bridge = PersistenceBridge::new(engine_pool)
+            .with_audit_spool(spool.sender())
+            .with_audit_attempts(tracker.clone(), None)
+            .with_step_database(Some(database));
+        let dep = sutra_executor::DeploymentId::of(DEP).expect("deployment id");
+        let open = |n: u32| {
+            let attempt = sutra_channels::AuditAttempt {
+                id: format!("right-{n}"),
+                base: 0,
+                at: "2026-11-24T00:00:00Z".into(),
+            };
+            tracker.register(DEP, &instance(n), &attempt);
+        };
+        open(703);
+        park(&bridge, &dep, &instance(703)).await;
+        sqlx::query("REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC")
+            .execute(&owner)
+            .await
+            .expect("revoke");
+        open(704);
+        park(&bridge, &dep, &instance(704)).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The resolver as the engine starts it.
+    fn resolver(spool: &AuditSpool, engine: &PgPool) -> crate::audit_recovery::ResolverTx {
+        crate::audit_recovery::spawn(
+            &tokio::runtime::Handle::current(),
+            spool,
+            Some(crate::step_database::StepDatabase::unobserved(
+                engine.clone(),
+            )),
+        )
+        .expect("audit recovery")
+        .0
+    }
+
+    async fn park(bridge: &PersistenceBridge, dep: &sutra_executor::DeploymentId, id: &str) {
+        let snapshot = SuspendedInstance {
+            process_id: "audited".to_string(),
+            deployment_id: DEP.to_string(),
+            status: "SUSPENDED".to_string(),
+            suspended: true,
+            waiting_nodes: vec!["W".to_string()],
+            ..Default::default()
+        };
+        bridge
+            .commit_park(dep, id, &snapshot, &[], &[], &[])
+            .await
+            .expect("park");
+    }
+
+    /// A completion that meets a cancel writes nothing, so the audit of its pass is dropped
+    /// with it. What an earlier step settled stays.
+    #[ignore = "docker"]
+    #[test]
+    fn a_refused_step_leaves_no_audit() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = std::env::temp_dir().join(format!("sutra-refused-it-{}", uuid::Uuid::new_v4()));
+        let spool = AuditSpool::open(spool_config(&dir)).expect("spool opens");
+        let instance_id = instance(900);
+        runtime.block_on(async {
+            let engine_pool = pool(&fresh_database(MigrationFamily::Engine).await).await;
+            let resolver = crate::audit_recovery::spawn(
+                &tokio::runtime::Handle::current(),
+                &spool,
+                Some(crate::step_database::StepDatabase::unobserved(
+                    engine_pool.clone(),
+                )),
+            )
+            .expect("audit recovery")
+            .0;
+            let tracker = sutra_channels::AuditAttemptTracker::new();
+            let bridge = PersistenceBridge::new(engine_pool.clone())
+                .with_audit_spool(spool.sender())
+                .with_audit_attempts(tracker.clone(), Some(resolver));
+            let dep = sutra_executor::DeploymentId::of(DEP).expect("deployment id");
+            let open = |tag: &str| {
+                for mut event in step_events(900, tag, false) {
+                    event.instance_id = instance_id.clone();
+                    let attempt = event.attempt.clone().expect("a pass event");
+                    if !tracker.is_open(&attempt.id) {
+                        tracker.register(DEP, &instance_id, &attempt);
+                    }
+                    tracker.observe(&attempt.id, event.seq, &event.event_type);
+                    spool.sender().append(event);
+                }
+            };
+            let snapshot = SuspendedInstance {
+                process_id: "audited".to_string(),
+                deployment_id: DEP.to_string(),
+                status: "SUSPENDED".to_string(),
+                suspended: true,
+                waiting_nodes: vec!["W".to_string()],
+                ..Default::default()
+            };
+            open("parked");
+            bridge
+                .commit_park(&dep, &instance_id, &snapshot, &[], &[], &[])
+                .await
+                .expect("park");
+            sutra_persistence::step::commit_instance_cancel(
+                &engine_pool,
+                &sutra_persistence::DeploymentId::new(DEP).expect("deployment id"),
+                Uuid::parse_str(&instance_id).expect("instance id"),
+                true,
+            )
+            .await
+            .expect("cancel");
+            open("late");
+            let refused = bridge.commit_complete(&dep, &instance_id, &[]).await;
+            assert!(
+                !tracker.has_open(),
+                "the late attempt was settled: {refused:?}"
+            );
+            // The resolver decides a refused attempt on its own task.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        runtime
+            .block_on(spool.sender().barrier())
+            .expect("the markers are synced");
+        let markers: Vec<(String, String)> = spool
+            .reader(0)
+            .next_batch(100_000, spool.durable_through(), usize::MAX)
+            .expect("spool reads")
+            .into_iter()
+            .filter(|r| {
+                r.event.event_type == sutra_channels::audit_attempts::MARKER_COMMITTED
+                    || r.event.event_type == sutra_channels::audit_attempts::MARKER_ABORTED
+            })
+            .filter_map(|r| r.event.attempt.map(|a| (a.id, r.event.event_type.clone())))
+            .collect();
+        drop(runtime);
+        spool.shutdown().expect("spool closes");
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(
+            markers,
+            vec![
+                (
+                    "parked-900".to_string(),
+                    sutra_channels::audit_attempts::MARKER_COMMITTED.to_string()
+                ),
+                (
+                    "late-900".to_string(),
+                    sutra_channels::audit_attempts::MARKER_ABORTED.to_string()
+                ),
+            ]
+        );
+    }
+
+    /// A bridge on a fresh engine database whose next commit is answered with a lost connection,
+    /// and that database.
+    async fn bridge_losing_an_answer() -> (PersistenceBridge, PgPool, Arc<AtomicBool>) {
+        let engine_pool = pool(&fresh_database(MigrationFamily::Engine).await).await;
+        let lose = Arc::new(AtomicBool::new(true));
+        let bridge =
+            PersistenceBridge::new(engine_pool.clone()).with_lost_commit_answer(Arc::clone(&lose));
+        (bridge, engine_pool, lose)
+    }
+
+    async fn run_sql(pool: &PgPool, statements: &[&str]) {
+        for statement in statements {
+            sqlx::query(statement).execute(pool).await.expect("sql");
+        }
+    }
+
+    async fn outbox_keys(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar("SELECT outbox_key FROM outbox_entry ORDER BY outbox_key")
+            .fetch_all(pool)
+            .await
+            .expect("outbox rows")
+    }
+
+    /// The rows of a landed commit were delivered and deleted before its caller learned that it
+    /// had landed: they are not written a second time.
+    #[ignore = "docker"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_answer_does_not_send_twice() {
+        let (bridge, pool, lose) = bridge_losing_an_answer().await;
+        run_sql(
+            &pool,
+            &[
+                "CREATE TABLE inserts_seen (entry_id uuid NOT NULL)",
+                // Counts the inserts, and removes the row that is there, as a delivery does.
+                "CREATE FUNCTION count_and_deliver() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN INSERT INTO inserts_seen VALUES (NEW.entry_id); \
+                 DELETE FROM outbox_entry WHERE entry_id = NEW.entry_id; RETURN NEW; END $$",
+                "CREATE TRIGGER count_and_deliver BEFORE INSERT ON outbox_entry \
+                 FOR EACH ROW EXECUTE FUNCTION count_and_deliver()",
+            ],
+        )
+        .await;
+        let dep = sutra_executor::DeploymentId::of(DEP).expect("deployment id");
+        bridge
+            .commit_emissions(&dep, &[step_emission(&instance(910), "once")])
+            .await
+            .expect("the commit landed");
+        assert!(!lose.load(Ordering::SeqCst), "the answer was lost");
+        let inserts: i64 = sqlx::query_scalar("SELECT count(*) FROM inserts_seen")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(inserts, 1);
+    }
+
+    /// The rows of a landed commit are still there when the answer is lost: the delivery
+    /// succeeded, and the rows are there once.
+    #[ignore = "docker"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_answer_is_not_a_failed_delivery() {
+        let (bridge, pool, lose) = bridge_losing_an_answer().await;
+        let dep = sutra_executor::DeploymentId::of(DEP).expect("deployment id");
+        let id = instance(911);
+        bridge
+            .commit_emissions(
+                &dep,
+                &[step_emission(&id, "first"), step_emission(&id, "second")],
+            )
+            .await
+            .expect("the commit landed");
+        assert!(!lose.load(Ordering::SeqCst), "the answer was lost");
+        assert_eq!(outbox_keys(&pool).await, ["k-first", "k-second"]);
+    }
+
+    /// The connection ends after the first row and before the commit: the database answers that
+    /// the transaction was aborted, and the step is repeated.
+    #[ignore = "docker"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_step_that_did_not_commit_is_repeated() {
+        let pool = pool(&fresh_database(MigrationFamily::Engine).await).await;
+        run_sql(
+            &pool,
+            &[
+                "CREATE SEQUENCE connection_drops",
+                "CREATE FUNCTION drop_connection_once() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN IF NEW.outbox_key = 'k-second' AND nextval('connection_drops') = 1 THEN \
+                 PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1); END IF; \
+                 RETURN NEW; END $$",
+                "CREATE TRIGGER drop_connection_once BEFORE INSERT ON outbox_entry \
+                 FOR EACH ROW EXECUTE FUNCTION drop_connection_once()",
+            ],
+        )
+        .await;
+        let bridge = PersistenceBridge::new(pool.clone());
+        let dep = sutra_executor::DeploymentId::of(DEP).expect("deployment id");
+        let id = instance(912);
+        bridge
+            .commit_emissions(
+                &dep,
+                &[step_emission(&id, "first"), step_emission(&id, "second")],
+            )
+            .await
+            .expect("the repeat lands");
+        let dropped: i64 = sqlx::query_scalar("SELECT last_value FROM connection_drops")
+            .fetch_one(&pool)
+            .await
+            .expect("sequence");
+        assert_eq!(dropped, 2, "the first run lost its connection");
+        assert_eq!(outbox_keys(&pool).await, ["k-first", "k-second"]);
+    }
+
+    /// The records an audit store is handed, by event type.
+    #[derive(Default)]
+    struct ShippedTypes(std::sync::Mutex<Vec<(String, String)>>);
+
+    impl sutra_channels::AuditSink for ShippedTypes {
+        fn name(&self) -> &str {
+            "sql"
+        }
+        fn ship<'a>(
+            &'a self,
+            _spool_id: &'a str,
+            records: &'a [sutra_channels::SpoolRecord],
+        ) -> sutra_channels::BoxFuture<'a, Result<(), Diagnostic>> {
+            locked(&self.0).extend(records.iter().map(|r| {
+                let attempt = r.event.attempt.as_ref().map(|a| a.id.clone());
+                (attempt.unwrap_or_default(), r.event.event_type.clone())
+            }));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A step that fails on an instance a cancel has ended writes nothing, so the audit of its
+    /// pass is dropped with it, whether the cancelled row is retained or removed.
+    #[ignore = "docker"]
+    #[test]
+    fn a_failure_after_a_cancel_leaves_no_audit() {
+        for (n, retention) in [
+            (920, Duration::from_secs(7 * 24 * 3600)),
+            (921, Duration::ZERO),
+        ] {
+            failure_after_a_cancel(n, retention);
+        }
+    }
+
+    fn failure_after_a_cancel(n: u32, retention: Duration) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = std::env::temp_dir().join(format!("sutra-failed-it-{}", uuid::Uuid::new_v4()));
+        let spool = AuditSpool::open(spool_config(&dir)).expect("spool opens");
+        let instance_id = instance(n);
+        let retain = !retention.is_zero();
+        runtime.block_on(async {
+            let engine_pool = pool(&fresh_database(MigrationFamily::Engine).await).await;
+            let resolver = resolver(&spool, &engine_pool);
+            let tracker = sutra_channels::AuditAttemptTracker::new();
+            let bridge = PersistenceBridge::new(engine_pool.clone())
+                .with_retention(retention)
+                .with_audit_spool(spool.sender())
+                .with_audit_attempts(tracker.clone(), Some(resolver));
+            let dep = sutra_executor::DeploymentId::of(DEP).expect("deployment id");
+            let open = |tag: &str, last: &str| {
+                for mut event in step_events(n, tag, false) {
+                    if event.event_type == "INSTANCE_COMPLETED" {
+                        event.event_type = last.to_string();
+                    }
+                    let attempt = event.attempt.clone().expect("a pass event");
+                    if !tracker.is_open(&attempt.id) {
+                        tracker.register(DEP, &instance_id, &attempt);
+                    }
+                    tracker.observe(&attempt.id, event.seq, &event.event_type);
+                    spool.sender().append(event);
+                }
+            };
+            open("parked", "INSTANCE_SUSPENDED");
+            park(&bridge, &dep, &instance_id).await;
+            sutra_persistence::step::commit_instance_cancel(
+                &engine_pool,
+                &sutra_persistence::DeploymentId::new(DEP).expect("deployment id"),
+                Uuid::parse_str(&instance_id).expect("instance id"),
+                retain,
+            )
+            .await
+            .expect("cancel");
+            open("late", "INSTANCE_FAILED");
+            bridge
+                .commit_failed(&dep, &instance_id, "SUTRA.TEST.BROKEN", "broken")
+                .await
+                .expect("a cancelled instance is left alone");
+            let stored = bridge.load(&dep, &instance_id).await.expect("load");
+            assert_eq!(
+                stored.map(|s| s.status),
+                retain.then(|| "TERMINATED".to_string())
+            );
+            assert!(!tracker.has_open(), "the late attempt was settled");
+            // The resolver decides a refused attempt on its own task.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        runtime
+            .block_on(spool.sender().barrier())
+            .expect("the markers are synced");
+        let markers: Vec<(String, String)> = spool
+            .reader(0)
+            .next_batch(100_000, spool.durable_through(), usize::MAX)
+            .expect("spool reads")
+            .into_iter()
+            .filter(|r| {
+                r.event.event_type == sutra_channels::audit_attempts::MARKER_COMMITTED
+                    || r.event.event_type == sutra_channels::audit_attempts::MARKER_ABORTED
+            })
+            .filter_map(|r| r.event.attempt.map(|a| (a.id, r.event.event_type.clone())))
+            .collect();
+        let shipped = Arc::new(ShippedTypes::default());
+        runtime.block_on(async {
+            let shipper = sutra_channels::spawn_audit_shipper(
+                &tokio::runtime::Handle::current(),
+                &spool,
+                shipped.clone(),
+                ShipperConfig::default(),
+            );
+            shipper
+                .ship_through(spool.durable_through(), Duration::from_secs(10))
+                .await
+                .expect("shipped");
+            shipper.shutdown(Duration::from_secs(1)).await;
+        });
+        drop(runtime);
+        spool.shutdown().expect("spool closes");
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(
+            markers,
+            vec![
+                (
+                    format!("parked-{n}"),
+                    sutra_channels::audit_attempts::MARKER_COMMITTED.to_string()
+                ),
+                (
+                    format!("late-{n}"),
+                    sutra_channels::audit_attempts::MARKER_ABORTED.to_string()
+                ),
+            ]
+        );
+        let parked = format!("parked-{n}");
+        assert_eq!(
+            *locked(&shipped.0),
+            [
+                (parked.clone(), "INSTANCE_STARTED".to_string()),
+                (parked, "INSTANCE_SUSPENDED".to_string()),
+            ]
+        );
+    }
+
+    /// With a SQL audit store and no hand-over, step commits write no audit to the engine's own
+    /// database: the two tables of the hand-over are the only audit tables there, and stay
+    /// unwritten. The audit database gets every row.
     #[ignore = "docker"]
     #[test]
     fn engine_db_has_no_audit_writes() {
@@ -2473,16 +3835,39 @@ mod audit_durability_docker {
         );
         setup.block_on(async {
             let engine = pool(&engine_url).await;
+            let tables: Vec<String> = sqlx::query_scalar(
+                "SELECT relname::text FROM pg_stat_user_tables WHERE relname LIKE 'audit%' \
+                 ORDER BY relname",
+            )
+            .fetch_all(&engine)
+            .await
+            .expect("engine stats");
+            assert_eq!(tables, ["audit_hand_over", "audit_hand_over_state"]);
+            // A backend reports its counts late: once those of the steps are there, so are any
+            // of the audit tables.
+            let mut steps_seen = 0i64;
+            for _ in 0..50 {
+                steps_seen = sqlx::query_scalar(
+                    "SELECT coalesce(sum(n_tup_ins), 0)::bigint FROM pg_stat_user_tables \
+                     WHERE relname = 'outbox_entry'",
+                )
+                .fetch_one(&engine)
+                .await
+                .expect("engine stats");
+                if steps_seen >= i64::from(STEPS) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(steps_seen >= i64::from(STEPS), "{steps_seen}");
             let engine_audit: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_user_tables WHERE relname LIKE 'audit%'",
+                "SELECT coalesce(sum(n_tup_ins), 0)::bigint FROM pg_stat_user_tables \
+                 WHERE relname LIKE 'audit%'",
             )
             .fetch_one(&engine)
             .await
             .expect("engine stats");
-            assert_eq!(
-                engine_audit, 0,
-                "the engine database has no audit table to write"
-            );
+            assert_eq!(engine_audit, 0, "no audit row in the engine database");
             let audit = pool(&audit_url).await;
             // Table statistics are flushed by each backend within about a second.
             let mut inserted = 0i64;
@@ -2506,5 +3891,58 @@ mod audit_durability_docker {
             );
         });
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod step_diagnostic_tests {
+    use super::*;
+
+    fn deployment() -> PersistDeploymentId {
+        PersistDeploymentId::new("dep-0000000000000000000000d2").expect("valid")
+    }
+
+    #[test]
+    fn a_lost_claim_is_reported_as_retry_safe() {
+        let d = persistence_diag(
+            "re-park step commit failed",
+            &PersistenceError::ClaimLost {
+                deployment: deployment(),
+                instance_id: Uuid::nil(),
+                holder: Some("other-host-7-s0".to_string()),
+            },
+        );
+        assert_eq!(d.code, channel_codes::RUNTIME_RESUME_CLAIM_HELD);
+        assert_eq!(
+            d.attributes
+                .get(sutra_channels::ACK_DISPOSITION_ATTR)
+                .map(String::as_str),
+            Some(sutra_channels::ACK_DISPOSITION_REQUEUE)
+        );
+        assert!(!d.message.contains("other-host"), "{}", d.message);
+        assert!(!d.message.contains("Nothing was executed"), "{}", d.message);
+    }
+
+    #[test]
+    fn an_ended_instance_is_reported_as_not_suspended() {
+        let d = persistence_diag(
+            "re-park step commit failed",
+            &PersistenceError::InstanceEnded {
+                deployment: deployment(),
+                instance_id: Uuid::nil(),
+                status: Some("TERMINATED".to_string()),
+            },
+        );
+        assert_eq!(d.code, channel_codes::RUNTIME_RESUME_NOT_SUSPENDED);
+        assert_eq!(
+            d.attributes.get("instanceId").map(String::as_str),
+            Some(Uuid::nil().to_string().as_str())
+        );
+        assert_eq!(
+            d.attributes.get("instanceStatus").map(String::as_str),
+            Some("TERMINATED")
+        );
+        assert!(!d.attributes.contains_key(sutra_channels::WAIT_PENDING_ATTR));
+        assert!(!d.attributes.contains_key(sutra_channels::TRANSIENT_ATTR));
     }
 }

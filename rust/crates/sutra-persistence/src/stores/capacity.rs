@@ -114,8 +114,9 @@ const SQL_FORGET_SESSION_ENDS: &str = "DELETE FROM capacity_session_end m \
                           AND c.instance_id = m.instance_id)";
 
 /// The holders the sweep releases in one deployment: an instance that finished, or one that was
-/// never stored, has no in-flight chain marker, and whose slot was taken by a previous process
-/// on this host (`holder LIKE '<host>-%'` but not this process) or before the bound.
+/// never stored, has no in-flight chain marker, and whose slot was taken before the bound or by
+/// another process of this host (`holder LIKE '<host>-%'` but not this one) that holds no
+/// running lease `engine:<holder>`. With `$2` and `$3` null the age alone counts for those.
 const SQL_STRANDED: &str = "SELECT DISTINCT s.instance_id FROM capacity_slot s \
      LEFT JOIN instance_state i \
        ON i.deployment_id = s.deployment_id AND i.instance_id = s.instance_id \
@@ -125,7 +126,11 @@ const SQL_STRANDED: &str = "SELECT DISTINCT s.instance_id FROM capacity_slot s \
            AND NOT EXISTS (SELECT 1 FROM inflight_sync_chain c \
                            WHERE c.deployment_id = s.deployment_id \
                              AND c.instance_id = s.instance_id) \
-           AND ((s.holder LIKE $2 AND s.holder <> $3) OR s.acquired_at < $4)))";
+           AND ((s.holder LIKE $2 AND s.holder <> $3 \
+                 AND NOT EXISTS (SELECT 1 FROM lease l \
+                                  WHERE l.name = 'engine:' || s.holder \
+                                    AND l.expires_at > now())) \
+                OR s.acquired_at < $4)))";
 
 /// PostgreSQL store of the capacity pools.
 #[derive(Debug, Clone)]
@@ -426,9 +431,9 @@ impl PgCapacitySlotStore {
 
     /// Release `deployment`'s stranded slots: those of a finished
     /// instance, and those of an instance that was never stored and has no in-flight chain
-    /// marker once their holder is a previous process on `host` (any holder starting `<host>-`
-    /// other than `current_holder`) or they are older than `max_age`. Returns how many slots
-    /// were released.
+    /// marker once their holder is another process of `host` (any holder starting `<host>-`
+    /// other than `current_holder`) that holds no running lease, or they are older than
+    /// `max_age`. Returns how many slots were released.
     pub async fn sweep(
         &self,
         deployment: &DeploymentId,
@@ -436,8 +441,35 @@ impl PgCapacitySlotStore {
         current_holder: &str,
         max_age: std::time::Duration,
     ) -> Result<u64> {
-        let cutoff = OffsetDateTime::now_utc() - max_age;
         let host_pattern = format!("{}-%", escape_like(host));
+        self.release_stranded(
+            deployment,
+            Some(host_pattern),
+            Some(current_holder),
+            max_age,
+        )
+        .await
+    }
+
+    /// [`Self::sweep`] without judging holders: releases the slots of finished instances, and
+    /// those older than `max_age` of an instance never stored and with no in-flight chain
+    /// marker. For a caller that cannot yet tell a dead holder from a running one.
+    pub async fn sweep_aged(
+        &self,
+        deployment: &DeploymentId,
+        max_age: std::time::Duration,
+    ) -> Result<u64> {
+        self.release_stranded(deployment, None, None, max_age).await
+    }
+
+    async fn release_stranded(
+        &self,
+        deployment: &DeploymentId,
+        host_pattern: Option<String>,
+        current_holder: Option<&str>,
+        max_age: std::time::Duration,
+    ) -> Result<u64> {
+        let cutoff = OffsetDateTime::now_utc() - max_age;
         let instances: Vec<Uuid> = {
             let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
             let rows = sqlx::query(SQL_STRANDED)

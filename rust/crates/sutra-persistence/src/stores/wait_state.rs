@@ -315,12 +315,15 @@ impl PgWaitStateStore {
     }
 
     /// Push a TIMER row's due-at forward (the poller's failure-path backoff — the outbox
-    /// `defer` analog). A resolved/missing row is a silent no-op.
+    /// `defer` analog). `due_at` is the due time the row was claimed with, as the database gave
+    /// it: a resolved or missing row, and one that waits anew with another due time, is a silent
+    /// no-op.
     pub async fn defer_timer(
         &self,
         deployment: &DeploymentId,
         instance_id: Uuid,
         node_id: &str,
+        due_at: OffsetDateTime,
         new_due_at: OffsetDateTime,
     ) -> Result<()> {
         let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
@@ -329,12 +332,60 @@ impl PgWaitStateStore {
             .bind(deployment.as_str())
             .bind(instance_id)
             .bind(node_id)
+            .bind(due_at)
             .execute(&mut *tx)
             .await
             .map_err(PersistenceError::db("waiting_event deferTimer"))?;
         tx.commit()
             .await
             .map_err(PersistenceError::db("waiting_event deferTimer commit"))
+    }
+
+    /// Marks the timer wait that was claimed with `due_at` RESOLVED. A wait of the same node
+    /// that was recorded anew has another due time and is left as it is.
+    pub async fn resolve_timer(
+        &self,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+        node_id: &str,
+        due_at: OffsetDateTime,
+    ) -> Result<()> {
+        let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
+        sqlx::query(SQL_RESOLVE_TIMER)
+            .bind(deployment.as_str())
+            .bind(instance_id)
+            .bind(node_id)
+            .bind(due_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(PersistenceError::db("waiting_event resolveTimer"))?;
+        tx.commit()
+            .await
+            .map_err(PersistenceError::db("waiting_event resolveTimer commit"))
+    }
+
+    /// Whether the timer wait that was claimed with `due_at` is still waiting.
+    pub async fn timer_waits(
+        &self,
+        deployment: &DeploymentId,
+        instance_id: Uuid,
+        node_id: &str,
+        due_at: OffsetDateTime,
+    ) -> Result<bool> {
+        let mut tx = begin_deployment_tx(&self.pool, deployment).await?;
+        let waits = sqlx::query(SQL_TIMER_WAITS)
+            .bind(deployment.as_str())
+            .bind(instance_id)
+            .bind(node_id)
+            .bind(due_at)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PersistenceError::db("waiting_event timerWaits"))?
+            .is_some();
+        tx.commit()
+            .await
+            .map_err(PersistenceError::db("waiting_event timerWaits commit"))?;
+        Ok(waits)
     }
 }
 
@@ -393,7 +444,16 @@ const SQL_CLAIM_DUE_TIMERS: &str = "SELECT instance_id, process_id, node_id, tim
 
 const SQL_DEFER_TIMER: &str = "UPDATE waiting_event SET timer_due_at = $1 \
      WHERE deployment_id = $2 AND instance_id = $3 AND node_id = $4 \
-       AND kind = 'TIMER' AND status = 'WAITING'";
+       AND kind = 'TIMER' AND status = 'WAITING' AND timer_due_at = $5";
+
+const SQL_RESOLVE_TIMER: &str = "UPDATE waiting_event \
+     SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP \
+     WHERE deployment_id = $1 AND instance_id = $2 AND node_id = $3 \
+       AND kind = 'TIMER' AND status = 'WAITING' AND timer_due_at = $4";
+
+const SQL_TIMER_WAITS: &str = "SELECT 1 FROM waiting_event \
+     WHERE deployment_id = $1 AND instance_id = $2 AND node_id = $3 \
+       AND kind = 'TIMER' AND status = 'WAITING' AND timer_due_at = $4";
 
 impl WaitStateStore for PgWaitStateStore {
     async fn record_waiting(

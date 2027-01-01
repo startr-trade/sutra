@@ -226,6 +226,7 @@ async fn boot_n4(package_dir: PathBuf, datasource_url: &str) -> RunningEngine {
         object_stores: Vec::new(),
         now_override: None,
         connectivity_events_channel: None,
+        boot: Default::default(),
     })
     .await
     .expect("the engine boots at sutra.engine.shards = 4")

@@ -114,6 +114,20 @@ Two crates keep a per-dialect binary layout instead of a single `tests/all.rs`:
 dialect cleanly — folding them into one binary would defeat that gating. Their suites are
 entirely docker, hence entirely `#[ignore = "docker"]`.
 
+## The observability stack (`tc_observability`)
+
+The suite proves the engine's two export endpoints, audit (`SUTRA_AUDIT_OTEL_ENDPOINT`) and
+telemetry (`SUTRA_TELEMETRY_OTLP_ENDPOINT`), against one single-image stack (`grafana/otel-lgtm`,
+pinned by tag and digest in `sutra_testkit::conformance::observability`) with the configuration
+files of `deploy/observability`. Every assertion asks the stack's query APIs, never a container's
+log. It is opt-in: a stack starts only from the first test that asks for one, so a run filtered to
+other tests starts none, and only the isolation test starts a second. The image is 3.7 GB on disk,
+pulled once for a machine; a stack takes about 500 MB of memory.
+
+```bash
+cargo test -p sutra-conformance tc_observability:: -- --ignored
+```
+
 ## Reaper — why fixtures don't leak (and when they can)
 
 `testcontainers-rs` has **no ryuk sidecar** (unlike other Testcontainers implementations): container

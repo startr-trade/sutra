@@ -12,8 +12,10 @@
 //! - [`JsonHttpClient`] — the shared JSON-over-HTTPS client, so no adapter needs a vendor SDK.
 //! - [`AudioFormat`] / [`LlmAudio`] / [`LlmVideo`] and the [`audio`] conversions — media
 //!   content on a message or an answer; [`AudioSession`] — a live, streaming audio session.
-//! - [`LlmChannelHandle`] / [`llm_channels`] — the `llm` channels of a deployment, resolved, so
-//!   another transport calls a model THROUGH a channel rather than configuring a provider.
+//! - [`LlmChannelHandle`] / [`LlmChannelRegistry`] — the `llm` channels of a deployment,
+//!   resolved, so another transport calls a model THROUGH a channel rather than configuring a
+//!   provider. Each engine has its own registry, in its scope; [`llm_channels`] is the
+//!   process-wide one, which holds the set of the engine that changed its channels last.
 //!
 //! This crate names no provider and is held to that by the domain-neutrality gate.
 #![forbid(unsafe_code)]

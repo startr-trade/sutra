@@ -1,0 +1,5 @@
+# The file store: one JSON line per record, in a directory on the engine's volume.
+services:
+  engine:
+    environment:
+      SUTRA_AUDIT_JSONL_DIR: /var/lib/sutra/audit

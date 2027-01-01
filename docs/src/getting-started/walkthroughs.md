@@ -9,7 +9,7 @@ Every walkthrough runs from the root of a checkout of this repository. It needs:
   `base64 -i <file>` wherever a walkthrough says `base64 -w0 <file>`);
 - an engine image and the `sutra` CLI, both from the same release.
 
-The compose files default to the published `ghcr.io/startr-trade/sutra:0.9.3` image, and
+The compose files default to the published `ghcr.io/startr-trade/sutra:0.9.4` image, and
 [Installation](installation.md) installs the CLI. To run a walkthrough against
 your own checkout instead, build both from it:
 

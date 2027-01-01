@@ -321,3 +321,20 @@ pub fn message_store(db: &str) -> MysqlDataStore {
     )
     .expect("store builds")
 }
+
+/// The sessions open on database `db`.
+pub async fn sessions(db: &str) -> i64 {
+    let admin = MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&admin_url())
+        .await
+        .expect("admin connect");
+    let count =
+        sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.processlist WHERE db = ?")
+            .bind(db)
+            .fetch_one(&admin)
+            .await
+            .expect("processlist");
+    admin.close().await;
+    count
+}

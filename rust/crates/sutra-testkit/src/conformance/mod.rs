@@ -5,7 +5,8 @@
 //! HTTP recorder the async out-of-band suites assert against; `compose` overlays a
 //! multi-variant example's `shared/` + `variants/<name>/` into a standalone package dir
 //! (the build-time DRY-variants convention); `k8s` shells tofu/CLI + reads the cluster
-//! through kube-rs for the tier-3 suites; `util` holds the shared primitives.
+//! through kube-rs for the tier-3 suites; `observability` runs the single-image observability stack
+//! and asks its query APIs; `util` holds the shared primitives.
 //!
 //! # Why it lives in the testkit
 //!
@@ -31,5 +32,6 @@ pub mod callback;
 pub mod compose;
 pub mod engine;
 pub mod k8s;
+pub mod observability;
 pub mod suite;
 pub mod util;
